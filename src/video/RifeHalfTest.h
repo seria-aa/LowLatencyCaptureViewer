@@ -81,12 +81,12 @@ constexpr const wchar_t* ScaleFile(Scale s,int){return s==Scale::Fast?L"rife-fas
 constexpr const wchar_t* ScaleLabel(Scale s){return s==Scale::ThreeQuarter?L"75%":s==Scale::Quarter?L"Quarter (25%)":L"Half (960×540)";}
 constexpr const wchar_t* ScaleFile(Scale s,int width){return s==Scale::ThreeQuarter?L"rife-75-fused.engine":s==Scale::Quarter?L"rife-quarter-fused.engine":width==2560?L"rife-half-960x540-fused.engine":L"rife-half-fused.engine";}
 #endif
-enum class Status { Off, Pending, Active, Late, Unsupported, Failed };
+enum class Status { Off, Pending, Active, Late, Unsupported, Failed, Busy };
 // Per-frame availability is not the user's ON/OFF selection. A dropped input,
 // missed deadline or renderer rebuild must not repeatedly announce ON/OFF.
 class NotificationTracker {
     bool enabled_=false,ready_=false,pending_=false;
-    unsigned misses_=0, recovered_=0;
+    unsigned recovered_=0;
     Scale scale_=Scale::Half;
     uint64_t intent_=0;
     std::optional<Status> problem_;
@@ -95,7 +95,6 @@ public:
         if(!enabled){const bool was=enabled_;*this={};return was?std::optional{Status::Off}:std::nullopt;}
         if(!enabled_||scale_!=scale||intent_!=intent){*this={};enabled_=true;scale_=scale;intent_=intent;}
         if(frame==Status::Active){
-            misses_=0;
             if(problem_){
                 // Recovery updates the live Tab status, but isn't a new request.
                 if(++recovered_>=3){problem_.reset();recovered_=0;ready_=true;}
@@ -106,17 +105,11 @@ public:
         }
         recovered_=0;
         if(frame==Status::Failed||frame==Status::Unsupported){
-            misses_=0;
             if(problem_!=frame){problem_=frame;return frame;}
             return std::nullopt;
         }
-        if(frame==Status::Late){
-            // A missed pair is counted in Tab immediately. Only interrupt playback
-            // with a warning after three misses without a generated frame.
-            if(misses_<3)++misses_;
-            if(misses_==3 && problem_!=frame){problem_=frame;return frame;}
-            return std::nullopt;
-        }
+        // Per-frame fallbacks belong in Tab, not over the game.
+        if(frame==Status::Late||frame==Status::Busy)return std::nullopt;
         if(!ready_&&!pending_&&!problem_){pending_=true;return Status::Pending;}
         return std::nullopt;
     }
@@ -125,10 +118,12 @@ constexpr const wchar_t* StateLabel(bool enabled,Status state,bool english=true)
     if(!english){
         if(!enabled)return L"꺼짐";
         return state==Status::Active?L"켜짐":state==Status::Late?L"기한 초과 · 원본":
+            state==Status::Busy?L"이전 작업 처리 중 · 원본":
             state==Status::Failed?L"오류 · 원본":state==Status::Unsupported?L"사용 불가":L"준비 중";
     }
     if(!enabled)return L"OFF";
     return state==Status::Active?L"ON":state==Status::Late?L"ON / late, original":
+        state==Status::Busy?L"ON / busy, original":
         state==Status::Failed?L"ON / error, original":state==Status::Unsupported?L"ON / unavailable":L"ON / preparing";
 }
 constexpr const wchar_t* FallbackLabel(const wchar_t* detail, bool english) {

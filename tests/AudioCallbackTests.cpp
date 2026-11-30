@@ -651,6 +651,9 @@ void TestExclusiveScanResultLifetime() {
 
 void TestShortcutRouting() {
     const auto savedSettings=g_settings;
+    const bool savedSuppress=g_suppressSettingsSave;
+    g_suppressSettingsSave=true;
+    g_settings.showFpsBadge=false;
     const auto savedGeneration=g_outputConfigurationGeneration.load();
     const auto savedOverlay=g_overlayGeneration.load();
     const bool savedDiagnostic=g_osdVisible.load(), savedAudio=g_audioOsdVisible.load();
@@ -674,13 +677,17 @@ void TestShortcutRouting() {
     Require(g_fpsOsdVisible.load(),"held F leaves the FPS badge on");
     HandleViewerShortcut(nullptr,'D',0,keys::Ctrl);
     Require(!g_fpsOsdVisible.load()&&g_osdVisible.load(),"diagnostics replace FPS overlay");
+    Require(g_settings.showFpsBadge,"opening diagnostics preserves the FPS preference");
+    HandleViewerShortcut(nullptr,'D',0,keys::Ctrl);
+    Require(g_fpsOsdVisible.load()&&!g_osdVisible.load(),"closing diagnostics restores FPS");
+    HandleViewerShortcut(nullptr,'D',0,keys::Ctrl);
     g_settings.shortcuts[static_cast<size_t>(keys::Action::FpsOverlay)]=keys::Shift|'C';
     HandleViewerShortcut(nullptr,'F',0,0);
     Require(!g_fpsOsdVisible.load(),"old FPS binding no longer toggles the badge");
     HandleViewerShortcut(nullptr,'C',0,keys::Shift);
     Require(g_fpsOsdVisible.load()&&!g_osdVisible.load(),"custom FPS key toggles only the FPS badge");
     HandleViewerShortcut(nullptr,'C',0,keys::Shift);
-    Require(!g_fpsOsdVisible.load(),"custom FPS key hides the badge");
+    Require(!g_fpsOsdVisible.load()&&!g_settings.showFpsBadge,"custom FPS key hides and remembers off");
     HandleViewerShortcut(nullptr,'A',0,0);
     Require(g_audioOsdVisible.load(),"custom audio OSD key routes in video mode");
     HandleViewerShortcut(nullptr,'A',LPARAM{1}<<30,0);
@@ -693,6 +700,7 @@ void TestShortcutRouting() {
     Require(g_outputConfigurationGeneration.load()==savedGeneration,
             "shortcut dispatch does not rebuild capture or renderer output");
     g_settings=savedSettings; g_osdVisible=savedDiagnostic; g_audioOsdVisible=savedAudio; g_fpsOsdVisible=savedFps;
+    g_suppressSettingsSave=savedSuppress;
     g_overlayGeneration=savedOverlay; g_audioOsdHoverTarget=savedHover;
 }
 

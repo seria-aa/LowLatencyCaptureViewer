@@ -1,7 +1,7 @@
 ﻿param(
-    [string]$Version = "2.4.2",
-    [string]$BuildDir = "..\build-v2420-release",
-    [string]$OutputDir = "outputs\v2.4.2"
+    [string]$Version = "2.4.3",
+    [string]$BuildDir = "..\build-v2430-release",
+    [string]$OutputDir = "outputs\v2.4.3"
 )
 
 $ErrorActionPreference = "Stop"

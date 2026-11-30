@@ -1,6 +1,7 @@
 #include "video/RifeHalfTest.h"
 #include "video/VfgPreferences.h"
 #include "video/VfgInputCache.h"
+#include "video/VfgRgbCopy.h"
 #include "video/InterpolationMethodPolicy.h"
 #include "video/RifeHistoryPolicy.h"
 #include "video/PlaybackGpu.h"
@@ -49,8 +50,8 @@ constexpr bool CheckInterpolationNotices(Scale scale) {
     // A rebuild can go through Pending again without a new interpolation request.
     if(frame(Status::Pending)||frame(Status::Active))return false;
     for(int streak=0;streak<2;++streak){
-        if(frame(Status::Late)||frame(Status::Late)||frame(Status::Late)!=Status::Late||
-           frame(Status::Late))return false;
+        for(int i=0;i<60;++i)if(frame(Status::Late))return false;
+        for(int i=0;i<60;++i)if(frame(Status::Busy)||frame(Status::Pending)||frame(Status::Late))return false;
         for(int i=0;i<4;++i)if(frame(Status::Active))return false;
     }
     if(tracker.Observe(false,scale,Status::Off,2)!=Status::Off||
@@ -113,6 +114,8 @@ static_assert(!ConfiguredVfgArchitecture(8,0) && !ConfiguredVfgArchitecture(7,5)
 static_assert(llcv::vfg::SupportForArchitecture(7,5)==llcv::vfg::GpuSupport::Unavailable);
 static_assert(llcv::vfg::SupportForArchitecture(8,9)==llcv::vfg::GpuSupport::Official);
 static_assert(std::wstring_view(StateLabel(true,Status::Late,false))==L"기한 초과 · 원본");
+static_assert(std::wstring_view(StateLabel(true,Status::Busy,false))==L"이전 작업 처리 중 · 원본");
+static_assert(std::wstring_view(StateLabel(true,Status::Busy))!=StateLabel(true,Status::Late));
 static_assert(std::wstring_view(FallbackLabel(L"runtime error",false))==L"구성품 실행 오류");
 static_assert(SupportsInput(Scale::VfgMedium,3840,2160) &&
               SupportsInput(Scale::VfgMedium,2560,1440) &&
@@ -298,3 +301,18 @@ int main(int argc, char** argv){
 #endif
     std::puts("VFG-only UI policy, GPU support, shortcuts and interpolation opt-in passed.");
 }
+constexpr bool CheckVfgRgbCopy() {
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width=2560; d.Height=1440; d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;
+    constexpr auto full=DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    using llcv::video::CanCopyVfgRgbInput;
+    if(!CanCopyVfgRgbInput(d,full,2560,1440) ||
+       CanCopyVfgRgbInput(d,DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709,2560,1440) ||
+       CanCopyVfgRgbInput(d,full,1920,1080)) return false;
+    d.SampleDesc.Count=2;
+    if(CanCopyVfgRgbInput(d,full,2560,1440)) return false;
+    d.SampleDesc.Count=1; d.Format=DXGI_FORMAT_NV12;
+    return !CanCopyVfgRgbInput(d,full,2560,1440);
+}
+static_assert(CheckVfgRgbCopy());

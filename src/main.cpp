@@ -194,11 +194,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.4.2-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.4.3-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.4.2-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.4.3-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.4.2";
+constexpr wchar_t kAppVersionLabel[] = L"v2.4.3";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -463,7 +463,7 @@ enum class TransientHudContent { Volume, OneToOne, OneToOneUnavailable,
     , VsrPending, VsrOn, VsrOff, VsrUnavailable, VsrRejected, VsrFailed
     , CmaaNisPending, CmaaNisOn, CmaaNisOff, CmaaNisScaleBypass, CmaaNisFailed
 #ifdef LLCV_RIFE_TEST
-    , RifePending, RifeOn, RifeOff, RifeUnavailable, RifeFailed, RifeLate
+    , RifePending, RifeOn, RifeOff, RifeUnavailable, RifeFailed
 #ifdef LLCV_INTERPOLATION_RELEASE
     , PlaybackGpuFallback
 #endif
@@ -4050,9 +4050,6 @@ struct DirectD3D11Renderer {
 #endif
                 case TransientHudContent::RifeUnavailable: ko=L"RIFE 적용 불가\nFHD/QHD SDR NV12 필요"; en=L"RIFE unavailable\nNeeds FHD/QHD SDR NV12"; break;
                 case TransientHudContent::RifeFailed: ko=L"RIFE 실패·원본 유지\n진단 로그 확인"; en=L"RIFE failed / original output\nSee diagnostic log"; break;
-                case TransientHudContent::RifeLate:
-                    swprintf_s(rifeKo,L"RIFE %s 기한 초과 · 원본 유지\nF10: 화질 비교 (지연 증가)",selectedRife);
-                    swprintf_s(rifeEn,L"RIFE %s late · original output\nF10: quality comparison (more latency)",selectedRife);ko=rifeKo;en=rifeEn;break;
 #ifdef LLCV_RIFE_AUTO_UI_TEST
                 case TransientHudContent::RifeAutoUi:{
                     const int width=llcv::rife_test::SelectedHudWidth();
@@ -4079,9 +4076,9 @@ struct DirectD3D11Renderer {
                 default: break;
                 }
 #ifdef LLCV_RIFE_OPTIONAL
-                if(hudContent>=TransientHudContent::RifePending&&hudContent<=TransientHudContent::RifeLate){
-                    const wchar_t* actionsKo[]={L"준비 중",L"켜짐",L"꺼짐",L"사용 불가 · 원본 재생",L"오류 · 원본 재생",L"기한 초과 · 원본 재생"};
-                    const wchar_t* actionsEn[]={L"Preparing",L"On",L"Off",L"Unavailable · original",L"Error · original",L"Late · original"};
+                if(hudContent>=TransientHudContent::RifePending&&hudContent<=TransientHudContent::RifeFailed){
+                    const wchar_t* actionsKo[]={L"준비 중",L"켜짐",L"꺼짐",L"사용 불가 · 원본 재생",L"오류 · 원본 재생"};
+                    const wchar_t* actionsEn[]={L"Preparing",L"On",L"Off",L"Unavailable · original",L"Error · original"};
                     const int i=int(hudContent)-int(TransientHudContent::RifePending);
                     const auto preset=llcv::rife_test::selectedScale.load();
                     swprintf_s(rifeKo,L"%s · %s\nF7: 켜기/끄기",llcv::rife_test::PresetLabel(preset,false),actionsKo[i]);
@@ -4100,12 +4097,11 @@ struct DirectD3D11Renderer {
                 }
 #endif
 #ifdef LLCV_FLYHIGH_TEST
-                if(hudContent>=TransientHudContent::RifePending&&hudContent<=TransientHudContent::RifeLate){
+                if(hudContent>=TransientHudContent::RifePending&&hudContent<=TransientHudContent::RifeFailed){
                     const auto method=llcv::rife_test::MethodLabel();
                     const wchar_t* action=IsEnglishUi()?L"preparing":L"준비 중";
                     if(hudContent==TransientHudContent::RifeOn)action=L"ON";
                     else if(hudContent==TransientHudContent::RifeOff)action=L"OFF";
-                    else if(hudContent==TransientHudContent::RifeLate)action=IsEnglishUi()?L"late / original":L"기한 초과 · 원본 유지";
                     else if(hudContent==TransientHudContent::RifeFailed)action=IsEnglishUi()?L"error / original":L"실패 · 원본 유지";
                     else if(hudContent==TransientHudContent::RifeUnavailable)action=IsEnglishUi()?L"unavailable / SDR NV12 required":L"적용 불가 · SDR NV12 필요";
                     swprintf_s(rifeKo,L"%s %s\nF7: ON/OFF · F8: RIFE/FlyHigh",method,action);ko=en=rifeKo;
@@ -4768,8 +4764,7 @@ struct DirectD3D11Renderer {
                 ShowTransientHud(current==Status::Off?TransientHudContent::RifeOff:
                     current==Status::Active?TransientHudContent::RifeOn:
                     current==Status::Unsupported?TransientHudContent::RifeUnavailable:
-                    current==Status::Failed?TransientHudContent::RifeFailed:
-                    current==Status::Late?TransientHudContent::RifeLate:TransientHudContent::RifePending);
+                    current==Status::Failed?TransientHudContent::RifeFailed:TransientHudContent::RifePending);
             }
             // A generated frame really was presented and counted above.
             // The caller must not count or time a second, unpresented original.
@@ -10615,7 +10610,8 @@ static void UpdateOsdRates() {
 
 static void ToggleRuntimeOsd() {
     const bool visible = !g_osdVisible.load(std::memory_order_acquire);
-    if(visible)g_fpsOsdVisible.store(false,std::memory_order_release);
+    g_fpsOsdVisible.store(!visible && !g_settings.audioOnly && g_settings.showFpsBadge,
+                          std::memory_order_release);
     g_osdVisible.store(visible, std::memory_order_release);
     g_overlayGeneration.fetch_add(1, std::memory_order_relaxed);
 }
@@ -10626,6 +10622,15 @@ static void ToggleFpsOsd() {
     if(visible)g_osdVisible.store(false,std::memory_order_release);
     g_fpsOsdVisible.store(visible,std::memory_order_release);
     g_overlayGeneration.fetch_add(1,std::memory_order_relaxed);
+    if (g_settings.showFpsBadge != visible) {
+        g_settings.showFpsBadge = visible;
+        if (!g_suppressSettingsSave) {
+            EnsureUserDataDirectory();
+            unsigned long error = 0;
+            if (!llcv::settings::SaveFpsBadge(SettingsPath(), visible, &error))
+                fwprintf(stderr, L"[settings] FPS badge preference not saved (Win32=%lu).\n", error);
+        }
+    }
 }
 
 static void ToggleAudioOsd() {
@@ -12309,6 +12314,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
         return 2;
     if ((showStartupSettings || settingsSmokeTest) &&
         !ShowSettingsDialog(hInst, forceSettings,nullptr,reviewStartupVersion)) return 0;
+    g_fpsOsdVisible.store(g_settings.showFpsBadge && !g_settings.audioOnly && !g_osdVisible.load(),
+                          std::memory_order_release);
     g_activeAudioMode.store(g_settings.audioMode, std::memory_order_release);
     if (g_settings.audioOnly) {
         // Audio-only is an audio meter window, so the existing audio OSD is

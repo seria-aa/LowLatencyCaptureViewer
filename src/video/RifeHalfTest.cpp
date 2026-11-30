@@ -1,5 +1,6 @@
 #include "video/RifeHalfTest.h"
 #include "video/VfgInputCache.h"
+#include "video/VfgRgbCopy.h"
 #ifdef LLCV_INTERPOLATION_RELEASE
 #include "video/VfgRuntimeInstall.h"
 #endif
@@ -349,7 +350,7 @@ struct Half::Impl {
         const auto providerTicket=providerEpoch.load(std::memory_order_acquire);
         if(IsFlyHigh()){history=false;status=Status::Pending;return nullptr;}
 #endif
-        if(ticket&&!FenceReady()){history=false;++busy;status=Status::Late;return nullptr;}
+        if(ticket&&!FenceReady()){history=false;++busy;status=Status::Busy;return nullptr;}
         HarvestTiming();
 #ifdef LLCV_RIFE_AUTO_UI_TEST
         const int protect=HudWidthFor(scale);
@@ -370,12 +371,19 @@ struct Half::Impl {
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc{};desc.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
         size_t slot=0;while(slot<cachedSources.size()&&cachedSources[slot].Get()!=source&&cachedSources[slot])++slot;
         Check(slot<cachedSources.size(),"RIFE upload surface count changed");
-        if(!cachedInputs[slot]){cachedSources[slot]=source;Hr(vd->CreateVideoProcessorInputView(source,nativeEnum.Get(),&desc,&cachedInputs[slot]),"RIFE native input");}
         D3D11_TEXTURE2D_DESC srcDesc{};source->GetDesc(&srcDesc);
+        bool copied=false;
         if(srcDesc.Format==DXGI_FORMAT_R8G8B8A8_UNORM||srcDesc.Format==DXGI_FORMAT_B8G8R8X8_UNORM){
-            DXGI_COLOR_SPACE_TYPE space{};vc1->VideoProcessorGetStreamColorSpace1(original,0,&space);vc1->VideoProcessorSetStreamColorSpace1(native.Get(),0,space);
+            DXGI_COLOR_SPACE_TYPE space{};vc1->VideoProcessorGetStreamColorSpace1(original,0,&space);
+            if(IsVfg(scale)&&llcv::video::CanCopyVfgRgbInput(srcDesc,space,W,H)){
+                context->CopyResource(images[parity].texture.Get(),source);
+                copied=true;
+            }else vc1->VideoProcessorSetStreamColorSpace1(native.Get(),0,space);
         }else{D3D11_VIDEO_PROCESSOR_COLOR_SPACE color{};vc->VideoProcessorGetStreamColorSpace(original,0,&color);vc->VideoProcessorSetStreamColorSpace(native.Get(),0,&color);}
-        D3D11_VIDEO_PROCESSOR_STREAM s{};s.Enable=TRUE;s.pInputSurface=cachedInputs[slot].Get();Hr(vc->VideoProcessorBlt(native.Get(),images[parity].output.Get(),0,1,&s),"RIFE NV12 RGB conversion");
+        if(!copied){
+            if(!cachedInputs[slot]){cachedSources[slot]=source;Hr(vd->CreateVideoProcessorInputView(source,nativeEnum.Get(),&desc,&cachedInputs[slot]),"RIFE native input");}
+            D3D11_VIDEO_PROCESSOR_STREAM s{};s.Enable=TRUE;s.pInputSurface=cachedInputs[slot].Get();Hr(vc->VideoProcessorBlt(native.Get(),images[parity].output.Get(),0,1,&s),"Interpolation input conversion");
+        }
 #ifdef LLCV_RIFE_OPTIONAL
         if(vfg)vfgInputGenerations[parity]=++vfgCaptureGeneration;
 #endif
@@ -611,7 +619,7 @@ struct Half::VulkanFast {
         ++inputAttempts;
         const auto fenceValue=[&]{return fence->GetCompletedValue();};
         if(ticket&&!FenceReady(CheckPreviousVulkanJob(ticket,[&]{return backend->Free();},fenceValue))){
-            history=false;++busy;++busyCount;Record(arrival,0,Now(),0,3);status=Status::Late;return nullptr;
+            history=false;++busy;++busyCount;Record(arrival,0,Now(),0,3);status=Status::Busy;return nullptr;
         }
         Harvest();
         D3D11_TEXTURE2D_DESC srcDesc{};source->GetDesc(&srcDesc);
@@ -836,7 +844,8 @@ struct Half::VfgPacingTrace {
                     case Status::Off:outcome="off";break;
                     case Status::Pending:break;
                     case Status::Active:outcome="ready";break;
-                    case Status::Late:outcome=r.wasBusy?"busy":"late";break;
+                    case Status::Late:outcome="late";break;
+                    case Status::Busy:outcome="busy";break;
                     case Status::Unsupported:outcome="unsupported";break;
                     case Status::Failed:outcome="failed";break;
                 }

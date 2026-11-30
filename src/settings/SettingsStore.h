@@ -26,6 +26,7 @@ bool SaveToIni(const std::wstring& path, const AppSettings& settings,
 bool StartupReviewRequired(const std::wstring& path, const std::wstring& version);
 // Persist a playback toggle without rewriting other (possibly temporary) settings.
 bool SaveVfgPlayback(const std::wstring& path, bool enabled, unsigned long* error = nullptr);
+bool SaveFpsBadge(const std::wstring& path, bool visible, unsigned long* error = nullptr);
 bool MarkStartupSettingsShown(const std::wstring& path, const std::wstring& version,
                              unsigned long* error = nullptr);
 
