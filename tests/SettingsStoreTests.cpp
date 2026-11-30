@@ -61,6 +61,7 @@ void TestDefaults(const std::wstring& path) {
     const auto loaded = llcv::settings::LoadFromIni(path);
     Check(!loaded.settings.settingsLightTheme, "legacy and fresh profiles retain dark settings");
     Check(!loaded.settings.screenshotClipboard, "screenshot clipboard is opt-in");
+    Check(!loaded.settings.showFpsBadge, "FPS badge defaults off");
     Check(!loaded.settings.capture40Fps, "40fps is opt-in for fresh and legacy profiles");
     Check(!loaded.settings.allowUnlistedFps, "unlisted FPS is opt-in for fresh and legacy profiles");
     Check(loaded.settings.rifeCaptureFrameRate == -1, "older profiles inherit their compatible capture rate");
@@ -94,6 +95,14 @@ void TestDefaults(const std::wstring& path) {
           loaded.settings.mjpegMatrixOverride == llcv::video_color::MatrixOverride::Auto,
           "old and fresh profiles keep automatic SDR color interpretation");
     WritePrivateProfileStringW(L"General", L"CheckForUpdates", L"0", path.c_str());
+    Check(!llcv::settings::LoadFromIni(path).settings.showFpsBadge,
+          "legacy profile without FPS preference starts hidden");
+    for (bool visible : {true, false}) {
+        Check(llcv::settings::SaveFpsBadge(path, visible), "save FPS shortcut preference");
+        const auto reopened = llcv::settings::LoadFromIni(path).settings;
+        Check(reopened.showFpsBadge == visible && !reopened.checkForUpdates,
+              "FPS on and off survive reload without rewriting other preferences");
+    }
     Check(llcv::settings::LoadFromIni(path).settings.preventSleep,
           "legacy profile without the new key defaults to sleep prevention");
     DeleteFileW(path.c_str()); // Preserve the following new-profile test's precondition.
@@ -528,6 +537,7 @@ void TestRoundTrip(const std::wstring& path) {
     saved.capture40Fps = true;
     saved.allowUnlistedFps = true;
     saved.showDiagnosticConsole = true;
+    saved.showFpsBadge = true;
     saved.skipStartupSettings = true;
     saved.checkForUpdates = false;
     saved.preventSleep = false;
@@ -547,6 +557,7 @@ void TestRoundTrip(const std::wstring& path) {
     Check(loaded.playbackGpuId == saved.playbackGpuId, "playback GPU preference round trip");
     Check(loaded.uiLanguage == saved.uiLanguage, "language round trip");
     Check(loaded.settingsLightTheme, "light settings theme round trip");
+    Check(loaded.showFpsBadge, "saving the settings dialog preserves FPS preference");
     Check(loaded.audioMode == saved.audioMode, "audio mode round trip");
     Check(loaded.wasapiBufferMs == saved.wasapiBufferMs,
           "audio buffer round trip");

@@ -258,7 +258,7 @@ with or without Ctrl/Alt/Shift. All valid assigned keys continue to work in the 
 | --- | --- |
 | `F2` | Open the default settings page (finish-recording confirmation when recording) |
 | `Tab` | Show/hide live diagnostics |
-| `F` | Show/hide playback FPS only, including interpolated frames submitted for display (video mode) |
+| `F` | Show/hide playback FPS, including interpolated frames submitted for display (video mode). The app remembers this choice across restarts. |
 | `F3` | Show/hide the audio meter over video (audio-only has its own view) |
 | `F5` | Restore source-resolution 1:1 size (video mode) |
 | `F6` | Toggle selected upscaling (video mode) |

@@ -475,6 +475,7 @@ LoadResult LoadFromIni(const std::wstring& path) {
         : ReadBool(path, L"Video", L"DisplayMatchesCapture");
     settings.showDiagnosticConsole =
         ReadBool(path, L"Diagnostics", L"ShowConsole");
+    settings.showFpsBadge = ReadBool(path, L"Diagnostics", L"ShowFpsBadge");
     return result;
 }
 
@@ -645,6 +646,7 @@ static DWORD WriteSettings(const std::wstring& file, const AppSettings& settings
     WriteInt(path, L"Video", L"RifeHudMode", std::clamp(settings.rifeHudMode, 0, 2));
     WriteInt(path, L"Diagnostics", L"ShowConsole",
              settings.showDiagnosticConsole ? 1 : 0);
+    WriteInt(path, L"Diagnostics", L"ShowFpsBadge", settings.showFpsBadge ? 1 : 0);
     return path.error;
 }
 
@@ -742,6 +744,14 @@ bool SaveVfgPlayback(const std::wstring& path, bool enabled, unsigned long* erro
     return UpdateIniAtomically(path, [&](const auto& temporary) {
         IniWriter writer{temporary};
         WriteInt(writer, L"Video", L"VfgPlaybackEnabled", enabled ? 1 : 0);
+        return writer.error;
+    }, error);
+}
+
+bool SaveFpsBadge(const std::wstring& path, bool visible, unsigned long* error) {
+    return UpdateIniAtomically(path, [&](const auto& temporary) {
+        IniWriter writer{temporary};
+        WriteInt(writer, L"Diagnostics", L"ShowFpsBadge", visible ? 1 : 0);
         return writer.error;
     }, error);
 }

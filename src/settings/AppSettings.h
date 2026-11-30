@@ -161,6 +161,7 @@ struct AppSettings {
     int nisSharpnessPercent = 15; // 0..100; default 0.15. Display processing only.
     bool cmaaPreserve = false; // Retain the existing HIGH default for old profiles.
     bool showDiagnosticConsole = false;
+    bool showFpsBadge = false;
     bool skipStartupSettings = false;
     bool checkForUpdates = true;
     bool preventSleep = true;

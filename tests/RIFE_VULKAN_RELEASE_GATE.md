@@ -50,6 +50,40 @@
   until completion or confirmed device loss. The UI limit is not a process
   exit timeout for an unresponsive driver.
 
+## v2.4.3 preparation
+
+- Branch `release/v2.4.3`, fresh Release x64 build `build-v2430-release`.
+  Recording, VFG and bundled RIFE are enabled; VFG pacing diagnostics are off.
+- Checked legacy/default FPS display, both persisted values, preservation of
+  unrelated keys and the Tab-to-FPS transition. Late and busy remain separate
+  diagnostics; neither interrupts playback with a notice.
+- Matching full-range RGB24 VFG inputs use a same-size shared RGBA8 copy.
+  Limited-range, other formats, size mismatches and multisampled inputs
+  do not qualify. No diagnostic upload, direct repack or timing change ships.
+  On this machine, `Rgb24RepackerTests --compare-native-copy` compared every
+  output byte of a synthetic 3840×2160 frame against the original video processor.
+- Earlier diagnostic A/B, GC573 and RTX 3080, RGB24 60 fps, VFG Medium:
+  30-second runs, excluding the first five seconds. At QHD neither path
+  missed an eligible deadline (0/2,984 each); ready-only p95 changed
+  from 5.84–5.88 to 5.39–5.47 ms. At 4K the late-pair rate changed from
+  13.81–17.49% to 0.47–0.67%. These are readiness measurements, not
+  end-to-end latency, and are not a claim about other hardware.
+- A separate smoke run of the EXE from the release ZIP negotiated QHD60
+  RGB24 on the GC573. VFG Medium with the separate runtime generated 537
+  frames; one pair was late, none busy. Live settings were unchanged.
+  This was a playback check, not another performance benchmark.
+- The full Release CTest run passed 203/204. SettingsStoreTests reported
+  Win32 access denied saving the independent capture/display fixture;
+  it passed twice afterward in fresh temporary directories (standalone,
+  then serial CTest). The final serial run also passed the hardware and
+  WARP RGB24 repacker tests and the release interpolation policy test.
+  No product change was made for the transient failure; its cause was not
+  established.
+- Verified the staged portable files, independently extracted ZIP and CMake
+  install tree; all 111 ZIP files match the installer's manifest by installed
+  path and SHA-256. Setup reports version 2.4.3.0. A fresh install and an
+  in-place upgrade on a separate Windows installation were not exercised.
+
 ## v2.4.2 preparation
 
 - Release branch: `release/v2.4.2`; build directory: `build-v2420-release`.

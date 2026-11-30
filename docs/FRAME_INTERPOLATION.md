@@ -18,7 +18,7 @@ Frame interpolation inserts a generated frame between two captured frames. It sm
 - VFG works with standard low-latency output, VSync, and exclusive fullscreen. F7 toggles playback without clearing the checkbox. The last on/off choice survives reopening settings with F2 and restarting the app.
 - With VSync, the display needs at least twice the capture rate (e.g. 30 fps at 60 Hz, or 60 fps at 120 Hz). If refresh or frame-admission timing is unavailable, playback uses original frames. Legacy Compatibility (Blt) output is not supported.
 - Ada and Blackwell use NVIDIA's native path. RTX 30 (SM 8.6) is experimental exact-runtime compatibility, verified on RTX 3080. This is not official support or a guarantee for every RTX 30 model.
-- **Tab diagnostics** reports generated and late jobs. LLCV displays an original frame when a job misses its deadline. High-resolution support does not guarantee doubled output at every rate.
+- If a generated frame is late or the previous job is still running, LLCV shows the original without a pop-up. **Tab diagnostics** counts missed deadlines and busy skips separately.
 - **F** shows only playback FPS, including generated frames submitted for display.
 - To use VFG for the first time, open **Settings → Frame interpolation → Download VFG components**. Confirm to download the pinned package (about 416 MiB) from the [NVIDIA package server](https://pypi.nvidia.com/nvidia-vfx/). LLCV verifies it and installs the required DLLs for the current Windows user. No sign-in or admin access is required. The base installer does not bundle NVIDIA DLLs or VFG models.
 - Playback works if the download or verification fails. Retry from the same button. Ordinary playback and F7 never start a download.
