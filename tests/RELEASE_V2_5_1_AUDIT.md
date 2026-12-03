@@ -30,5 +30,13 @@ not optical latency or a hardware claim for other RTX generations.
   performance measurement or an installation test.
 - SHA-256 (ZIP): `c9d2dd34b2616ee3610e943e438b3af2a129b12d96a55ef16bf2c7276de30c73`.
 - SHA-256 (Setup): `3f16d2c7f6e68770d49342bd92b053e6a5c1908efa26950abe025905e52a1c8b`.
-- The full 207-test gate is running. Clean installation and upgrade in a
-  separate Windows environment have not been verified.
+- The full CTest run finished in 1,254.60 seconds: 206 of 207 tests passed.
+  `RecordingStorageCrash_av1` failed the completed-prefix packet threshold
+  once. The unchanged test and recording sources were checked against v2.5.0;
+  the test executable's code section and all three FFmpeg DLL hashes matched.
+  Standalone runs passed 3/3 on v2.5.1 and 2/2 on v2.5.0, each recovering 330
+  video and 516 audio packets. The original CTest entry also passed on an
+  isolated rerun (13.01 seconds). No threshold, fixture or product code
+  was changed in response to this failure.
+- Clean installation and upgrade in a separate Windows environment have
+  not been verified.
