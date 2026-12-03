@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.0.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.1.md) · [English](README.en.md)
 
 <br>
 
@@ -17,13 +17,13 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.5.0 업데이트
+## 2.5.1 업데이트
 
-NVIDIA VFG에서 비압축 FHD 120Hz SDR 입력의 게임 FPS를 자동으로 인식합니다. 30fps 게임은 60fps로, 60fps 게임은 120fps로 보간하고, 40fps·120fps 영상이나 판정이 어려운 구간은 원본으로 재생합니다.
+NVIDIA VFG의 **FPS 자동 인식**이 FHD·QHD·4K의 비압축 SDR 60Hz·120Hz 입력을 지원합니다. 30fps는 60fps로, 60fps는 120fps로 보간하며 일정한 패턴을 찾지 못하면 원본을 재생합니다.
 
-VFG를 불러오는 동안에도 원본 영상이 재생됩니다. `Tab` 진단에서 초당 화면 변화 횟수를 볼 수 있고, 녹화 중 오디오가 잠깐 누락된 뒤 소리가 앞서던 문제도 완화했습니다.
+120Hz 영상 연결이 거부되면 같은 해상도에서 60Hz 캡처를 다시 시도합니다. VSync에서 기한이 지난 원본은 건너뛰며, 오디오 전용이나 RIFE를 사용해도 기존 캡처 FPS 설정이 유지됩니다.
 
-[2.5.0 변경 내역](docs/release-notes-v2.5.0.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.1 변경 내역](docs/release-notes-v2.5.1.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

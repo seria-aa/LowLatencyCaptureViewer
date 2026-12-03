@@ -85,7 +85,7 @@ HRESULT ConfigureVideoPin(
     CaptureColorMetadata* acceptedCandidateColor = nullptr,
     bool allowUnlistedFps = false,
     GUID* acceptedCandidateSubtype = nullptr,
-    CaptureRateRange range = {});
+    CaptureRateRange range = {}, bool* driverRejectedFormat = nullptr);
 // Strict timing check used at negotiation and after graph connection.
 bool IsRequestedFrameRate(const AM_MEDIA_TYPE* mediaType, int fps);
 inline constexpr HRESULT kRequestedFrameRateMismatch =

@@ -882,7 +882,7 @@ void UpdateInterpolationAvailability(SettingsControls* state) {
     for(HWND child:{state->rifeAutoUiLabel,state->rifeAutoUiCombo})SetSettingsControlVisible(child,page&&showRife);
     SetSettingsText(state->rifeScaleLabel,tr(L"품질",L"Quality"));
     SetSettingsText(state->rifeQualityCheck,autoRate
-        ? tr(L"완료 대기 (게임 FPS 자동 인식에서는 꺼짐)",L"Wait for frames (off in Detect game FPS)")
+        ? tr(L"완료 대기 (FPS 자동 인식에서는 꺼짐)",L"Wait for frames (off in Auto-detect FPS)")
         : tr(L"생성 프레임 완료 대기 (지연 증가)",L"Wait for generated frames (increases latency)"));
     if(SendMessageW(state->rifeScaleCombo,CB_GETCOUNT,0,0)!=2){
         SendMessageW(state->rifeScaleCombo,CB_RESETCONTENT,0,0);

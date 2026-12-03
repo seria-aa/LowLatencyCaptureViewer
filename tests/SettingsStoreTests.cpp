@@ -493,12 +493,23 @@ void TestCaptureFrameRatePersistence(const std::wstring& path) {
     restored=LoadFromIni(path).settings;
     Check(restored.videoFrameRate==120&&!restored.detectGameFrameRate,
         "fixed 120 fps remains distinct from game FPS detection");
-    if(!CheckWin32(WritePrivateProfileStringW(L"Video",L"FrameRate",L"60",path.c_str())&&
+    restored.videoFrameRate=60;
+    restored.detectGameFrameRate=true;
+    if(!CheckSaved(path,restored,"save auto FPS with 60 fps capture"))return;
+    restored=LoadFromIni(path).settings;
+    Check(restored.videoFrameRate==60&&restored.detectGameFrameRate,
+        "60 Hz auto FPS survives reopening");
+    restored.detectGameFrameRate=false;
+    if(!CheckSaved(path,restored,"switch to fixed 60 fps"))return;
+    restored=LoadFromIni(path).settings;
+    Check(restored.videoFrameRate==60&&!restored.detectGameFrameRate,
+        "fixed 60 fps remains distinct from auto FPS");
+    if(!CheckWin32(WritePrivateProfileStringW(L"Video",L"FrameRate",L"30",path.c_str())&&
         WritePrivateProfileStringW(L"Video",L"DetectGameFrameRate",L"1",path.c_str()),
         "write incompatible game FPS fixture"))return;
     restored=LoadFromIni(path).settings;
-    Check(restored.videoFrameRate==60&&!restored.detectGameFrameRate,
-        "a stray detection flag cannot change an explicit 60 fps request");
+    Check(restored.videoFrameRate==30&&!restored.detectGameFrameRate,
+        "a stray detection flag cannot change an explicit 30 fps request");
 }
 
 void TestRoundTrip(const std::wstring& path) {

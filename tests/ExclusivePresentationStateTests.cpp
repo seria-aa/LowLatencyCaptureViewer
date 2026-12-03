@@ -60,6 +60,18 @@ int main() {
               "generated presentation cannot reuse its admission credit for the original");
         Check(SetEvent(signal)!=FALSE && admission.Wait(10)==S_OK && admission.Ready(),
               "next signal independently admits the original");
+        const VfgOriginalDeadline originalSlot{16'666};
+        Check(!VfgOriginalDeadline{}.Expired(100'000) &&
+              originalSlot.WaitMs(10'500)==6 &&
+              originalSlot.WaitMs(16'665)==0 && !originalSlot.Expired(16'665) &&
+              originalSlot.WaitMs(16'666)==0 && originalSlot.Expired(16'666),
+              "auto-native original waits stay inside the capture slot and expire at its boundary");
+        Check(originalSlot.Expired(24'000) && admission.Ready() && !admission.WaitHandle(),
+              "a readiness credit acquired before a render overrun can admit the next capture");
+        admission.Presented();
+        Check(SetEvent(signal)!=FALSE && originalSlot.Expired(24'000) && !admission.Ready() &&
+              admission.Poll()==S_OK,
+              "skipping a late original before polling leaves its readiness signal for the next capture");
         admission.Presented();
         VfgSecondSlotRecovery recovery;
         recovery.ObserveRequest(true, 1);

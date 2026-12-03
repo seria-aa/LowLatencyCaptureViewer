@@ -84,6 +84,49 @@ same capture, no generated Present, and subsequent interpolation at both
 source rates. This verifies app submissions, not monitor scan-out or 120 Hz
 VSync hardware timing.
 
+### 4K scaler interaction
+
+Add `--smoke-test-cadence-upscale 4k` on the private diagnostic build for
+FHD or QHD input. Check the connected input layout, a 3840×2160 swap chain,
+and `CMAA2 -> NIS active=1` before interpreting `submit.csv`. On GC573 +
+RTX 3080, 4K output with VFG Medium kept both detected rates working with
+FHD NV12 60 Hz (low latency and 144 Hz VSync) and QHD RGB24 120 Hz (low
+latency and exclusive). All 87 injected *midpoint* stalls in those runs
+submitted the matching original instead and recovered afterward.
+
+For a separate VSync test, use FHD NV12 60 Hz with the same 4K output and
+use `--smoke-test-cadence-stall-original` instead of the midpoint stall.
+It delays the renderer after a generated 60→120 frame, before checking the
+next DXGI credit. The original audit reproduced the issue: all eight marked
+originals were submitted 24–26 ms after capture, after their 16.67 ms slot.
+Run `python tests/CheckVfgCadenceFallback.py --vsync-original <run-dir>` to
+check that the expired originals are not submitted and 60→120 resumes on a
+later capture. This is separate from the same-frame fallback when a midpoint
+itself is late.
+
+With the original 120 fps input options, use the low-latency display and add
+`--smoke-test-cadence-reject-120` to exercise a rejected video pin connection
+after selecting the 120 fps format. The capture log should show a retry on
+the same resolution and manually selected format at 60 fps. Check the final
+negotiated layout and both detected rates in the trace, not just the retry
+message.
+
+After the fixes, the original-slot test skipped all eight expired originals
+and resumed 60→120 after about 33.3 ms each time. The rejected-120 test
+reconnected at FHD NV12 60 fps and submitted 482 midpoints in the 30 fps
+phases and 700 in the 60 fps phases.
+
+Unstalled 30-second comparisons with the same 4K CMAA2→NIS output:
+
+| Input / display | Before: mean VFG GPU time / late midpoints | After: mean VFG GPU time / late midpoints |
+| --- | --- | --- |
+| FHD NV12 60 / VSync | 2.874 ms / 10 | 2.846 ms / 11 |
+| QHD RGB24 120 / low latency | 3.272 ms / 6 | 3.413 ms / 21, 3.270 ms / 4, 3.250 ms / 1 |
+
+The first QHD run had a cluster of late midpoints; it did not repeat.
+These are VFG GPU-stage measurements and submission counts, not optical
+display latency or a guarantee for other GPUs.
+
 For a held-upload A/B, use the same patterned low-latency command above
 without the injected stall. Add `--smoke-test-cadence-upload-baseline`
 only to the control runs: it uploads the original even when the plan holds

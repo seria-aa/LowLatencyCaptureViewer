@@ -1698,6 +1698,9 @@ int main(int argc, char** argv) {
         TestExclusiveScanLifecycle();
         TestSettingsModeFlow();
         TestUnsupportedVideoModeStatus();
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+        TestAutoFpsSettings();
+#endif
         Require(profileBytes()==beforeProfile,"controller fixtures leave the isolated profile unchanged");
         CoUninitialize();
         return 0;

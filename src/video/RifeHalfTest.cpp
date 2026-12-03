@@ -361,7 +361,7 @@ struct Half::Impl {
         trace.init(stream);
 #endif
     }
-    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,[[maybe_unused]] unsigned vfg120Multiplier) {
+    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,[[maybe_unused]] unsigned vfg120Multiplier, int64_t vfgAutoSlotUs) {
         bool paced120=false;
 #ifdef LLCV_RIFE_OPTIONAL
         vfgSecondTicket=0;
@@ -433,7 +433,9 @@ struct Half::Impl {
 #endif
             history=true;parity=1-parity;status=Status::Pending;return nullptr;
         }
-        if(paced120&&Now()>=arrival+7'333){
+        const bool autoPaced=paced120||vfgAutoSlotUs>0;
+        const auto autoDeadline=arrival+(vfgAutoSlotUs>0?vfgAutoSlotUs:8'333)-1'000;
+        if(autoPaced&&Now()>=autoDeadline){
             parity=1-parity; // retain the current endpoint, but do not queue stale output
             ++late;++modeLate[ScaleIndex(scale)];status=Status::Late;return nullptr;
         }
@@ -474,14 +476,14 @@ struct Half::Impl {
         Cu(unpack(output,images[2].surface,W,H,stream),"RIFE output unpack");}Cu(cudaEventRecord(gpuEnd,stream),"RIFE timing finish");timingPending=true;cudaExternalSemaphoreSignalParams signal{};signal.params.fence.value=ticket;Cu(cudaSignalExternalSemaphoresAsync(&semaphore,&signal,1,stream),"RIFE output signal");
         // Quality comparison explicitly trades responsiveness for seeing the
         // selected model. It still has one job and a bounded, cancellable wait.
-        const auto deadline=paced120?arrival+7'333:CompletionDeadlineUs(arrival,Now(),fps,quality);
+        const auto deadline=autoPaced?autoDeadline:CompletionDeadlineUs(arrival,Now(),fps,quality);
         const auto remaining=deadline-Now();
         if(remaining>0&&!FenceReady(firstTicket)){
             ResetEvent(complete);Hr(fence->SetEventOnCompletion(firstTicket,complete),"RIFE completion event");
             // Millisecond rounding of an 8.33ms budget can wake *after* the
             // deadline even when CUDA completed in time. Sleep for the coarse
             // portion, then use a bounded pause loop for the final sub-ms gap.
-            if(quality&&!paced120){
+            if(quality&&!autoPaced){
                 while(!FenceReady()&&Now()<deadline&&requested.load()&&qualityComparison.load()&&selectedScale.load()==scale
 #ifdef LLCV_FLYHIGH_TEST
                     &&!IsFlyHigh()&&providerEpoch.load()==providerTicket
@@ -509,7 +511,7 @@ struct Half::Impl {
         HarvestTiming();
         if(!requested.load(std::memory_order_acquire)||selectedScale.load()!=scale||qualityComparison.load()!=quality
 #ifdef LLCV_RIFE_OPTIONAL
-            ||(paced120&&intentChanges.load(std::memory_order_acquire)!=submittedIntent)
+            ||(autoPaced&&intentChanges.load(std::memory_order_acquire)!=submittedIntent)
 #endif
 #ifdef LLCV_FLYHIGH_TEST
             ||IsFlyHigh()||providerEpoch.load()!=providerTicket
@@ -974,7 +976,7 @@ void Half::Invalidate(){
     flyHighFailed_=false;
 #endif
 failed_=false;}
-ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* vd,ID3D11VideoContext* vc,ID3D11VideoProcessor* processor,ID3D11VideoProcessorEnumerator* owner,ID3D11Texture2D* source,int width,int height,int fps,int64_t arrival,unsigned vfg120Multiplier){
+ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* vd,ID3D11VideoContext* vc,ID3D11VideoProcessor* processor,ID3D11VideoProcessorEnumerator* owner,ID3D11Texture2D* source,int width,int height,int fps,int64_t arrival,unsigned vfg120Multiplier,int64_t vfgAutoSlotUs){
 #ifdef LLCV_FLYHIGH_TEST
     if(IsFlyHigh()){
         impl_.reset();failed_=false;
@@ -1083,7 +1085,7 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
             if(impl_->Idle())impl_->LoadModel(selected);
             return nullptr;
         }
-        return impl_->Submit(source,processor,owner,fps,arrival,vfg120Multiplier);
+        return impl_->Submit(source,processor,owner,fps,arrival,vfg120Multiplier,vfgAutoSlotUs);
     }catch(const std::exception& e){
 #ifdef LLCV_RIFE_OPTIONAL
         if(!*fallbackDetail.load()){

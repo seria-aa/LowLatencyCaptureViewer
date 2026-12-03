@@ -1,4 +1,5 @@
 #include "video/DirectShowVideoFormat.h"
+#include "video/AutoFpsCapturePolicy.h"
 #include "video/HdrPolicy.h"
 
 #include <dvdmedia.h>
@@ -20,6 +21,52 @@ void Check(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "FAILED: %s\n", message);
     ++failures;
+}
+
+void TestAutoFpsCaptureRetry() {
+    using namespace llcv::video;
+    using Stage=AutoFpsFailureStage;
+    static_assert(CanRetryAutoFpsMode(true,120,kRequestedFrameRateMismatch));
+    static_assert(CanRetryAutoFpsMode(true,120,VFW_E_TYPE_NOT_ACCEPTED));
+    static_assert(CanRetryAutoFpsMode(true,120,E_FAIL,Stage::SubmitVideoFormat));
+    static_assert(CanRetryAutoFpsMode(true,120,HRESULT_FROM_WIN32(ERROR_INVALID_DATA),Stage::ValidateVideoLayout));
+    static_assert(!CanRetryAutoFpsMode(true,120,E_FAIL));
+    static_assert(!CanRetryAutoFpsMode(true,120,E_ACCESSDENIED,Stage::SubmitVideoFormat));
+    static_assert(!CanRetryAutoFpsMode(true,120,HRESULT_FROM_WIN32(ERROR_BUSY),Stage::SubmitVideoFormat));
+    static_assert(!CanRetryAutoFpsMode(false,120,kRequestedFrameRateMismatch));
+    static_assert(!CanRetryAutoFpsMode(true,60,kRequestedFrameRateMismatch));
+    static_assert(Prefer60HzVSyncCapture(59) && Prefer60HzVSyncCapture(60) && Prefer60HzVSyncCapture(144));
+    static_assert(!Prefer60HzVSyncCapture(0) && !Prefer60HzVSyncCapture(50) &&
+                  !Prefer60HzVSyncCapture(119) && !Prefer60HzVSyncCapture(120));
+    static_assert(AutoFpsRetryFormat(VideoPixelFormat::Auto,VideoPixelFormat::Yuy2)==VideoPixelFormat::Yuy2);
+    static_assert(AutoFpsRetryFormat(VideoPixelFormat::Nv12,VideoPixelFormat::Auto)==VideoPixelFormat::Nv12);
+    FakeVideoPin pin;
+    pin.modes={{60,3840,2160,120}};
+    pin.echoAcceptedFormat=true;
+    pin.rejectedRate=120;
+    DWORD bytes=0;
+    UINT32 stride=0;
+    int configuredFps=0;
+    VideoPixelFormat format=VideoPixelFormat::Auto;
+    bool rejected=false;
+    const auto negotiate=[&](int rate) {
+        return ConfigureVideoPin(&pin,3840,2160,rate,VideoPixelFormat::Nv12,
+            bytes,stride,configuredFps,format,nullptr,true,nullptr,false,nullptr,{},&rejected);
+    };
+    const auto failure=negotiate(120);
+    Check(failure==E_FAIL&&rejected&&pin.attemptedRates==std::vector<int>{120},
+          "manual 120 fails without attempting a different frame rate");
+    if(CanRetryAutoFpsMode(true,120,failure,rejected?Stage::SubmitVideoFormat:Stage::Negotiation)) {
+        Check(SUCCEEDED(negotiate(60)) && configuredFps==60 && stride==3840 &&
+              format==VideoPixelFormat::Nv12 && pin.attemptedRates==std::vector<int>{120,60},
+              "automatic retry retains 4K NV12 and verifies the 60 fps driver readback");
+    } else {
+        Check(false,"automatic 120 fps can retry a rejected exact video format");
+    }
+    pin.countFails=true;
+    rejected=true;
+    Check(negotiate(120)==E_FAIL&&!rejected,
+          "generic failure querying capabilities is not reported as rejected format submission");
 }
 
 void TestPixelFormatHelpers() {
@@ -1368,6 +1415,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--faults") return RunVideoFaultInjection();
     if (argc == 2 && std::string(argv[1]) == "--stress") return RunVideoLayoutStress();
     TestPixelFormatHelpers();
+    TestAutoFpsCaptureRetry();
     TestVideoInfo2Details();
     TestColorMetadataMerge();
     TestChangingDriverCapabilities();
