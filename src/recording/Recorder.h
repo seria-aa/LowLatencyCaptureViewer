@@ -36,7 +36,7 @@ private:
     struct Packet { Microsoft::WRL::ComPtr<IMFMediaBuffer> buffer; LONGLONG time=0, duration=0; uint64_t pauseGeneration=0; bool video=false; };
     void Run(std::wstring path);
     void PrepareQueues(); // Worker only; shared by deterministic regression fixtures.
-    void PushAudioChunks(const BYTE* data, long length, LONGLONG start, uint64_t pauseGeneration);
+    void PushAudioChunks(const BYTE* data, long length, LONGLONG start, uint64_t pauseGeneration, size_t silenceBytes=0);
     void Fail(HRESULT, Operation operation=Operation::Encoder) noexcept;
     void UpdateStorage(IMFByteStream* stream);
     enum class WorkerActivity : unsigned { Starting, Waiting, Storage, Video, Audio, WriteVideo, WriteAudio, Finalizing };
@@ -70,6 +70,7 @@ private:
     Options options_{};
     FrameLimiter videoLimiter_{};
     LONGLONG audioAnchor_=-1;
+    LONGLONG previousAudioSourceEnd_=-1, previousAudioArrivalEnd_=-1;
     uint64_t audioFrames_=0;
     std::atomic<bool> busy_{false}, stop_{false};
     std::atomic<HRESULT> result_{S_OK};

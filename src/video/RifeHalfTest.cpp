@@ -27,8 +27,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 namespace llcv::rife_test {
 namespace {
@@ -128,8 +130,14 @@ void CaptureSequence(const uint8_t* nv12,int width,int height,unsigned stride,in
 struct Half::Impl {
 #ifdef LLCV_RIFE_OPTIONAL
     std::unique_ptr<VfgLive> vfg;
+    std::future<void> vfgLoading;
+    uint64_t vfgLoadIntent=0;
+    bool vfgLoadUnverified=false;
     uint64_t vfgCaptureGeneration=0;
     std::array<uint64_t,2> vfgInputGenerations{};
+    uint64_t vfgSecondTicket=0, vfgThirdsIntent=0;
+    int64_t vfgSecondDeadline=0;
+    Ptr<ID3D11VideoProcessorInputView> vfgSecondView;
 #endif
 #ifdef LLCV_RIFE_TRAJECTORY
     DeadlineTrace trace;
@@ -144,7 +152,7 @@ struct Half::Impl {
         Ptr<ID3D11Texture2D> texture;Ptr<ID3D11VideoProcessorOutputView> output;
         cudaExternalMemory_t memory=nullptr;cudaMipmappedArray_t mip=nullptr;
         cudaArray_t array=nullptr;cudaSurfaceObject_t surface=0;
-    } images[3];
+    } images[4];
     Ptr<ID3D11Fence> fence;HANDLE complete=nullptr,timer=nullptr;cudaExternalSemaphore_t semaphore=nullptr;cudaStream_t stream=nullptr;CUcontext cudaContext=nullptr;
     UINT64 serial=0,ticket=0;UINT parity=0;bool history=false;int64_t previousArrival=0,originalAt=0;
     cudaEvent_t gpuBegin=nullptr,gpuEnd=nullptr;bool timingPending=false;
@@ -194,8 +202,8 @@ struct Half::Impl {
             fwprintf(stderr,L"[rife-pair] saved actual inference input and output: %s\n",folder.c_str());
         }catch(const std::exception& e){++pairSaveFailures;fprintf(stderr,"[rife-pair] save failed: %s\n",e.what());}
     }
-    bool FenceReady() const {
-        const auto progress=SharedFenceProgress(fence->GetCompletedValue(),ticket);
+    bool FenceReady(UINT64 target=0) const {
+        const auto progress=SharedFenceProgress(fence->GetCompletedValue(),target?target:ticket);
         if(progress==SharedFenceState::DeviceRemoved){
             const auto reason=device->GetDeviceRemovedReason();
             Hr(FAILED(reason)?reason:DXGI_ERROR_DEVICE_REMOVED,"RIFE shared D3D11 fence");
@@ -301,18 +309,26 @@ struct Half::Impl {
         Hr(vd->CreateVideoProcessorEnumerator(&content,&nativeEnum),"RIFE native enumerator");Hr(vd->CreateVideoProcessor(nativeEnum.Get(),0,&native),"RIFE native processor");
         RECT rect{0,0,LONG(W),LONG(H)};vc->VideoProcessorSetStreamAutoProcessingMode(native.Get(),0,FALSE);vc->VideoProcessorSetStreamFrameFormat(native.Get(),0,D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);vc->VideoProcessorSetStreamSourceRect(native.Get(),0,TRUE,&rect);vc->VideoProcessorSetStreamDestRect(native.Get(),0,TRUE,&rect);vc->VideoProcessorSetOutputTargetRect(native.Get(),TRUE,&rect);
         vc1->VideoProcessorSetOutputColorSpace1(native.Get(),DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        for(auto& image:images)ImageInit(image);
+        for(int i=0;i<3;++i)ImageInit(images[i]);
         Hr(device->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&fence)),"RIFE fence");HANDLE handle=nullptr;Hr(fence->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&handle),"RIFE fence handle");cudaExternalSemaphoreHandleDesc sem{};sem.type=cudaExternalSemaphoreHandleTypeD3D11Fence;sem.handle.win32.handle=handle;const auto imported=cudaImportExternalSemaphore(&semaphore,&sem);CloseHandle(handle);Cu(imported,"RIFE fence import");
         complete=CreateEventW(nullptr,FALSE,FALSE,nullptr);timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);Check(complete&&timer,"RIFE timer/event");
         auto root=RuntimeFolder();
 #ifdef LLCV_RIFE_OPTIONAL
         if(IsVfg(initialScale)){
             vfg=std::make_unique<VfgLive>();
-            vfg->Init(VfgDirectory(),selected,W,H,initialScale==Scale::VfgMedium,stream);
+            const auto directory=VfgDirectory();
+            vfgLoading=std::async(std::launch::async,[this,directory,selected,initialScale]{
+                CudaContextScope current(cudaContext);
+                Check(bool(current),"VFG loader context activation");
+                const auto begin=Now();
+                vfg->Init(directory,selected,W,H,initialScale==Scale::VfgMedium,stream);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
-            if(vfgInputTrial!=VfgInputTrial::Default)
-                vfg->reuseInputs=vfgInputTrial==VfgInputTrial::Reuse;
+                if(vfgInputTrial!=VfgInputTrial::Default)
+                    vfg->reuseInputs=vfgInputTrial==VfgInputTrial::Reuse;
 #endif
+                fprintf(stderr,"[vfg] background setup %.1f ms\n",(Now()-begin)/1000.);
+            });
+            status=Status::Pending;
             scale=initialScale;activeScale.store(scale);return;
         }
 #endif
@@ -345,7 +361,15 @@ struct Half::Impl {
         trace.init(stream);
 #endif
     }
-    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival) {
+    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,[[maybe_unused]] unsigned vfg120Multiplier) {
+        bool paced120=false;
+#ifdef LLCV_RIFE_OPTIONAL
+        vfgSecondTicket=0;
+        paced120=vfg&&vfg120Multiplier>=2;
+        const bool thirds=paced120&&vfg120Multiplier==3;
+        const uint64_t submittedIntent=intentChanges.load(std::memory_order_acquire);
+        if(thirds&&!images[3].texture)ImageInit(images[3]);
+#endif
 #ifdef LLCV_FLYHIGH_TEST
         const auto providerTicket=providerEpoch.load(std::memory_order_acquire);
         if(IsFlyHigh()){history=false;status=Status::Pending;return nullptr;}
@@ -409,14 +433,31 @@ struct Half::Impl {
 #endif
             history=true;parity=1-parity;status=Status::Pending;return nullptr;
         }
+        if(paced120&&Now()>=arrival+7'333){
+            parity=1-parity; // retain the current endpoint, but do not queue stale output
+            ++late;++modeLate[ScaleIndex(scale)];status=Status::Late;return nullptr;
+        }
         const bool quality=qualityComparison.load(std::memory_order_acquire);
 #ifdef LLCV_RIFE_TRAJECTORY
         const auto submitUs=trace.anchor?Now():0;
 #endif
-        const UINT current=parity;parity=1-parity;const auto available=++serial;ticket=++serial;Hr(context->Signal(fence.Get(),available),"RIFE input signal");context->Flush();
+        const UINT current=parity;parity=1-parity;const auto available=++serial;
+        const auto firstTicket=++serial;ticket=firstTicket;
+        Hr(context->Signal(fence.Get(),available),"RIFE input signal");context->Flush();
         cudaExternalSemaphoreWaitParams wait{};wait.params.fence.value=available;Cu(cudaWaitExternalSemaphoresAsync(&semaphore,&wait,1,stream),"RIFE input wait");Cu(cudaEventRecord(gpuBegin,stream),"Interpolation timing start");
 #ifdef LLCV_RIFE_OPTIONAL
-        if(vfg)vfg->Process({images[0].array,images[1].array},vfgInputGenerations,current,images[2].array,stream);else
+        if(vfg){
+            vfg->PreparePair({images[0].array,images[1].array},vfgInputGenerations,current,thirds?3u:2u,stream);
+            vfg->Generate(1,images[2].array,stream);
+            if(thirds){
+                // Separate surfaces and fence values let D3D consume the first
+                // result without waiting on the second CUDA invocation.
+                cudaExternalSemaphoreSignalParams first{};first.params.fence.value=firstTicket;
+                Cu(cudaSignalExternalSemaphoresAsync(&semaphore,&first,1,stream),"VFG first third signal");
+                ticket=++serial;
+                vfg->Generate(2,images[3].array,stream);
+            }
+        }else
 #endif
         {Cu(pack(images[1-current].surface,images[current].surface,input,W,H,stream),"RIFE input pack");
 #ifdef LLCV_RIFE_AUTO_UI_TEST
@@ -433,13 +474,14 @@ struct Half::Impl {
         Cu(unpack(output,images[2].surface,W,H,stream),"RIFE output unpack");}Cu(cudaEventRecord(gpuEnd,stream),"RIFE timing finish");timingPending=true;cudaExternalSemaphoreSignalParams signal{};signal.params.fence.value=ticket;Cu(cudaSignalExternalSemaphoresAsync(&semaphore,&signal,1,stream),"RIFE output signal");
         // Quality comparison explicitly trades responsiveness for seeing the
         // selected model. It still has one job and a bounded, cancellable wait.
-        const auto deadline=CompletionDeadlineUs(arrival,Now(),fps,quality);const auto remaining=deadline-Now();
-        if(remaining>0&&!FenceReady()){
-            ResetEvent(complete);Hr(fence->SetEventOnCompletion(ticket,complete),"RIFE completion event");
+        const auto deadline=paced120?arrival+7'333:CompletionDeadlineUs(arrival,Now(),fps,quality);
+        const auto remaining=deadline-Now();
+        if(remaining>0&&!FenceReady(firstTicket)){
+            ResetEvent(complete);Hr(fence->SetEventOnCompletion(firstTicket,complete),"RIFE completion event");
             // Millisecond rounding of an 8.33ms budget can wake *after* the
             // deadline even when CUDA completed in time. Sleep for the coarse
             // portion, then use a bounded pause loop for the final sub-ms gap.
-            if(quality){
+            if(quality&&!paced120){
                 while(!FenceReady()&&Now()<deadline&&requested.load()&&qualityComparison.load()&&selectedScale.load()==scale
 #ifdef LLCV_FLYHIGH_TEST
                     &&!IsFlyHigh()&&providerEpoch.load()==providerTicket
@@ -452,10 +494,10 @@ struct Half::Impl {
             }else{
                 const auto sleepMs=remaining>1500?DWORD((remaining-1500)/1000):0;
                 if(sleepMs)WaitForSingleObject(complete,sleepMs);
-                while(!FenceReady()&&Now()<deadline&&requested.load(std::memory_order_relaxed))YieldProcessor();
+                while(!FenceReady(firstTicket)&&Now()<deadline&&requested.load(std::memory_order_relaxed))YieldProcessor();
             }
         }
-        const bool completed=FenceReady();
+        const bool completed=FenceReady(firstTicket);
         const auto decision=Now();
         const bool ready=completed&&decision<=deadline;
 #ifdef LLCV_RIFE_TRAJECTORY
@@ -466,6 +508,9 @@ struct Half::Impl {
 #endif
         HarvestTiming();
         if(!requested.load(std::memory_order_acquire)||selectedScale.load()!=scale||qualityComparison.load()!=quality
+#ifdef LLCV_RIFE_OPTIONAL
+            ||(paced120&&intentChanges.load(std::memory_order_acquire)!=submittedIntent)
+#endif
 #ifdef LLCV_FLYHIGH_TEST
             ||IsFlyHigh()||providerEpoch.load()!=providerTicket
 #endif
@@ -478,11 +523,26 @@ struct Half::Impl {
         if(!ready){++late;++modeLate[ScaleIndex(scale)];status=Status::Late;return nullptr;}
         if(pairAfterJobs&&++completedPairs==pairAfterJobs)pairRequested=true;
         if(pairRequested.exchange(false)&&!IsVfg(scale))SavePair(fps,pairPreviousArrival,arrival,quality);
-        Hr(context->Wait(fence.Get(),ticket),"RIFE output acquire");
-        if(ownerEnum.Get()!=originalEnum){generatedView.Reset();ownerEnum=originalEnum;Hr(vd->CreateVideoProcessorInputView(images[2].texture.Get(),ownerEnum.Get(),&desc,&generatedView),"RIFE generated input view");}
+        Hr(context->Wait(fence.Get(),firstTicket),"RIFE output acquire");
+        if(ownerEnum.Get()!=originalEnum){
+            generatedView.Reset();ownerEnum=originalEnum;
+#ifdef LLCV_RIFE_OPTIONAL
+            vfgSecondView.Reset();
+#endif
+            Hr(vd->CreateVideoProcessorInputView(images[2].texture.Get(),ownerEnum.Get(),&desc,&generatedView),"RIFE generated input view");
+        }
+#ifdef LLCV_RIFE_OPTIONAL
+        if(thirds){
+            if(!vfgSecondView)Hr(vd->CreateVideoProcessorInputView(images[3].texture.Get(),ownerEnum.Get(),&desc,&vfgSecondView),"VFG second third view");
+            vfgSecondTicket=ticket;vfgThirdsIntent=submittedIntent;vfgSecondDeadline=arrival+15'666;
+        }
+#endif
         status=Status::Active;return generatedView.Get();
     }
     ~Impl(){
+#ifdef LLCV_RIFE_OPTIONAL
+        if(vfgLoading.valid())vfgLoading.wait(); // Loader owns the effect and borrows this stream.
+#endif
         CudaContextScope current(cudaContext);
         if(stream)cudaStreamSynchronize(stream);
 #ifdef LLCV_RIFE_OPTIONAL
@@ -902,6 +962,9 @@ void Half::Invalidate(){
     vulkanFailedIntent_.reset();
 #endif
     if(impl_){impl_->history=false;
+#ifdef LLCV_RIFE_OPTIONAL
+    impl_->vfgSecondTicket=0;
+#endif
 #ifdef LLCV_RIFE_AUTO_UI_TEST
     impl_->uiReset=true;
 #endif
@@ -911,7 +974,7 @@ void Half::Invalidate(){
     flyHighFailed_=false;
 #endif
 failed_=false;}
-ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* vd,ID3D11VideoContext* vc,ID3D11VideoProcessor* processor,ID3D11VideoProcessorEnumerator* owner,ID3D11Texture2D* source,int width,int height,int fps,int64_t arrival){
+ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* vd,ID3D11VideoContext* vc,ID3D11VideoProcessor* processor,ID3D11VideoProcessorEnumerator* owner,ID3D11Texture2D* source,int width,int height,int fps,int64_t arrival,unsigned vfg120Multiplier){
 #ifdef LLCV_FLYHIGH_TEST
     if(IsFlyHigh()){
         impl_.reset();failed_=false;
@@ -956,13 +1019,16 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
 #ifdef LLCV_INTERPOLATION_RELEASE
     namespace runtime = llcv::vfg_runtime;
     const bool isVfg = IsVfg(selected);
+    // Associate a failure with the request that started the attempt, even if
+    // the user toggles playback while initialization or inference is running.
+    auto attemptIntent = isVfg ? intentChanges.load(std::memory_order_acquire) : 0;
     const auto runtimeStage = isVfg && (!impl_ || impl_->scale != selected || failed_)
         ? runtime::GetStatus().stage : runtime::Stage::Idle;
-    const bool initializingWithoutVerifiedRuntime = isVfg && (!impl_ || impl_->scale != selected) &&
+    bool initializingWithoutVerifiedRuntime = isVfg && (!impl_ || impl_->scale != selected) &&
         runtimeStage != runtime::Stage::Ready;
     if (failed_ && failedScale_ == selected &&
-        !(isVfg && runtime::CanRetryWithInstalledRuntime(failedVfgWithoutVerifiedRuntime_, runtimeStage))) {
-        status = isVfg && failedVfgWithoutVerifiedRuntime_ && runtime::InProgress(runtimeStage)
+        !(isVfg && failedVfg_.CanRetry(attemptIntent, runtimeStage))) {
+        status = isVfg && failedVfg_.withoutVerifiedRuntime && runtime::InProgress(runtimeStage)
             ? Status::Pending : Status::Failed;
         return nullptr;
     }
@@ -972,6 +1038,25 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
     failed_=false;
     try{
 #ifdef LLCV_RIFE_OPTIONAL
+        if(impl_ && impl_->vfgLoading.valid()){
+            if(impl_->vfgLoading.wait_for(std::chrono::seconds(0))!=std::future_status::ready){
+                status=Status::Pending;return nullptr;
+            }
+            // If settings changed during loading, let the normal replacement
+            // path below discard that result without latching its failure.
+            if(impl_->scale==selected && impl_->W==UINT(width) && impl_->H==UINT(height)){
+#ifdef LLCV_INTERPOLATION_RELEASE
+                try { impl_->vfgLoading.get(); }
+                catch (...) {
+                    attemptIntent=impl_->vfgLoadIntent;
+                    initializingWithoutVerifiedRuntime=impl_->vfgLoadUnverified;
+                    throw;
+                }
+#else
+                impl_->vfgLoading.get();
+#endif
+            }
+        }
         if(!impl_||impl_->scale!=selected){
             fallbackDetail.store(L"");PrepareOptionalRuntime(selected,width);
         }
@@ -983,14 +1068,22 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
 #ifdef LLCV_RIFE_OPTIONAL
         if(impl_&&impl_->scale!=selected&&(IsVfg(impl_->scale)||IsVfg(selected)))impl_.reset();
 #endif
-        if(!impl_){impl_=std::make_unique<Impl>();impl_->Initialize(d,c,vd,vc,width,height,fps,selected);return nullptr;}
+        if(!impl_){
+            impl_=std::make_unique<Impl>();
+#if defined(LLCV_INTERPOLATION_RELEASE) && defined(LLCV_RIFE_OPTIONAL)
+            impl_->vfgLoadIntent=attemptIntent;
+            impl_->vfgLoadUnverified=initializingWithoutVerifiedRuntime;
+#endif
+            impl_->Initialize(d,c,vd,vc,width,height,fps,selected);
+            return nullptr;
+        }
         CudaContextScope current(impl_->cudaContext);Check(bool(current),"RIFE context activation");
         if(impl_->scale!=selected){
             impl_->history=false;status=Status::Pending;
             if(impl_->Idle())impl_->LoadModel(selected);
             return nullptr;
         }
-        return impl_->Submit(source,processor,owner,fps,arrival);
+        return impl_->Submit(source,processor,owner,fps,arrival,vfg120Multiplier);
     }catch(const std::exception& e){
 #ifdef LLCV_RIFE_OPTIONAL
         if(!*fallbackDetail.load()){
@@ -1001,13 +1094,44 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
 #endif
         fprintf(stderr,"[rife-live] fallback to original: %s\n",e.what());impl_.reset();failed_=true;failedScale_=selected;
 #ifdef LLCV_INTERPOLATION_RELEASE
-        failedVfgWithoutVerifiedRuntime_=initializingWithoutVerifiedRuntime;
-        status=failedVfgWithoutVerifiedRuntime_ && runtime::InProgress(runtimeStage) ? Status::Pending : Status::Failed;
+        failedVfg_={attemptIntent,initializingWithoutVerifiedRuntime};
+        status=initializingWithoutVerifiedRuntime && runtime::InProgress(runtimeStage) ? Status::Pending : Status::Failed;
 #else
         status=Status::Failed;
 #endif
         return nullptr;}
 }
+#ifdef LLCV_RIFE_OPTIONAL
+void Half::DiscardVfgPair(){
+    if(impl_){impl_->history=false;impl_->vfgSecondTicket=0;}
+}
+void Half::WaitVfgAutoOriginal(int64_t target){
+    if(!impl_ || !impl_->vfg || target<=Now())return;
+    impl_->originalAt=target;
+    WaitOriginalSlot(120);
+}
+ID3D11VideoProcessorInputView* Half::TakeVfgSecondThird(ID3D11VideoProcessorEnumerator* owner){
+    if(!impl_||!impl_->vfgSecondTicket)return nullptr;
+    auto& live=*impl_;
+    const auto second=std::exchange(live.vfgSecondTicket,uint64_t{0});
+    if(!requested.load(std::memory_order_acquire)||selectedScale.load()!=live.scale||
+       intentChanges.load(std::memory_order_acquire)!=live.vfgThirdsIntent||live.ownerEnum.Get()!=owner)
+        return nullptr;
+    try{
+        // Do not block a second capture slot on inference. If the result
+        // was not already ready, use the current original instead.
+        if(Now()>=live.vfgSecondDeadline||!live.FenceReady(second)){
+            ++late;++modeLate[ScaleIndex(live.scale)];status=Status::Late;
+            return nullptr;
+        }
+        Hr(live.context->Wait(live.fence.Get(),second),"VFG second third acquire");
+        return live.vfgSecondView.Get();
+    }catch(const std::exception& e){
+        fprintf(stderr,"[vfg] second third: %s\n",e.what());status=Status::Failed;
+        return nullptr;
+    }
+}
+#endif
 void Half::ScheduleOriginalSlot(int fps,[[maybe_unused]] int64_t arrival){
 #ifdef LLCV_FLYHIGH_TEST
     if(flyHigh_&&fps>0)flyHigh_->originalAt=Now()+500000/fps;

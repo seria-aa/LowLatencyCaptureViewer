@@ -14,12 +14,16 @@ constexpr bool InProgress(Stage stage) noexcept {
 constexpr bool CanStartDownload(Stage stage) noexcept {
     return stage == Stage::Idle || stage == Stage::Failed;
 }
-// A renderer failure can be retried once the missing runtime becomes usable,
-// but an initialization/inference failure against a verified runtime stays
-// latched rather than repeatedly resetting CUDA on every capture frame.
 constexpr bool CanRetryWithInstalledRuntime(bool failedWithoutVerifiedRuntime, Stage stage) noexcept {
     return failedWithoutVerifiedRuntime && stage == Stage::Ready;
 }
+struct RendererFailure {
+    uint64_t intent = 0;
+    bool withoutVerifiedRuntime = false;
+    constexpr bool CanRetry(uint64_t currentIntent, Stage stage) const noexcept {
+        return currentIntent != intent || CanRetryWithInstalledRuntime(withoutVerifiedRuntime,stage);
+    }
+};
 struct Status {
     Stage stage = Stage::Idle;
     unsigned percent = 0;

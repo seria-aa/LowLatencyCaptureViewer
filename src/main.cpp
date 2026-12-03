@@ -60,6 +60,8 @@
 #include "capture/VideoOnlyStart.h"
 #include "capture/LatestVideoSample.h"
 #include "diagnostics/CaptureFrameRateMonitor.h"
+#include "diagnostics/ContentFrameRateMonitor.h"
+#include "video/Vfg120Cadence.h"
 #ifdef LLCV_RECORDING
 #include "recording/Recorder.h"
 #include "recording/RecordingGpuIndicator.h"
@@ -165,6 +167,11 @@ static bool g_useScrgbPrototype = false;
 #include "video/PlaybackGpu.h"
 #endif
 static std::atomic<llcv::presentation::VfgBlock> g_vfgPresentationBlock{llcv::presentation::VfgBlock::None};
+#ifdef LLCV_RIFE_OPTIONAL
+// One observation for Tab. Do not leave a live rate on screen if capture
+// stops altogether and there are no further callbacks to clear the estimate.
+static std::atomic<uint64_t> g_vfgAutoObservation{0};
+#endif
 #endif
 #ifdef LLCV_SPATIAL_PROTOTYPE
 #include "video/SpatialUpscaler.h"
@@ -194,11 +201,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.4.3-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.0-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.4.3-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.0-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.4.3";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.0";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -556,6 +563,50 @@ static std::atomic<double> g_osdPresentFps{0.0};
 static std::atomic<bool> g_captureFrameRateOverdelivery{false};
 static std::atomic<bool> g_osdVisible{false};
 static std::atomic<bool> g_fpsOsdVisible{false};
+// UI increments the session on open; results from a previous Tab session
+// cannot replace its warm-up indicator. The FPS badge never requests sampling.
+static std::atomic<uint32_t> g_contentSession{0};
+static std::atomic<uint64_t> g_contentSample{0};
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+static bool g_contentBaselineSmoke = false; // Set before playback for isolated A/B only.
+static bool g_vfgCadenceSmoke = false;
+static bool g_vfgCadencePattern = false;
+static bool g_vfgCadenceStall = false; // Isolated patterned smoke only.
+static bool g_vfgCadenceUploadBaseline = false; // Diagnostic A/B: same timing, upload held originals.
+// Four bounded NV12 fixtures, selected by real capture sequence number so
+// a missed callback remains a missed sample (not a slower synthetic clock).
+static BYTE* CadenceSmokePicture(uint64_t sequence, size_t bytes, int pitch) {
+    constexpr size_t pixels=1920*1080, size=pixels*3/2;
+    if(!g_vfgCadencePattern || pitch!=1920 || bytes!=size || !sequence)return nullptr;
+    static const uint64_t first=sequence;
+    static std::array<std::vector<BYTE>,4> images=[]{
+        std::array<std::vector<BYTE>,4> frames;
+        for(size_t k=0;k<frames.size();++k){
+            auto& frame=frames[k];frame.resize(size,128);
+            for(size_t y=0;y<1080;++y)for(size_t x=0;x<1920;++x)
+                frame[y*1920+x]=BYTE(32+((x+4*k+y/2)%128));
+        }
+        return frames;
+    }();
+    constexpr unsigned repeats[]={4,2,3,1};
+    const auto index=sequence-first;
+    return images[(index/repeats[(index/720)%4])%4].data();
+}
+#endif
+static bool SampleDiagnosticContent() {
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+    if (g_contentBaselineSmoke) return false;
+#endif
+    return g_osdVisible.load(std::memory_order_acquire);
+}
+static int ContentRateTenths(uint64_t nowMs) {
+    const uint64_t sample = g_contentSample.load(std::memory_order_relaxed);
+    const unsigned value = static_cast<uint16_t>(sample);
+    if (!value || (sample >> 48) != static_cast<uint16_t>(g_contentSession.load()) ||
+        static_cast<uint32_t>(nowMs) - static_cast<uint32_t>(sample >> 16) > 1500u)
+        return -1;
+    return int(value) - 1;
+}
 static std::atomic<bool> g_audioOsdVisible{false};
 static std::atomic<int> g_audioOsdHoverTarget{0}; // 0 = none, 1 = left, 2 = right
 static std::atomic<int> g_audioPeakLeft{0};
@@ -2637,6 +2688,18 @@ struct DirectD3D11Renderer {
     llcv::presentation::Readiness presentationReadiness;
 #ifdef LLCV_RIFE_TEST
     llcv::presentation::VfgSecondSlotRecovery vfgSecondSlotRecovery;
+#ifdef LLCV_RIFE_OPTIONAL
+    llcv::video::Vfg120Cadence vfg120Cadence;
+    llcv::video::Vfg120ImmediatePacing vfg120Immediate;
+    llcv::video::Vfg120FrameMatch vfg120Frames;
+    llcv::video::Vfg120Cadence::Plan vfg120Plan{};
+    bool vfg120Eligible=false;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+    unsigned cadenceSamples=0, cadence30=0, cadence60=0, cadence120=0, cadenceStarts=0, cadenceSkippedUploads=0;
+#endif
+    uint64_t vfg120Intent=0;
+    uint64_t vfg120OutputGeneration=0;
+#endif
     unsigned vfgRefreshHz=0;
     uint64_t vfgNextRefreshCheckMs=0;
 #endif
@@ -2829,6 +2892,13 @@ struct DirectD3D11Renderer {
 #ifdef LLCV_RIFE_TEST
         rifeHalf.Reset();
         vfgSecondSlotRecovery={};
+#ifdef LLCV_RIFE_OPTIONAL
+        vfg120Cadence.Reset();
+        vfg120Frames.Reset();
+        vfg120Eligible=false;
+        vfg120Immediate.Reset();
+        g_vfgAutoObservation.store(0,std::memory_order_relaxed);
+#endif
         vfgRefreshHz=0;
         vfgNextRefreshCheckMs=0;
         g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::None);
@@ -4641,136 +4711,72 @@ struct DirectD3D11Renderer {
             vfgRefreshHz=display.dmDisplayFrequency;
         return vfgRefreshHz;
     }
+#ifdef LLCV_RIFE_OPTIONAL
+    void ObserveVfgCadence(const BYTE* data,size_t size,size_t pitch,int64_t arrival,uint64_t sequence,
+                           VideoPixelFormat sourceFormat,bool decoded) {
+        using namespace llcv::rife_test;
+        using namespace llcv::video;
+        const auto revision=intentChanges.load(std::memory_order_acquire);
+        const bool eligible=g_settings.detectGameFrameRate&&g_settings.videoFrameRate==120&&!g_settings.capture40Fps&&
+            !decoded&&captureWidth==1920&&captureHeight==1080&&Near120(captureFps)&&
+            !hdrOutput&&adapterVendor==0x10de&&requested.load(std::memory_order_acquire)&&
+            IsVfg(selectedScale.load(std::memory_order_acquire))&&
+            llcv::presentation::VfgPresentationBlock(g_settings.presentationMode,captureFps,
+                g_settings.presentationMode==PresentationMode::VSync?VfgRefreshHz():0,
+                presentationReadiness.Enabled(),true)==llcv::presentation::VfgBlock::None;
+        bool observe=eligible;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+        // Observe real captures even on a mismatched monitor. Never override
+        // display eligibility: a predicted slot is not a generated Present.
+        observe|=g_vfgCadenceSmoke && !decoded && !hdrOutput && captureWidth==1920 &&
+            captureHeight==1080 && Near120(captureFps);
+#endif
+        if(!observe&&!vfg120Eligible)return;
+        if(eligible!=vfg120Eligible||vfg120Intent!=revision||
+           vfg120OutputGeneration!=outputConfigurationGeneration){
+            vfg120Cadence.Reset();
+            vfg120Frames.Reset();
+            vfg120Immediate.Reset();
+        }
+        vfg120Intent=revision;
+        vfg120OutputGeneration=outputConfigurationGeneration;
+        vfg120Eligible=eligible;
+        vfg120Plan={};
+        if(!observe)return;
+        size_t rows=static_cast<size_t>(captureHeight),rowBytes=static_cast<size_t>(captureWidth);
+        using Layout=Vfg120FrameMatch::Layout;
+        auto layout=Layout::Rgb;
+        switch(sourceFormat){
+        case VideoPixelFormat::Nv12: rows+=rows/2;layout=Layout::Nv12;break;
+        case VideoPixelFormat::Yuy2: rowBytes*=2;layout=Layout::Yuy2;break;
+        case VideoPixelFormat::Uyvy: rowBytes*=2;layout=Layout::Uyvy;break;
+        case VideoPixelFormat::Rgb24: rowBytes*=3;break;
+        case VideoPixelFormat::Rgb32: rowBytes*=4;layout=Layout::Bgrx;break;
+        default: vfg120Eligible=false;return;
+        }
+        bool same=false;
+        if(!vfg120Frames.Observe(data,size,pitch,rowBytes,rows,same,layout)){
+            vfg120Cadence.Reset();
+            vfg120Frames.Reset();
+            return;
+        }
+        vfg120Plan=vfg120Cadence.Observe(same,arrival,sequence);
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+        if(g_vfgCadenceSmoke){
+            const auto fps=vfg120Plan.SourceFps();
+            cadence30+=fps==30; cadence60+=fps==60; cadence120+=fps==120;
+            cadenceStarts+=vfg120Plan.slot==Vfg120Cadence::Slot::Start;
+            if(++cadenceSamples%120==0)
+                fwprintf(stderr,L"[cadence-smoke] display=%u eligible=%d samples=%u rate30=%u rate60=%u rate120=%u undecided=%u predicted_starts=%u\n",
+                    VfgRefreshHz(),int(eligible),cadenceSamples,cadence30,cadence60,cadence120,
+                    cadenceSamples-cadence30-cadence60-cadence120,cadenceStarts);
+        }
+#endif
+    }
+#endif
 #endif
 
-    HRESULT presentUploaded([[maybe_unused]] int64_t arrivalUs=0,ID3D11VideoProcessorInputView* generatedInput=nullptr) {
-#ifdef LLCV_RIFE_TEST
-        bool waitForOriginalSlot=false;
-        bool generatedOnly=false;
-#endif
-        const bool cmaaRequestChanged=cmaaNisAppliedRequest!=g_cmaaNisRequest.load(std::memory_order_acquire);
-        if(cmaaRequestChanged) {
-            const HRESULT hr=configureVideoOutput(captureWidth,captureHeight);
-            if(FAILED(hr))return hr;
-        }
-#ifdef LLCV_VSR_FEATURE
-        // Apply on the render owner immediately before processing the next
-        // frame. Never call D3D from the UI thread or rebuild for an F6 press.
-        const HRESULT vsrHr = applyVsrMode();
-        if (FAILED(vsrHr)) return vsrHr;
-        // Acknowledge on the render owner, including rapid toggles back to the
-        // already-applied state. Do not claim ON for HDR/native/downscale bypass.
-        if (cmaaNisAppliedRequest != -1 && (cmaaRequestChanged ||
-            g_transientHudContent.load(std::memory_order_acquire)==TransientHudContent::CmaaNisPending)) {
-            ShowTransientHud(cmaaNisAppliedRequest < 0 ? TransientHudContent::CmaaNisOff
-                : FAILED(cmaaNisStatus) ? TransientHudContent::CmaaNisFailed
-                : cmaaNisPipeline.Enabled() ? TransientHudContent::CmaaNisOn
-                : TransientHudContent::CmaaNisScaleBypass);
-        }
-#endif
-        const HRESULT visibility = pollOcclusion();
-        if (visibility != S_OK) return visibility;
-#ifdef LLCV_RIFE_TEST
-        if(!generatedInput) {
-            using namespace llcv::rife_test;
-#ifdef LLCV_FLYHIGH_TEST
-            static thread_local uint64_t notifiedProvider=0;
-            const auto currentProvider=providerEpoch.load();
-            if(notifiedProvider!=currentProvider){rifeNotifications={};notifiedProvider=currentProvider;}
-#endif
-            if(toggleEvery){static unsigned frames=0;if(++frames%toggleEvery==0)Request(!requested.load());}
-            if(cycleScales){static unsigned frames=0;if(++frames%180==0)NextScale();}
-            const bool wantsInterpolation=requested.load(std::memory_order_acquire);
-            const auto scale=selectedScale.load(std::memory_order_acquire);
-            const auto mode=g_settings.presentationMode;
-            const bool syncVfg=wantsInterpolation&&IsVfg(scale)&&mode==PresentationMode::VSync;
-            const unsigned refreshHz=syncVfg?VfgRefreshHz():0;
-            auto modeBlock=wantsInterpolation&&IsVfg(scale)
-                ? llcv::presentation::VfgPresentationBlock(mode,captureFps,refreshHz,presentationReadiness.Enabled())
-                : llcv::presentation::VfgBlock::None;
-            vfgSecondSlotRecovery.ObserveRequest(syncVfg&&modeBlock==llcv::presentation::VfgBlock::None,
-                syncVfg?intentChanges.load(std::memory_order_acquire):0);
-            if(vfgSecondSlotRecovery.OriginalOnly())
-                modeBlock=llcv::presentation::VfgBlock::SyncRecovering;
-            g_vfgPresentationBlock.store(modeBlock,std::memory_order_relaxed);
-            if(!wantsInterpolation){
-#ifdef LLCV_RIFE_OPTIONAL
-                if(!componentsEnabled.load())rifeHalf.Reset();else
-#endif
-                rifeHalf.Invalidate();status=Status::Off;
-            }
-            else if(hdrOutput||
-#ifdef LLCV_RIFE_VULKAN
-                (VulkanSelected()&&!SupportsVulkanSdrTexture(inputFormat))||
-#endif
-#ifdef LLCV_RIFE_OPTIONAL
-                (inputFormat!=DXGI_FORMAT_NV12&&inputFormat!=DXGI_FORMAT_YUY2&&inputFormat!=DXGI_FORMAT_B8G8R8X8_UNORM&&inputFormat!=DXGI_FORMAT_R8G8B8A8_UNORM&&inputFormat!=DXGI_FORMAT_P010)||
-#else
-                inputFormat!=DXGI_FORMAT_NV12||
-#endif
-                !SupportsInput(scale,captureWidth,captureHeight)||
-                captureFps<24||captureFps>60||(adapterVendor!=0x10de&&!VulkanSelected())||
-                modeBlock!=llcv::presentation::VfgBlock::None||
-                (!IsVfg(scale)&&llcv::presentation::UsesVSync(mode))) {
-                rifeHalf.Invalidate();status=Status::Unsupported;
-            }else {
-                if(arrivalUs<=0)arrivalUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-#ifdef LLCV_VFG_PACING_DIAGNOSTIC
-                const bool measureVfg=!vfgPacingTraceFile.empty()&&IsVfg(scale);
-                if(measureVfg)rifeHalf.BeginVfgPacingSample(arrivalUs,captureWidth,captureHeight,captureFps);
-#endif
-                auto* view=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,captureFps,arrivalUs);
-#ifdef LLCV_VFG_PACING_DIAGNOSTIC
-                if(measureVfg)rifeHalf.RecordVfgPacingDecision(arrivalUs);
-#endif
-                if(view) {
-                    const auto result=presentUploaded(arrivalUs,view);
-                    if(result==S_OK){
-                        ++generated;
-                        ++modeGenerated[ScaleIndex(activeScale.load())];
-                        if(OsdTrackingActive())g_videoPresentedFrames.fetch_add(1,std::memory_order_relaxed);
-                        waitForOriginalSlot=llcv::presentation::UseVfgOriginalTimer(mode,captureFps,refreshHz);
-                        if(waitForOriginalSlot)rifeHalf.ScheduleOriginalSlot(captureFps,arrivalUs);
-                        if(syncVfg){
-                            // The generated Present consumed the first credit.
-                            // Admit the original separately before drawing it.
-                            const HRESULT ready=presentationReadiness.Wait(llcv::presentation::VfgOriginalWaitMs(refreshHz));
-                            if(FAILED(ready)) return ready;
-                            if(ready==S_FALSE){
-                                // Drop just this expired original instead of queuing it
-                                // without a DXGI credit. Leave the handle armed so the
-                                // next available slot presents the latest capture sample.
-                                fwprintf(stderr,L"[video] VSync second-slot readiness timed out; retrying after original playback.\n");
-                                vfgSecondSlotRecovery.TimedOut(captureFps);
-                                g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::SyncRecovering);
-                                status=Status::Unsupported;
-                                rifeHalf.Invalidate();
-                                generatedOnly=true;
-                            }
-                        }
-                    }
-                    else if(result==DXGI_STATUS_OCCLUDED)return result;
-                    else {Request(false);status=Status::Failed;rifeHalf.Invalidate();const auto removed=device->GetDeviceRemovedReason();if(FAILED(removed))return removed;}
-                }
-                else if(status.load(std::memory_order_acquire)==Status::Failed){
-                    // A removed D3D11 device is a renderer failure, not a missed interpolation slot.
-                    const auto removed=device->GetDeviceRemovedReason();
-                    if(FAILED(removed))return removed;
-                }
-            }
-            if(const auto notice=rifeNotifications.Observe(requested.load(std::memory_order_acquire),
-                selectedScale.load(),status.load(std::memory_order_acquire),intentChanges.load(std::memory_order_acquire))){
-                const auto current=*notice;
-                ShowTransientHud(current==Status::Off?TransientHudContent::RifeOff:
-                    current==Status::Active?TransientHudContent::RifeOn:
-                    current==Status::Unsupported?TransientHudContent::RifeUnavailable:
-                    current==Status::Failed?TransientHudContent::RifeFailed:TransientHudContent::RifePending);
-            }
-            // A generated frame really was presented and counted above.
-            // The caller must not count or time a second, unpresented original.
-            if(generatedOnly) return S_FALSE;
-        }
-#endif
+    HRESULT drawUploadedFrame(ID3D11VideoProcessorInputView* generatedInput) {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = generatedInput?generatedInput:inputViews[activeUploadSurface];
@@ -4844,7 +4850,216 @@ struct DirectD3D11Renderer {
         diagnosticOverlayUs = std::chrono::duration<double, std::micro>(
             diagnosticOverlayEnd - diagnosticVideoEnd).count();
 #endif
-        if (FAILED(hr)) return hr;
+        return hr;
+    }
+
+    HRESULT presentUploaded([[maybe_unused]] int64_t arrivalUs=0,ID3D11VideoProcessorInputView* generatedInput=nullptr
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+                            ,const BYTE* heldPixels=nullptr,UINT heldStride=0
+#endif
+                            ) {
+#ifdef LLCV_RIFE_TEST
+        bool waitForOriginalSlot=false;
+        bool generatedOnly=false;
+#ifdef LLCV_RIFE_OPTIONAL
+        bool vfg120Generated=false;
+        int64_t autoOriginalAt=0;
+#endif
+#endif
+        const bool cmaaRequestChanged=cmaaNisAppliedRequest!=g_cmaaNisRequest.load(std::memory_order_acquire);
+        if(cmaaRequestChanged) {
+            const HRESULT hr=configureVideoOutput(captureWidth,captureHeight);
+            if(FAILED(hr))return hr;
+        }
+#ifdef LLCV_VSR_FEATURE
+        // Apply on the render owner immediately before processing the next
+        // frame. Never call D3D from the UI thread or rebuild for an F6 press.
+        const HRESULT vsrHr = applyVsrMode();
+        if (FAILED(vsrHr)) return vsrHr;
+        // Acknowledge on the render owner, including rapid toggles back to the
+        // already-applied state. Do not claim ON for HDR/native/downscale bypass.
+        if (cmaaNisAppliedRequest != -1 && (cmaaRequestChanged ||
+            g_transientHudContent.load(std::memory_order_acquire)==TransientHudContent::CmaaNisPending)) {
+            ShowTransientHud(cmaaNisAppliedRequest < 0 ? TransientHudContent::CmaaNisOff
+                : FAILED(cmaaNisStatus) ? TransientHudContent::CmaaNisFailed
+                : cmaaNisPipeline.Enabled() ? TransientHudContent::CmaaNisOn
+                : TransientHudContent::CmaaNisScaleBypass);
+        }
+#endif
+        const HRESULT visibility = pollOcclusion();
+        if (visibility != S_OK) return visibility;
+#ifdef LLCV_RIFE_TEST
+        if(!generatedInput) {
+            using namespace llcv::rife_test;
+#ifdef LLCV_FLYHIGH_TEST
+            static thread_local uint64_t notifiedProvider=0;
+            const auto currentProvider=providerEpoch.load();
+            if(notifiedProvider!=currentProvider){rifeNotifications={};notifiedProvider=currentProvider;}
+#endif
+            if(toggleEvery){static unsigned frames=0;if(++frames%toggleEvery==0)Request(!requested.load());}
+            if(cycleScales){static unsigned frames=0;if(++frames%180==0)NextScale();}
+            const bool wantsInterpolation=requested.load(std::memory_order_acquire);
+            const auto scale=selectedScale.load(std::memory_order_acquire);
+            const auto mode=g_settings.presentationMode;
+            const bool syncVfg=wantsInterpolation&&IsVfg(scale)&&mode==PresentationMode::VSync;
+            const unsigned refreshHz=syncVfg?VfgRefreshHz():0;
+            auto modeBlock=wantsInterpolation&&IsVfg(scale)
+                ? llcv::presentation::VfgPresentationBlock(mode,captureFps,refreshHz,presentationReadiness.Enabled(),
+                    g_settings.detectGameFrameRate && !g_settings.capture40Fps)
+                : llcv::presentation::VfgBlock::None;
+            vfgSecondSlotRecovery.ObserveRequest(syncVfg&&modeBlock==llcv::presentation::VfgBlock::None,
+                syncVfg?intentChanges.load(std::memory_order_acquire):0);
+            if(vfgSecondSlotRecovery.OriginalOnly())
+                modeBlock=llcv::presentation::VfgBlock::SyncRecovering;
+            g_vfgPresentationBlock.store(modeBlock,std::memory_order_relaxed);
+#ifdef LLCV_RIFE_OPTIONAL
+            const bool autoVfg120=wantsInterpolation&&IsVfg(scale)&&vfg120Eligible&&
+               modeBlock==llcv::presentation::VfgBlock::None&&
+               vfg120Intent==intentChanges.load(std::memory_order_acquire);
+            // A mode change can revoke a predicted hold. Its capture sample
+            // is still owned by the caller, so draw the actual original then.
+            if(heldPixels && !(autoVfg120 && vfg120Plan.slot==llcv::video::Vfg120Cadence::Slot::Hold))
+                upload(heldPixels,heldStride);
+            if(autoVfg120&&!syncVfg)autoOriginalAt=vfg120Immediate.Take(vfg120Plan,arrivalUs);
+            else vfg120Immediate.Reset();
+            g_vfgAutoObservation.store(autoVfg120 ? (GetTickCount64()<<8) |
+                unsigned(vfg120Plan.SourceFps()) : 0,std::memory_order_relaxed);
+            if(autoVfg120){
+                using Slot=llcv::video::Vfg120Cadence::Slot;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                const bool traceAuto=!vfgPacingTraceFile.empty();
+                if(traceAuto)rifeHalf.BeginVfgPacingSample(arrivalUs,captureWidth,captureHeight,vfg120Plan.SourceFps());
+#endif
+                g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::None,std::memory_order_relaxed);
+                switch(vfg120Plan.slot){
+                case Slot::Unlocked:
+                case Slot::UnstableInput:
+                case Slot::Native:
+                    rifeHalf.DiscardVfgPair();
+                    g_vfgPresentationBlock.store(vfg120Plan.slot==Slot::Native
+                        ?llcv::presentation::VfgBlock::Native120:vfg120Plan.slot==Slot::UnstableInput
+                        ?llcv::presentation::VfgBlock::UnstableInput:llcv::presentation::VfgBlock::AwaitingCadence,
+                        std::memory_order_relaxed);
+                    status=Status::Unsupported;
+                    break;
+                case Slot::Seed:
+                    // Cache just this endpoint. Never bridge an unknown or long run.
+                    rifeHalf.DiscardVfgPair();
+                    [[fallthrough]];
+                case Slot::Start:
+                    generatedInput=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,
+                        enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,
+                        vfg120Plan.SourceFps(),arrivalUs,2);
+                    break;
+                case Slot::Original:
+                    break;
+                case Slot::Hold:
+                    // 30→60: leave the last image for one more refresh.
+                    // No Present means the current DXGI credit stays armed.
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                    if(heldPixels && g_vfgCadenceSmoke && ++cadenceSkippedUploads%120==0)
+                        fwprintf(stderr,L"[cadence-smoke] hold-uploads-skipped=%u\n",cadenceSkippedUploads);
+                    if(traceAuto)rifeHalf.RecordVfgPacingDecision(arrivalUs);
+#endif
+                    return S_FALSE;
+                }
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                if(traceAuto)rifeHalf.RecordVfgPacingDecision(arrivalUs);
+#endif
+                vfg120Generated=generatedInput!=nullptr;
+                if(status.load(std::memory_order_acquire)==Status::Failed){
+                    const auto removed=device->GetDeviceRemovedReason();
+                    if(FAILED(removed))return removed;
+                }
+            }else
+#endif
+            if(!wantsInterpolation){
+#ifdef LLCV_RIFE_OPTIONAL
+                if(!componentsEnabled.load())rifeHalf.Reset();else
+#endif
+                rifeHalf.Invalidate();status=Status::Off;
+            }
+            else if(hdrOutput||
+#ifdef LLCV_RIFE_VULKAN
+                (VulkanSelected()&&!SupportsVulkanSdrTexture(inputFormat))||
+#endif
+#ifdef LLCV_RIFE_OPTIONAL
+                (inputFormat!=DXGI_FORMAT_NV12&&inputFormat!=DXGI_FORMAT_YUY2&&inputFormat!=DXGI_FORMAT_B8G8R8X8_UNORM&&inputFormat!=DXGI_FORMAT_R8G8B8A8_UNORM&&inputFormat!=DXGI_FORMAT_P010)||
+#else
+                inputFormat!=DXGI_FORMAT_NV12||
+#endif
+                !SupportsInput(scale,captureWidth,captureHeight)||
+                captureFps<24||captureFps>60||(adapterVendor!=0x10de&&!VulkanSelected())||
+                modeBlock!=llcv::presentation::VfgBlock::None||
+                (!IsVfg(scale)&&llcv::presentation::UsesVSync(mode))) {
+                rifeHalf.Invalidate();status=Status::Unsupported;
+            }else {
+                if(arrivalUs<=0)arrivalUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                const bool measureVfg=!vfgPacingTraceFile.empty()&&IsVfg(scale);
+                if(measureVfg)rifeHalf.BeginVfgPacingSample(arrivalUs,captureWidth,captureHeight,captureFps);
+#endif
+                auto* view=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,captureFps,arrivalUs);
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                if(measureVfg)rifeHalf.RecordVfgPacingDecision(arrivalUs);
+#endif
+                if(view) {
+                    const auto result=presentUploaded(arrivalUs,view);
+                    if(result==S_OK){
+                        ++generated;
+                        ++modeGenerated[ScaleIndex(activeScale.load())];
+                        if(OsdTrackingActive())g_videoPresentedFrames.fetch_add(1,std::memory_order_relaxed);
+                        waitForOriginalSlot=llcv::presentation::UseVfgOriginalTimer(mode,captureFps,refreshHz);
+                        if(waitForOriginalSlot)rifeHalf.ScheduleOriginalSlot(captureFps,arrivalUs);
+                        if(syncVfg){
+                            // The generated Present consumed the first credit.
+                            // Admit the original separately before drawing it.
+                            const HRESULT ready=presentationReadiness.Wait(llcv::presentation::VfgOriginalWaitMs(refreshHz));
+                            if(FAILED(ready)) return ready;
+                            if(ready==S_FALSE){
+                                // Drop just this expired original instead of queuing it
+                                // without a DXGI credit. Leave the handle armed so the
+                                // next available slot presents the latest capture sample.
+                                fwprintf(stderr,L"[video] VSync second-slot readiness timed out; retrying after original playback.\n");
+                                vfgSecondSlotRecovery.TimedOut(captureFps);
+                                g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::SyncRecovering);
+                                status=Status::Unsupported;
+                                rifeHalf.Invalidate();
+                                generatedOnly=true;
+                            }
+                        }
+                    }
+                    else if(result==DXGI_STATUS_OCCLUDED)return result;
+                    else {Request(false);status=Status::Failed;rifeHalf.Invalidate();const auto removed=device->GetDeviceRemovedReason();if(FAILED(removed))return removed;}
+                }
+                else if(status.load(std::memory_order_acquire)==Status::Failed){
+                    // A removed D3D11 device is a renderer failure, not a missed interpolation slot.
+                    const auto removed=device->GetDeviceRemovedReason();
+                    if(FAILED(removed))return removed;
+                }
+            }
+            const auto block=g_vfgPresentationBlock.load(std::memory_order_relaxed);
+            const auto noticeStatus=block==llcv::presentation::VfgBlock::AwaitingCadence||
+                block==llcv::presentation::VfgBlock::UnstableInput||
+                block==llcv::presentation::VfgBlock::Native120 ? Status::Late : status.load(std::memory_order_acquire);
+            if(const auto notice=rifeNotifications.Observe(requested.load(std::memory_order_acquire),
+                selectedScale.load(),noticeStatus,intentChanges.load(std::memory_order_acquire))){
+                const auto current=*notice;
+                ShowTransientHud(current==Status::Off?TransientHudContent::RifeOff:
+                    current==Status::Active?TransientHudContent::RifeOn:
+                    current==Status::Unsupported?TransientHudContent::RifeUnavailable:
+                    current==Status::Failed?TransientHudContent::RifeFailed:TransientHudContent::RifePending);
+            }
+            // A generated frame really was presented and counted above.
+            // The caller must not count or time a second, unpresented original.
+            if(generatedOnly) return S_FALSE;
+        }
+#endif
+        HRESULT hr=drawUploadedFrame(generatedInput);
+        if(FAILED(hr))return hr;
+#ifdef LLCV_GPU_DIAGNOSTICS
+        const auto diagnosticPresentStart=std::chrono::steady_clock::now();
+#endif
         const bool vsync =
             llcv::presentation::UsesVSync(g_settings.presentationMode);
         const UINT syncInterval = vsync ? 1u : 0u;
@@ -4852,6 +5067,9 @@ struct DirectD3D11Renderer {
             g_settings.presentationMode, exclusiveActive, allowTearing);
 #ifdef LLCV_RIFE_TEST
         if(waitForOriginalSlot)rifeHalf.WaitOriginalSlot(captureFps);
+#ifdef LLCV_RIFE_OPTIONAL
+        if(autoOriginalAt)rifeHalf.WaitVfgAutoOriginal(autoOriginalAt);
+#endif
 #endif
 #ifdef LLCV_VSR_EXPERIMENT
         const auto presentStart = llcv::vsr::Timing::Clock::now();
@@ -4873,7 +5091,45 @@ struct DirectD3D11Renderer {
             ||!llcv::rife_test::vfgPacingTraceFile.empty()
 #endif
             ;
-        const int64_t tracePresentBegin=measurePresent?traceClock():0;
+        int64_t tracePresentBegin=measurePresent?traceClock():0;
+#endif
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+        int64_t midpointSubmit=0;
+        if(vfg120Generated){
+            using namespace llcv::rife_test;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+            static unsigned smokeMidpoints=0;
+            const bool inject=g_vfgCadenceStall && (++smokeMidpoints%40==0);
+            if(inject)Sleep(10);
+#endif
+            midpointSubmit=std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const auto admission=llcv::video::AdmitVfg120Midpoint(arrivalUs,midpointSubmit,
+                requested.load(std::memory_order_acquire) && vfg120Intent==intentChanges.load(std::memory_order_acquire) &&
+                selectedScale.load(std::memory_order_acquire)==activeScale.load(std::memory_order_acquire));
+            if(admission!=llcv::video::Vfg120Admission::Midpoint){
+                if(admission==llcv::video::Vfg120Admission::Expired){
+                    ++late; ++modeLate[ScaleIndex(activeScale.load())]; status=Status::Late;
+                }else ++modeCancelled[ScaleIndex(activeScale.load())];
+                // The swap chain still owns this unpresented buffer. Redraw the
+                // current original in it; do not run detection/inference again
+                // or consume a second VSync credit. Keep the next pair intact.
+                vfg120Immediate.Reset();
+                vfg120Generated=false;
+                generatedInput=nullptr;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                // Preserve the earlier ready/decision timestamp in the trace;
+                // the original Present and this marker identify the late redraw.
+                if(g_vfgCadenceSmoke)fwprintf(stderr,L"[cadence-fallback] arrival=%lld fps=%d age=%lld injected=%d\n",
+                    arrivalUs,vfg120Plan.SourceFps(),midpointSubmit-arrivalUs,int(inject));
+#endif
+                hr=drawUploadedFrame(nullptr);
+                if(FAILED(hr))return hr;
+            }
+#if defined(LLCV_RIFE_VULKAN) || defined(LLCV_VFG_PACING_DIAGNOSTIC)
+            if(measurePresent)tracePresentBegin=vfg120Generated?midpointSubmit:traceClock();
+#endif
+        }
 #endif
         hr = swapChain->Present(syncInterval, flags);
 #if defined(LLCV_RIFE_VULKAN) || defined(LLCV_VFG_PACING_DIAGNOSTIC)
@@ -4889,6 +5145,13 @@ struct DirectD3D11Renderer {
 #endif
         presentationReadiness.Presented();
 #ifdef LLCV_RIFE_TEST
+#ifdef LLCV_RIFE_OPTIONAL
+        if(vfg120Generated&&hr==S_OK){
+            if(!vsync)vfg120Immediate.Generated(arrivalUs,midpointSubmit,vfg120Plan.SourceFps());
+            ++llcv::rife_test::generated;
+            ++llcv::rife_test::modeGenerated[llcv::rife_test::ScaleIndex(llcv::rife_test::activeScale.load())];
+        }
+#endif
         if(!generatedInput && hr==S_OK)
             vfgSecondSlotRecovery.OriginalPresented();
 #endif
@@ -4898,7 +5161,7 @@ struct DirectD3D11Renderer {
 #endif
 #ifdef LLCV_GPU_DIAGNOSTICS
         diagnosticPresentUs = std::chrono::duration<double, std::micro>(
-            std::chrono::steady_clock::now() - diagnosticOverlayEnd).count();
+            std::chrono::steady_clock::now() - diagnosticPresentStart).count();
 #endif
         if (hr == DXGI_STATUS_OCCLUDED) {
             occluded = true;
@@ -5289,6 +5552,7 @@ static HRESULT ValidateCaptureLayout(const wchar_t* stage, const AM_MEDIA_TYPE* 
 }
 
 static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false) {
+    g_contentSample.store(0, std::memory_order_relaxed);
     auto preset = CurrentCapturePreset();
     g_hdrFailureDetail.store(nullptr, std::memory_order_release);
     BeginCaptureReport();
@@ -5940,6 +6204,30 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
         };
 
         int64_t arrivalUs = 0;
+        uint64_t contentSequence = 0;
+        uint32_t session = 0;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+        bool loggedContentRate = false;
+#endif
+        llcv::diagnostics::ContentFrameRateMonitor contentMonitor;
+        const auto observe = [&](const BYTE* data, size_t size, size_t pitch) {
+            const auto activeSession = g_contentSession.load(std::memory_order_acquire);
+            if (session != activeSession) {
+                contentMonitor.Reset();
+                session = activeSession;
+            }
+            const int rate = contentMonitor.Observe(data, size, pitch, preset.width, preset.height,
+                rendererInputFormat, arrivalUs, contentSequence);
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+            if (!loggedContentRate && rate >= 0) {
+                loggedContentRate = true;
+                fwprintf(stderr, L"[content-rate] first complete sampling window: %.1f changes/s\n", rate / 10.);
+            }
+#endif
+            const uint64_t encoded = (uint64_t(static_cast<uint16_t>(session)) << 48) |
+                (uint64_t(GetTickCount()) << 16) | static_cast<uint16_t>(rate + 1);
+            g_contentSample.store(encoded, std::memory_order_relaxed);
+        };
         bool receivedAnyFrame = false;
         bool presentedAnyFrame = false;
         DeferredVideoDiagnostics deferredDiagnostics;
@@ -6082,7 +6370,7 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
                 admissionPendingSince = {};
             }
             // Drain once even on timeout: publication can race the wait result.
-            IMediaSample* videoSample = latest.TakeLatest(arrivalUs);
+            IMediaSample* videoSample = latest.TakeLatest(arrivalUs, &contentSequence);
             frameReady=false;
             if (FAILED(latest.FormatFailure())) {
                 SafeRelease(videoSample);
@@ -6117,7 +6405,7 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
                                                std::memory_order_relaxed);
                 // Output/device rebuild can outlast a capture interval. Upload
                 // the freshest available input, not the frame taken before it.
-                latest.RefreshAfterOutputReset(videoSample, arrivalUs);
+                latest.RefreshAfterOutputReset(videoSample, arrivalUs, &contentSequence);
                 if (FAILED(latest.FormatFailure())) {
                     SafeRelease(videoSample);
                     hr = latest.FormatFailure();
@@ -6126,6 +6414,7 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
                 }
             }
             BYTE* sampleData = nullptr;
+            std::optional<HRESULT> heldPresentation;
             IMFMediaBuffer* decodedBuffer = nullptr;
             const auto readmission = renderer.presentationReadiness.Poll();
             if (readmission != S_OK) {
@@ -6137,6 +6426,9 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
                 }
                 continue;
             }
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+            if(compressedVideo)renderer.ObserveVfgCadence(nullptr,0,0,arrivalUs,contentSequence,configuredFormat,true);
+#endif
             if (compressedVideo) {
                 hr = compressedDecoder.decode(videoSample, &decodedBuffer);
                 if (SUCCEEDED(hr)) {
@@ -6174,6 +6466,8 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
                     hr = decodedBuffer->Lock(&sampleData, &maximum, &current);
                     if (SUCCEEDED(hr) && sampleData &&
                         compressedDecoder.validOutputBuffer(maximum, current)) {
+                        if (SampleDiagnosticContent())
+                            observe(sampleData, current, compressedDecoder.stride());
                         renderer.upload(sampleData,
                                         static_cast<UINT32>(
                                             compressedDecoder.stride()));
@@ -6188,6 +6482,18 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
             } else {
                 hr = videoSample->GetPointer(&sampleData);
                 if (SUCCEEDED(hr) && sampleData) {
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                    if(configuredFormat==VideoPixelFormat::Nv12&&preset.width==1920&&preset.height==1080){
+                        if(auto* fixture=CadenceSmokePicture(contentSequence,videoSample->GetActualDataLength(),stride))
+                            sampleData=fixture;
+                    }
+#endif
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+                    renderer.ObserveVfgCadence(sampleData,static_cast<size_t>((std::max)(0L, videoSample->GetActualDataLength())),
+                        stride,arrivalUs,contentSequence,configuredFormat,false);
+#endif
+                    if (SampleDiagnosticContent())
+                        observe(sampleData, static_cast<size_t>((std::max)(0L, videoSample->GetActualDataLength())), stride);
 #if defined(LLCV_RIFE_TEST) && !defined(LLCV_INTERPOLATION_RELEASE)
                     if(rendererInputFormat==VideoPixelFormat::Nv12)
                         llcv::rife_test::CaptureSequence(sampleData,preset.width,preset.height,stride,arrivalUs);
@@ -6198,13 +6504,25 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
                         g_spatialTrace.Snapshot(sampleData,static_cast<size_t>(std::max(0L,videoSample->GetActualDataLength())),
                             rendererInputFormat==VideoPixelFormat::P010);
 #endif
-                    renderer.upload(sampleData, stride);
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+                    const bool predictedHold=renderer.vfg120Eligible &&
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                        !g_vfgCadenceUploadBaseline &&
+#endif
+                        renderer.vfg120Plan.slot==llcv::video::Vfg120Cadence::Slot::Hold;
+                    if(!predictedHold)
+#endif
+                        renderer.upload(sampleData, stride);
                     g_screenshots.Submit({static_cast<unsigned>(preset.width),
                         static_cast<unsigned>(preset.height), screenshotFormat, sdrColor,
                         screenshotFormat == llcv::screenshot::Format::P010 &&
                         hdrColorSpace == DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020,
                         screenshotTopDown},
                         sampleData, static_cast<std::size_t>(std::max(0L, videoSample->GetActualDataLength())), stride);
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+                    if(predictedHold)
+                        heldPresentation=renderer.presentUploaded(arrivalUs,nullptr,sampleData,stride);
+#endif
                 } else if (SUCCEEDED(hr)) {
                     hr = E_POINTER;
                 }
@@ -6223,7 +6541,7 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
             // an NV12 frame; the next capture callback still replaces stale
             // compressed input rather than extending an application queue.
             if (compressedVideo && !hasDecodedFrame) continue;
-            hr = renderer.presentUploaded(arrivalUs);
+            hr = heldPresentation ? *heldPresentation : renderer.presentUploaded(arrivalUs);
             if (hr == DXGI_STATUS_OCCLUDED) {
                 continue;
             }
@@ -6235,7 +6553,7 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
                 initialized = false;
                 break;
             }
-            if (hr == S_FALSE) continue; // VFG already presented and counted the midpoint.
+            if (hr == S_FALSE) continue; // VFG held the previous image or already counted the generated Present.
             const int64_t presentedUs =
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -6935,6 +7253,22 @@ static int SelectedCaptureFrameRate(const SettingsDialogState* state) {
     return value == CB_ERR ? 0 : static_cast<int>(value);
 }
 
+// Distinct combo item data; the INI still stores a plain 120 in FrameRate.
+using llcv::settings_ui::kDetectGameFpsChoice;
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+static bool CanSelectGameFpsDetection(const SettingsDialogState& state) {
+    const auto resolution=SendMessageW(state.videoCombo, CB_GETCURSEL, 0, 0);
+    if(resolution<0||resolution>=static_cast<LRESULT>(ARRAYSIZE(kVideoPresets))||
+       kVideoPresets[resolution].preset!=VideoPreset::R1920x1080)return false;
+    const auto format=SelectedPixelFormat(&state);
+    if(format==VideoPixelFormat::P010||format==VideoPixelFormat::Mjpeg)return false;
+    return std::any_of(state.pixelFormats.begin(),state.pixelFormats.end(),[=](const PixelFormatSupport& mode){
+        return mode.selectedFps==120&&(format==VideoPixelFormat::Auto
+            ?IsAutoSelectableVideoFormat(mode.format):mode.format==format);
+    });
+}
+#endif
+
 static bool SettingsVideoSelectionAvailable(const SettingsDialogState* state) {
     if (!state || state->videoModesPending) return false;
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
@@ -6944,8 +7278,12 @@ static bool SettingsVideoSelectionAvailable(const SettingsDialogState* state) {
 #endif
     const auto format = SelectedPixelFormat(state);
     const int fps = SelectedCaptureFrameRate(state);
+    const bool capture40 = SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    if(fps==kDetectGameFpsChoice&&!capture40)return CanSelectGameFpsDetection(*state);
+#endif
     const bool directRequest =
-        SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) == BST_CHECKED ||
+        capture40 ||
         (fps == 30 && SendMessageW(state->unlistedFpsCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
     return std::any_of(state->pixelFormats.begin(), state->pixelFormats.end(),
         [=](const PixelFormatSupport& mode) {
@@ -7309,6 +7647,13 @@ static void UpdateVideoCapabilityStatus(SettingsDialogState* state) {
         SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) != BST_CHECKED;
     llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, showDirectRequest
         ? (IsEnglishUi() ? L"Direct request: 30 fps" : L"직접 요청: 30 fps") : L"");
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    if(supported&&!audioOnly&&SelectedCaptureFrameRate(state)==kDetectGameFpsChoice&&
+        SendMessageW(state->capture40Check,BM_GETCHECK,0,0)!=BST_CHECKED&&CanSelectGameFpsDetection(*state))
+        llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, IsEnglishUi()
+            ?L"120 fps capture · VFG: 30→60 / 60→120 fps"
+            :L"120fps 캡처 · VFG 보간: 30→60 / 60→120fps");
+#endif
     if (supported && !audioOnly && !SettingsVideoSelectionAvailable(state)) {
         llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, hasSelectedMode
             ? (IsEnglishUi() ? L"Selected FPS unavailable: select another rate"
@@ -7346,7 +7691,7 @@ static void UpdateVideoCapabilityStatus(SettingsDialogState* state) {
         message = FAILED(state->videoCapabilityQueryStatus)
             ? (IsEnglishUi() ? L"Partial query failure; some modes may be missing:\r\n"
                             : L"일부 조회 실패 · 모드가 누락될 수 있음:\r\n")
-            : (IsEnglishUi() ? L"Detected:\r\n" : L"자동 인식:\r\n");
+            : (IsEnglishUi() ? L"Detected capture modes:\r\n" : L"감지된 캡처 모드:\r\n");
         bool firstFormat = true;
         for (const auto format : {VideoPixelFormat::Nv12,
                                   VideoPixelFormat::Yuy2,
@@ -7403,6 +7748,9 @@ static void PopulateRifeCaptureFrameRates(SettingsDialogState* state) {
 static void PopulateFrameRateCombo(SettingsDialogState* state) {
     if (!state || !state->frameRateCombo) return;
     int desiredFrameRate = g_settings.videoFrameRate;
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    if(g_settings.detectGameFrameRate)desiredFrameRate=kDetectGameFpsChoice;
+#endif
     const LRESULT oldIndex = SendMessageW(
         state->frameRateCombo, CB_GETCURSEL, 0, 0);
     if (oldIndex >= 0) {
@@ -7432,6 +7780,18 @@ static void PopulateFrameRateCombo(SettingsDialogState* state) {
     SendMessageW(state->frameRateCombo, CB_SETITEMDATA,
                  static_cast<WPARAM>(autoIndex), 0);
     LRESULT selectedIndex = desiredFrameRate == 0 ? autoIndex : CB_ERR;
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    const bool detectAvailable=CanSelectGameFpsDetection(*state);
+    if(detectAvailable||desiredFrameRate==kDetectGameFpsChoice){
+        const auto* label=detectAvailable?(IsEnglishUi()?L"Detect game FPS":L"게임 FPS 자동 인식"):
+            (IsEnglishUi()?L"Detect game FPS (unavailable)":L"게임 FPS 자동 인식 (지원 안 됨)");
+        const auto index=SendMessageW(state->frameRateCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
+        if(index>=0){
+            SendMessageW(state->frameRateCombo,CB_SETITEMDATA,index,kDetectGameFpsChoice);
+            if(desiredFrameRate==kDetectGameFpsChoice)selectedIndex=index;
+        }
+    }
+#endif
     const VideoPixelFormat selectedFormat = SelectedPixelFormat(state);
     std::vector<int> frameRates;
     for (const auto& support : state->pixelFormats) {
@@ -7839,8 +8199,9 @@ static void FinishSettingsDialog(HWND hwnd, SettingsDialogState* state, bool acc
             const LRESULT value = SendMessageW(
                 state->frameRateCombo, CB_GETITEMDATA,
                 static_cast<WPARAM>(frameRateIndex), 0);
-            g_settings.videoFrameRate = value == CB_ERR
-                                            ? 0 : static_cast<int>(value);
+            g_settings.detectGameFrameRate = value == kDetectGameFpsChoice;
+            g_settings.videoFrameRate = g_settings.detectGameFrameRate
+                ? 120 : value == CB_ERR ? 0 : static_cast<int>(value);
         }
         if (mjpegColorIndex >= 0) {
             const LRESULT value = SendMessageW(
@@ -8746,9 +9107,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
 #endif
             const wchar_t* guide = vfg
                 ? (state->english
-                    ? L"VFG generates at the SDR capture resolution: 1920 × 1080, 2560 × 1440 or 3840 × 2160. It works in low-latency, VSync and exclusive fullscreen modes. VSync needs a display refresh rate at least twice the capture rate, e.g. 120 Hz for 60 fps.\n\nLow is faster. Try Medium for moving outlines. Higher resolutions take more GPU time; if Tab often reports late frames, switch to Low or lower the capture resolution."
+                    ? L"VFG generates at the SDR capture resolution: 1920 × 1080, 2560 × 1440 or 3840 × 2160. It works in low-latency, VSync and exclusive fullscreen modes. Standard 2× interpolation with VSync needs at least twice the capture rate.\n\nFor FHD 120 Hz input, select Detect game FPS in Video → Frame rate. VFG interpolates 30→60 and 60→120 fps in low-latency or exclusive fullscreen mode. With VSync, a 120 Hz display is required. 40 and 120 fps pass through.\n\nLow is faster. Try Medium for moving outlines. If Tab often reports late frames, switch to Low or lower the capture resolution."
                     : L"FHD(1920 × 1080), QHD(2560 × 1440), 4K UHD(3840 × 2160) SDR 입력을 지원합니다. 중간 프레임은 캡처 해상도로 생성합니다.\n\n"
-                      L"저지연(일반 출력), VSync, 독점 전체화면에서 사용할 수 있습니다. VSync에서는 모니터 주사율이 캡처 FPS의 두 배 이상이어야 합니다. 예: 60fps 캡처 → 120Hz 모니터.\n\n"
+                      L"저지연(일반 출력), VSync, 독점 전체화면에서 사용할 수 있습니다. 2배 보간을 VSync로 표시하려면 모니터 주사율이 캡처 FPS의 두 배 이상이어야 합니다.\n\n"
+                      L"FHD 120Hz 입력은 영상 → 프레임에서 ‘게임 FPS 자동 인식’을 선택합니다. 저지연과 독점 전체화면에서는 30→60, 60→120fps로 보간합니다. VSync에서는 120Hz 모니터가 필요합니다. 40fps와 120fps 영상은 원본으로 표시합니다.\n\n"
                       L"낮음: 처리 속도를 우선합니다.\n"
                       L"중간: 움직이는 물체의 윤곽이 자주 깨질 때 선택합니다.\n\n"
                       L"두 옵션의 출력 해상도는 같습니다.\n"
@@ -10433,14 +10795,21 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
            now.t-points[(next+points.size()-1)%points.size()].t>=500){
             points[next]=now;next=(next+1)%points.size();
         }
-        wchar_t fg[240]{},timing[40]=L"—";
+        wchar_t fg[300]{},timing[40]=L"—",autoCadence[40]{};
         if(now.jobs>oldest.jobs)swprintf_s(timing,L"%.2f ms",double(now.us-oldest.us)/(now.jobs-oldest.jobs)/1000);
-        const auto state=status.load();const auto enabled=requested.load();
-        swprintf_s(fg,IsEnglishUi()?L"\nInterpolation %s · last frame: %s %s\nLast %.1fs   Generated %llu · late %llu · busy %llu · GPU %s":
-            L"\n보간          %s · 직전 프레임: %s %s\n최근 %.1f초    생성 %llu · 기한 초과 %llu · 처리 중 건너뜀 %llu · GPU %s",
-            PresetLabel(scale,IsEnglishUi()),StateLabel(enabled,state,IsEnglishUi()),!enabled?L"":
+        const auto enabled=requested.load();
+        const auto sample=g_vfgAutoObservation.load(std::memory_order_relaxed);
+        const bool stale=enabled&&IsVfg(scale)&&sample&&nowMs>(sample>>8)+250;
+        const auto currentState=status.load();
+        const auto state=stale&&currentState!=Status::Failed?Status::Unsupported:currentState;
+        if(const int detected=int(sample&255);!stale&&enabled&&IsVfg(scale)&&detected>0&&detected<120)
+            swprintf_s(autoCadence,L" · %d→%d fps",detected,detected==30?60:120);
+        swprintf_s(fg,IsEnglishUi()?L"\nInterpolation %s%s · last frame: %s %s\nLast %.1fs   Generated %llu · late %llu · busy %llu · GPU %s":
+            L"\n보간          %s%s · 직전 프레임: %s %s\n최근 %.1f초    생성 %llu · 기한 초과 %llu · 처리 중 건너뜀 %llu · GPU %s",
+            PresetLabel(scale,IsEnglishUi()),autoCadence,StateLabel(enabled,state,IsEnglishUi()),!enabled?L"":
                 state==Status::Failed?FallbackLabel(fallbackDetail.load(),IsEnglishUi()):
-                state==Status::Unsupported?llcv::presentation::VfgBlockText(g_vfgPresentationBlock.load(),IsEnglishUi()):L"",
+                state==Status::Unsupported?llcv::presentation::VfgBlockText(stale?
+                    llcv::presentation::VfgBlock::UnstableInput:g_vfgPresentationBlock.load(),IsEnglishUi()):L"",
             (now.t-oldest.t)/1000.,now.ok-oldest.ok,now.late-oldest.late,now.busy-oldest.busy,timing);
         wcscat_s(captureRateWarning,fg);
     }
@@ -10471,13 +10840,20 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
 #endif
 #endif
 #endif
+    wchar_t changes[48]{};
+    if (!g_settings.audioOnly) {
+        const auto rate = ContentRateTenths(nowMs);
+        if (rate >= 0)
+            swprintf_s(changes, IsEnglishUi() ? L" · Changes ~%.1f" : L" · 화면 변화 약 %.1f", rate / 10.0);
+        else wcscpy_s(changes, IsEnglishUi() ? L" · Changes —" : L" · 화면 변화 —");
+    }
     const wchar_t* osdFormat = IsEnglishUi()
         ? L"Capture diagnostics                              [Tab close]\n"
           L"Path          %s · %s\n"
           L"Input         %d x %d @ %d fps · %s %s %s\n"
           L"Video quality %s\n"
           L"Display       %d x %d · %s · %s · %s\n"
-          L"Actual FPS    Input %.1f · Present %.1f%s\n"
+          L"Actual FPS    Input %.1f · Present %.1f%s%s\n"
           L"App latency   %s  (not total HDMI latency)\n"
           L"Frames        Input %llu · Output %llu · Replaced %llu\n"
            L"Audio output  %s\n"
@@ -10496,7 +10872,7 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
           L"입력          %d x %d @ %d fps · %s %s %s\n"
           L"영상 품질     %s\n"
           L"표시          %d x %d · %s · %s · %s\n"
-          L"실제 FPS      입력 %.1f · Present %.1f%s\n"
+          L"실제 FPS      입력 %.1f · Present %.1f%s%s\n"
           L"앱 처리 지연  %s  (총 HDMI 지연 아님)\n"
           L"프레임        입력 %llu · 출력 %llu · 최신화 건너뜀 %llu\n"
            L"오디오 출력   %s\n"
@@ -10521,7 +10897,7 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
         llcv::presentation::PathName(g_settings.presentationMode),
         presentationText,
         g_osdInputFps.load(std::memory_order_acquire),
-        g_osdPresentFps.load(std::memory_order_acquire), captureRateWarning, latencyText,
+        g_osdPresentFps.load(std::memory_order_acquire), changes, captureRateWarning, latencyText,
         static_cast<unsigned long long>(
             g_videoCapturedFrames.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(
@@ -10610,6 +10986,7 @@ static void UpdateOsdRates() {
 
 static void ToggleRuntimeOsd() {
     const bool visible = !g_osdVisible.load(std::memory_order_acquire);
+    if (visible) g_contentSession.fetch_add(1, std::memory_order_release);
     g_fpsOsdVisible.store(!visible && !g_settings.audioOnly && g_settings.showFpsBadge,
                           std::memory_order_release);
     g_osdVisible.store(visible, std::memory_order_release);
@@ -12179,6 +12556,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
     }
     const bool longSmokeTest = commandLine &&
         wcsstr(commandLine, L"--smoke-test-60") != nullptr;
+    int smokeTenths = longSmokeTest ? 600 : 100;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+    if (smokeTest && std::find(smokeArgs.begin(),smokeArgs.end(),L"--smoke-test-30") != smokeArgs.end())
+        smokeTenths = 300;
+    g_contentBaselineSmoke = smokeTest && std::find(smokeArgs.begin(),smokeArgs.end(),
+        L"--smoke-test-content-baseline") != smokeArgs.end();
+#endif
     const bool overlaySmokeTest = commandLine &&
         wcsstr(commandLine, L"--smoke-test-overlay") != nullptr;
     const bool audioOsdSmokeTest = commandLine &&
@@ -12222,6 +12606,29 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
         const auto vfgPacing=CommandLineOptionValue(L"--smoke-test-vfg-pacing");
         const auto vfgTrace=CommandLineOptionValue(L"--smoke-test-vfg-pacing-trace");
         const auto vfgInput=CommandLineOptionValue(L"--smoke-test-vfg-input");
+        g_vfgCadenceSmoke=std::find(smokeArgs.begin(),smokeArgs.end(),L"--smoke-test-vfg-cadence")!=smokeArgs.end();
+        if(g_vfgCadenceSmoke){
+            if(!smokeTest||!smokeVideoOverride||audioOnlySmokeTest||exclusiveProbe||
+               !vfgPacing.empty()||!vfgInput.empty()||!vfgTrace.empty()||
+               g_settings.capturePreset!=VideoPreset::R1920x1080||g_settings.videoFrameRate!=120||
+               CommandLineOptionValue(L"--smoke-test-frame-interpolation")!=L"vfg")return 2;
+            g_settings.detectGameFrameRate=true;
+            const auto display=CommandLineOptionValue(L"--smoke-test-cadence-display");
+            if(display==L"low")g_settings.presentationMode=PresentationMode::AllowTearing;
+            else if(display==L"exclusive")g_settings.presentationMode=PresentationMode::ExclusiveFullscreen;
+            else if(display.empty()||display==L"vsync")g_settings.presentationMode=PresentationMode::VSync;
+            else return 2;
+            g_vfgCadencePattern=std::find(smokeArgs.begin(),smokeArgs.end(),L"--smoke-test-cadence-pattern")!=smokeArgs.end();
+            g_vfgCadenceUploadBaseline=g_vfgCadencePattern && std::find(smokeArgs.begin(),smokeArgs.end(),
+                L"--smoke-test-cadence-upload-baseline")!=smokeArgs.end();
+            g_vfgCadenceStall=std::find(smokeArgs.begin(),smokeArgs.end(),L"--smoke-test-cadence-stall")!=smokeArgs.end();
+            if(g_vfgCadenceStall&&!g_vfgCadencePattern)return 2;
+            if(g_vfgCadencePattern&&g_settings.pixelFormat!=VideoPixelFormat::Nv12)return 2;
+            vfgPacingTraceFile=CommandLineOptionValue(L"--smoke-test-cadence-trace");
+            g_settings.displayMatchesCapture=true;
+            SelectScale(Scale::VfgMedium);
+            SetQualityComparison(false);
+        }
         if(!vfgPacing.empty()||!vfgTrace.empty()||!vfgInput.empty()){
             if(!smokeTest||!smokeVideoOverride||audioOnlySmokeTest||exclusiveProbe||
                CommandLineOptionValue(L"--smoke-test-frame-interpolation")!=L"vfg"||
@@ -12800,9 +13207,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
     });
     std::thread smokeTestStopper;
     if (smokeTest) {
-        smokeTestStopper = std::thread([hwnd, longSmokeTest]() {
-            const int tenths = longSmokeTest ? 600 : 100;
-            for (int i = 0; i < tenths && g_running.load(); ++i) {
+        smokeTestStopper = std::thread([hwnd, smokeTenths]() {
+            for (int i = 0; i < smokeTenths && g_running.load(); ++i) {
                 Sleep(100);
             }
             if (g_running.load()) PostMessageW(hwnd, WM_CLOSE, 0, 0);

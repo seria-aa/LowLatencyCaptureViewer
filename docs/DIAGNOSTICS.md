@@ -27,6 +27,7 @@ on the window style, so do not assume the same reset behavior as audio-only mode
 - **Quality:** color range and D3D11 processing path
 - **Display:** output size, scaling mode, swapchain, and presentation mode
 - **Actual FPS:** measured Input and Present rates
+- **Changes:** estimated picture changes per second across sampled capture rows. A 60 Hz signal that repeats each picture twice can read about 30; a static picture can read zero. This is not the game's internal FPS. Small movements may be missed and capture noise may count as a change. A dash means no current estimate. Only video Tab diagnostics measure this; the F badge, interpolation and recording do not use it.
 - **App processing latency:** time inside the application, not total HDMI latency
 - **Frames:** captured, presented, replaced, or discarded counts
 

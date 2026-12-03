@@ -18,6 +18,8 @@ namespace llcv::settings { enum class VideoPixelFormat; }
 
 namespace llcv::settings_ui {
 
+inline constexpr int kDetectGameFpsChoice = -2; // Frame-rate combo item, distinct from CB_ERR
+
 enum class SettingsTab : int {
     Audio = 0,
     VideoWindow = 1,

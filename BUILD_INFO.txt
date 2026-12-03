@@ -1,4 +1,8 @@
-LLCV v2.4.3 x64 (continued from the v0.14.2 rework)
+LLCV v2.5.0 x64 (continued from the v0.14.2 rework)
+
+v2.5.0 adaptive VFG and recording timing
+- Optional 120 Hz FHD game cadence detection and Tab picture-change diagnostics.
+- Background VFG model loading and confirmed PCM dropout recovery.
 
 v2.4.3 FPS preference and RGB24 VFG input
 -----------------------------------------

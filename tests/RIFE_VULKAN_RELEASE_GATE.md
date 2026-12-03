@@ -50,6 +50,45 @@
   until completion or confirmed device loss. The UI limit is not a process
   exit timeout for an unresponsive driver.
 
+## v2.5.0 preparation
+
+- Local candidate on `release/v2.5.0`, based on the v2.4.3 merge.
+  Fresh x64 Release build `build-v2500-release`; the pre-startup-change
+  baseline passed all 207 tests (0 failures, 1344.24 s). The updated
+  candidate also passed the full 207-test suite with no retries (1492.58 s).
+- The candidate's content-rate tests passed, including clock jitter, missing
+  samples, native/unsupported repeat patterns and late-slot admission.
+  At FHD the NV12, YUY2 and UYVY fixtures each requested 180 midpoints in 360
+  samples. Full Tab diagnostics estimate picture changes; this estimate is
+  not used to decide which originals to discard.
+- In the overlapping-window candidate, a stable synthetic 120 Hz input first
+  requests a midpoint at 216.7–225.0 ms (60 fps) or 375.0–400.0 ms (30 fps),
+  covering every starting phase. This is not an end-to-end display benchmark.
+  A separate three-point luma precheck did not consistently improve comparison
+  p95 across static, panning, central and corner changes in NV12/YUY2/UYVY.
+  No precheck, new pixel threshold or steady-state pacing change was shipped.
+- Earlier GC573 / RTX 3080 diagnostic runs used known patterns over live
+  FHD120 capture callbacks. Low latency and exclusive fullscreen were tested
+  on a 144 Hz display. Rechecking the final low-latency stall trace confirmed
+  an original Present for all 16 deliberately expired 30/60 fps midpoints.
+  This is not an optical latency measurement or a physical 120 Hz VSync test.
+  See [cadence test conditions](TAB_CONTENT_RATE.md).
+- Repeated the patterned FHD120 NV12 stall test on the startup-change build.
+  Low latency returned the same capture's original on all 16 injected stalls;
+  confirmed DXGI exclusive fullscreen did so on all 15. Both resumed generation.
+  An initial hidden-window run with actual=0 did not count as exclusive.
+  The successful exclusive run reported 73 replaced captures and 16 late jobs
+  (15 deliberately stalled); this test does not establish dropout-free playback.
+- Verified staging, independently extracted ZIP and CMake-install payloads.
+  The installer's 112 payload files match the ZIP by destination path and
+  SHA-256. Setup reports 2.5.0.0. A fresh Windows install/in-place upgrade
+  and Radeon hardware were not tested for this candidate.
+- Two documentation-only repacks changed the release notes and both releasing
+  guides, then the three READMEs. Verified the 112-file ZIP and installer
+  manifests at both steps; the tested executable did not change.
+- Asset SHA-256: ZIP `53ef13f94bf5a15191ccfd040f06d103d3e76acd38c350882db25d0fc49d0dec`;
+  Setup `fe6ac5b66b1f53fc9791769cca865f6064b833a33f28c137550cbf8c2705cd7f`.
+
 ## v2.4.3 preparation
 
 - Branch `release/v2.4.3`, fresh Release x64 build `build-v2430-release`.

@@ -2,6 +2,17 @@
 // private fonts with CPU-only DirectWrite; no window, GPU, capture or audio I/O.
 static void TestCaptureFrameRateOsd() {
     const auto savedSettings = g_settings;
+    const bool savedTab = g_osdVisible.exchange(false);
+    const bool savedBadge = g_fpsOsdVisible.exchange(true);
+    const auto savedContent = g_contentSample.load();
+    Require(!SampleDiagnosticContent(), "FPS-only badge does not compare captures");
+    g_osdVisible = true;
+    Require(SampleDiagnosticContent(), "full diagnostics sample captures");
+    const uint64_t sessionBits = uint64_t(static_cast<uint16_t>(g_contentSession.load())) << 48;
+    g_contentSample = sessionBits | (uint64_t(100) << 16) | 301;
+    Require(ContentRateTenths(100) == 300 && ContentRateTenths(1700) == -1, "content rate expires without input");
+    g_contentSample = (sessionBits ^ (1ull << 48)) | (uint64_t(100) << 16) | 301;
+    Require(ContentRateTenths(100) == -1, "previous Tab session never leaks its estimate");
     const auto savedCaptureName = g_activeCaptureDeviceName;
     const auto savedOutputName = ActiveAudioOutputName();
     const bool savedLatched = g_resolutionPlanLatched;
@@ -72,7 +83,10 @@ static void TestCaptureFrameRateOsd() {
             Require(requested == rate.request,
                     "FPS OSD fixture uses the production requested rate");
             g_captureFrameRateOverdelivery = false;
+            g_contentSample = sessionBits | (uint64_t(GetTickCount()) << 16) | 1201;
             const std::wstring baseline = BuildRuntimeOsdText(3840, 2160);
+            Require((baseline.find(english ? L"Changes ~120.0" : L"화면 변화 약 120.0") != std::wstring::npos)
+                    == !rate.audioOnly, "change estimate belongs to video diagnostics only");
             Require(std::count(baseline.begin(), baseline.end(), L'\n') == 18,
                     "baseline diagnostics retain their nineteen logical lines");
             for (bool warning : {false, true}) {
@@ -156,6 +170,9 @@ static void TestCaptureFrameRateOsd() {
     }
     } // Destroy the uninitialized renderer before restoring its diagnostic globals.
 
+    g_contentSample = savedContent;
+    g_osdVisible = savedTab;
+    g_fpsOsdVisible = savedBadge;
     g_settings = savedSettings;
     g_activeCaptureDeviceName = savedCaptureName;
     SetActiveAudioOutputName(savedOutputName);

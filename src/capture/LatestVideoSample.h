@@ -31,9 +31,10 @@ public:
     LatestVideoSample& operator=(const LatestVideoSample&) = delete;
 
     void Push(IMediaSample* sample);
-    IMediaSample* TakeLatest(int64_t& arrivalMicroseconds);
+    IMediaSample* TakeLatest(int64_t& arrivalMicroseconds, uint64_t* sequence = nullptr);
     // Only after slow output reconfiguration: refresh without waiting/queueing.
-    void RefreshAfterOutputReset(IMediaSample*& current, int64_t& arrivalMicroseconds);
+    void RefreshAfterOutputReset(IMediaSample*& current, int64_t& arrivalMicroseconds,
+                                uint64_t* sequence = nullptr);
     uint64_t RejectedSamples() const { return rejectedSamples_.load(std::memory_order_relaxed); }
     void RejectFormat(HRESULT failure);
     HRESULT FormatFailure() const { return formatFailure_.load(std::memory_order_acquire); }
@@ -46,6 +47,7 @@ private:
     size_t expectedBytes_ = 0;
     HANDLE readyEvent_ = nullptr;
     int64_t latestArrivalMicroseconds_ = 0;
+    uint64_t latestSequence_ = 0;
     VideoSampleTelemetry telemetry_{};
     // Updated only on invalid input, not on the normal per-frame path.
     std::atomic<uint64_t> rejectedSamples_{0};

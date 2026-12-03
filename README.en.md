@@ -5,7 +5,7 @@
 A low-latency Windows viewer for video and audio from HDMI capture devices.
 Use it to play console games without OBS, or listen in audio-only mode.
 
-**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.4.3.md) · [한국어](README.md)
+**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.0.md) · [한국어](README.md)
 
 <br>
 
@@ -17,38 +17,13 @@ Use it to play console games without OBS, or listen in audio-only mode.
 
 <br>
 
-## What's new in 2.4.3
+## What's new in 2.5.0
 
-The FPS badge remembers its last setting. Missed interpolation deadlines are reported in Tab diagnostics without interrupting playback. NVIDIA VFG skips a redundant conversion on compatible RGB24 inputs.
+NVIDIA VFG can now detect 30 or 60 fps games in uncompressed 1080p120 SDR capture and interpolate them to 60 or 120 fps. Native 120 fps, 40 fps and uncertain patterns play without interpolation.
 
-## What's new in 2.4.2
+Original frames keep playing while VFG loads. The `Tab` overlay now estimates picture changes per second, and recordings are less likely to lose audio sync after a brief audio dropout.
 
-Press `F` to show only playback FPS. `Tab` still opens full diagnostics. Interpolation no longer repeats the On notice when it resumes after falling back to original frames. VFG Low also avoids a redundant input copy.
-
-## What's new in 2.4.1
-
-Original frames keep playing while RIFE Vulkan initializes in the background. Jobs that have already missed their deadline skip interpolation. This update also improves GPU error handling for RIFE and NVIDIA VFG.
-
-## What's new in 2.4.0
-
-**RIFE Vulkan** adds frame interpolation for FHD SDR input in low-latency output, without a separate download. Choose RIFE Vulkan or NVIDIA VFG in Frame interpolation settings. Interpolation is off by default, and existing VFG preferences are preserved.
-
-[Frame interpolation guide](docs/FRAME_INTERPOLATION.md)
-
-## What's new in 2.3.2
-
-Choose a playback GPU under **Video → Display**. Automatic prefers a discrete GPU. On hybrid-GPU systems, you can select the compatible NVIDIA GPU for VFG without changing Windows settings.
-
-## What's new in 2.3.1
-
-VFG settings now survive F2 and app restarts. F7 remembers whether playback interpolation was on or off without clearing the VFG checkbox.
-
-## What's new in 2.3.0
-
-Optional **NVIDIA VFG frame interpolation** is off by default. NVIDIA runtimes and models are not bundled.
-A compact **REC badge and timer** appears during recording. Windows Explorer shows the duration of normally completed MP4s.
-Start video-only if capture audio cannot connect. Press F1 to see all assigned shortcuts.
-[Full release notes](docs/release-notes-v2.3.0.md) · [Frame interpolation guide](docs/FRAME_INTERPOLATION.md)
+[2.5.0 release notes](docs/release-notes-v2.5.0.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

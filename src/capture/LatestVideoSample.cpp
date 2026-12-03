@@ -58,6 +58,7 @@ void LatestVideoSample::Push(IMediaSample* sample) {
             replaced = latest_;
             latest_ = sample;
             latestArrivalMicroseconds_ = arrivalMicroseconds;
+            ++latestSequence_;
         }
     }
     // A concurrent format rejection must not publish another stale frame.
@@ -90,12 +91,13 @@ void LatestVideoSample::RejectFormat(HRESULT failure) {
 }
 
 IMediaSample* LatestVideoSample::TakeLatest(
-    int64_t& arrivalMicroseconds) {
+    int64_t& arrivalMicroseconds, uint64_t* sequence) {
     std::lock_guard<std::mutex> lock(mutex_);
     IMediaSample* sample = latest_;
     latest_ = nullptr;
     if (!sample) return nullptr;
     arrivalMicroseconds = latestArrivalMicroseconds_;
+    if (sequence) *sequence = latestSequence_;
     return sample;
 }
 
@@ -104,8 +106,9 @@ VideoSampleGrabberCallback::VideoSampleGrabberCallback(
     : sampleSlot_(sampleSlot), format_(format) {}
 
 void LatestVideoSample::RefreshAfterOutputReset(IMediaSample*& current,
-                                               int64_t& arrivalMicroseconds) {
-    if (auto* newer = TakeLatest(arrivalMicroseconds)) {
+                                               int64_t& arrivalMicroseconds,
+                                               uint64_t* sequence) {
+    if (auto* newer = TakeLatest(arrivalMicroseconds, sequence)) {
         if (current && TrackingActive() && telemetry_.replacedFrames)
             telemetry_.replacedFrames->fetch_add(1, std::memory_order_relaxed);
         SafeRelease(current);

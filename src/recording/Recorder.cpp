@@ -138,7 +138,7 @@ bool Recorder::Start(const std::wstring& path,const Options* options) {
     }
     try {
         videoCount_=0; audioCount_=0;
-        audioAnchor_=-1; audioFrames_=0;
+        audioAnchor_=previousAudioSourceEnd_=previousAudioArrivalEnd_=-1; audioFrames_=0;
         videoLimiter_={options_.maxFps && options_.maxFps<video_.fps?options_.maxFps:0,video_.fps};
         busy_=true;
         worker_=std::thread(&Recorder::Run,this,path);
@@ -169,11 +169,12 @@ void Recorder::Shutdown() {
     if (worker_.joinable()) worker_.join();
     video_={};
 }
-void Recorder::PushAudioChunks(const BYTE* data, long length, LONGLONG start, uint64_t pauseGeneration) {
+void Recorder::PushAudioChunks(const BYTE* data, long length, LONGLONG start, uint64_t pauseGeneration, size_t silenceBytes) {
     if(length%4){Fail(E_INVALIDARG,Operation::Input);return;}
-    const LONGLONG duration=static_cast<LONGLONG>(length/4)*10000000/48000;
+    const size_t total=silenceBytes+static_cast<size_t>(length);
+    const LONGLONG duration=static_cast<LONGLONG>(total/4)*10000000/48000;
     if(start>(std::numeric_limits<LONGLONG>::max)()-duration){Fail(E_INVALIDARG,Operation::Input);return;}
-    const size_t count=(static_cast<size_t>(length)+kAudioBufferBytes-1)/kAudioBufferBytes;
+    const size_t count=(total+kAudioBufferBytes-1)/kAudioBufferBytes;
     auto& queue=audioQueue_;
     const size_t write=queue.write.load(std::memory_order_relaxed);
     const size_t used=write-queue.read.load(std::memory_order_acquire);
@@ -197,9 +198,11 @@ void Recorder::PushAudioChunks(const BYTE* data, long length, LONGLONG start, ui
     size_t offset=0;
     for(size_t i=0;i<count;++i){
         auto& packet=queue.packets[(write+i)%queue.packets.size()];
-        const DWORD bytes=static_cast<DWORD>((std::min)(static_cast<size_t>(length)-offset,static_cast<size_t>(kAudioBufferBytes)));
+        const DWORD bytes=static_cast<DWORD>((std::min)(total-offset,static_cast<size_t>(kAudioBufferBytes)));
         BYTE* target=nullptr;Check(packet.buffer->Lock(&target,nullptr,nullptr));
-        std::memcpy(target,data+offset,bytes);
+        const size_t zeros=offset<silenceBytes?(std::min)(silenceBytes-offset,size_t(bytes)):0;
+        if(zeros)std::memset(target,0,zeros);
+        if(bytes>zeros)std::memcpy(target+zeros,data+(offset+zeros-silenceBytes),bytes-zeros);
         Check(packet.buffer->Unlock());Check(packet.buffer->SetCurrentLength(bytes));
         packet.time=start+static_cast<LONGLONG>(offset/4)*10000000/48000;
         packet.duration=static_cast<LONGLONG>(bytes/4)*10000000/48000;
@@ -220,6 +223,7 @@ void Recorder::Push(bool video, IMediaSample* sample) noexcept {
     if (!Recording() || session!=session_.load(std::memory_order_acquire)) return;
     const auto pauseGeneration=pauseGeneration_.load(std::memory_order_acquire);
     LONGLONG start=0,end=0; BYTE* data=nullptr;
+    size_t missingAudioFrames=0;
     const HRESULT timeHr=arrivalClock_?S_OK:(sample?sample->GetTime(&start,&end):E_POINTER);
     if (arrivalClock_) {
         start=std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -233,7 +237,26 @@ void Recorder::Push(bool video, IMediaSample* sample) noexcept {
             // Arrival jitter must not punch gaps into otherwise contiguous PCM.
             // Anchor once to the common clock, then advance by sample count.
             if (audioAnchor_<0) audioAnchor_=start;
+            const auto deliveryGap=start-previousAudioArrivalEnd_;
+            previousAudioArrivalEnd_=end;
             start=audioAnchor_+static_cast<LONGLONG>(audioFrames_)*10000000/48000;
+            // Keep arrival jitter out of the recording clock. Only pad a
+            // driver-marked discontinuity with a measurable hole in PCM time.
+            LONGLONG source=0, stop=0;
+            if(SUCCEEDED(sample->GetTime(&source,&stop)) && source>=0 && duration>0 &&
+               source<=(std::numeric_limits<LONGLONG>::max)()-duration){
+                if(previousAudioSourceEnd_>=0 && source>previousAudioSourceEnd_ &&
+                   sample->IsDiscontinuity()==S_OK){
+                    const auto gap=source-previousAudioSourceEnd_;
+                    // Ignore sub-ms rounding and timestamp resets. Never
+                    // turn an arbitrary clock jump into an unbounded packet.
+                    if(gap>=10'000 && gap<=10'000'000 &&
+                       deliveryGap>=gap/2 && deliveryGap<=gap+(std::max)(gap/2,200'000LL))
+                        missingAudioFrames=static_cast<size_t>((gap*48000+5000000)/10000000);
+                }
+                previousAudioSourceEnd_=source+duration;
+            }else previousAudioSourceEnd_=-1;
+            audioFrames_+=missingAudioFrames;
             audioFrames_+=static_cast<uint64_t>((std::max)(0L,sample->GetActualDataLength())/4);
             end=start+duration;
         }
@@ -253,8 +276,8 @@ void Recorder::Push(bool video, IMediaSample* sample) noexcept {
     try {
         // Some capture endpoints deliver >100 ms at once. Split only that
         // uncommon case; normal callback storage and publication stay unchanged.
-        if(!video && length>static_cast<long>(kAudioBufferBytes)){
-            PushAudioChunks(data,length,start,pauseGeneration);return;
+        if(!video && (missingAudioFrames || length>static_cast<long>(kAudioBufferBytes))){
+            PushAudioChunks(data,length,start,pauseGeneration,missingAudioFrames*4);return;
         }
         // Each DirectShow pin has one serialized producer. The worker alone
         // consumes these independent SPSC rings; audio/video never lock each other.

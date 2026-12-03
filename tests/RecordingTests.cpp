@@ -502,7 +502,8 @@ int wmain(int argc, wchar_t** argv) {
         const bool rgb=rgb24 || rgb32;
         const bool mjpegHd=mode==L"--mjpeg-hd";
         const bool invalidMjpeg=mode==L"--mjpeg-invalid";
-        const bool arrival=mode==L"--arrival" || mode==L"--hevc-arrival" || mode==L"--mjpeg-arrival";
+        const bool audioGap=mode==L"--arrival-audio-gap";
+        const bool arrival=audioGap || mode==L"--arrival" || mode==L"--hevc-arrival" || mode==L"--mjpeg-arrival";
         const bool limited=mode==L"--limited" || mode==L"--mjpeg-limited";
         const bool split=mode==L"--split-pause" || mode==L"--gain-split" || mode==L"--mjpeg-split" || mode==L"--rgb32-split";
         const bool gain=argc>1 && (std::wstring(argv[1])==L"--gain"||std::wstring(argv[1])==L"--gain-split");
@@ -646,7 +647,16 @@ int wmain(int argc, wchar_t** argv) {
                 auto s=Sample(allocator.Get(),frames*4,static_cast<LONGLONG>(audioFrame)*10000000/48000,
                     static_cast<LONGLONG>(frames)*10000000/48000);
                 BYTE* d=nullptr;Check(s->GetPointer(&d));auto* pcm=reinterpret_cast<short*>(d);
-                if(arrival)s->SetTime(nullptr,nullptr);
+                if(audioGap){
+                    if(tick>=200 && tick<210){audioFrame+=frames;continue;}
+                    // A driver timestamp jump without any lost delivery must
+                    // not inject a second 100 ms of silence.
+                    if(tick==400){
+                        LONGLONG t=0,e=0;Check(s->GetTime(&t,&e));
+                        t+=1'000'000;e+=1'000'000;Check(s->SetTime(&t,&e));
+                    }
+                    Check(s->SetDiscontinuity(tick==210 || tick==100 || tick==400));
+                }else if(arrival)s->SetTime(nullptr,nullptr);
                 auto expectedAudio=[&](int i){
                     const int frame=audioFrame+i;
                     const bool pulse=(frame>=48000&&frame<52800)||(frame>=144000&&frame<148800)||(frame>=240000&&frame<244800);
