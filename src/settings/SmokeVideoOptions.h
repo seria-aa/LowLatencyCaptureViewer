@@ -41,7 +41,7 @@ inline bool ApplySmokeVideoOptions(const std::vector<std::wstring>& args, AppSet
             if (value.empty() || value.size()>3) return false;
             int fps=0; for (wchar_t ch : value) { if (ch<L'0' || ch>L'9') return false; fps=fps*10+int(ch-L'0'); }
             if (fps<1 || fps>240) return false;
-            next.videoFrameRate=fps; next.capture40Fps=false; next.rifeCaptureFrameRate=-1;
+            next.videoFrameRate=fps; next.detectGameFrameRate=false; next.capture40Fps=false; next.rifeCaptureFrameRate=-1;
         }
     }
     if (any && !smoke) return false;

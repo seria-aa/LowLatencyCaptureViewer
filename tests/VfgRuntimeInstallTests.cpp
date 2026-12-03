@@ -18,6 +18,11 @@ static_assert(!CanRetryWithInstalledRuntime(false, Stage::Ready) &&
               !CanRetryWithInstalledRuntime(true, Stage::Installing) &&
               !CanRetryWithInstalledRuntime(true, Stage::Failed) &&
               CanRetryWithInstalledRuntime(true, Stage::Ready));
+static_assert(!RendererFailure{3,false}.CanRetry(3,Stage::Ready) &&
+               RendererFailure{3,false}.CanRetry(5,Stage::Ready) &&
+              !RendererFailure{5,false}.CanRetry(5,Stage::Ready) &&
+              !RendererFailure{3,true}.CanRetry(3,Stage::Verifying) &&
+               RendererFailure{3,true}.CanRetry(3,Stage::Ready));
 
 bool VerifyExistingAndWait(Stage expected) {
     const auto deadline = GetTickCount64() + 10000;

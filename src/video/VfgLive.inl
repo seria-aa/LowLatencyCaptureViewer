@@ -14,7 +14,7 @@ struct VfgLive {
     int(__cdecl* run)(void*,int)=nullptr;
     void(__cdecl* destroy)(void*)=nullptr;
     void(__cdecl* freeImage)(void*)=nullptr;
-    unsigned w=0,h=0;
+    unsigned w=0,h=0,multiplier=2;
     static void Verify(int code,const char* where){if(code)throw std::runtime_error(std::string(where)+": "+std::to_string(code));}
     void Init(const std::filesystem::path& dir,int adapter,unsigned width,unsigned height,bool medium,cudaStream_t stream){
         w=width;h=height;reuseInputs=VfgInputReuseEnabled(medium);
@@ -50,8 +50,8 @@ struct VfgLive {
         Verify(Bind<int(__cdecl*)(void*)>(core,"NvVFX_Load")(effect),"VFG load");
         Verify(bind(effect,"DstImage0",image[2]),"VFG output");Verify(set(effect,"FrameMultiplier",2),"VFG multiplier");
     }
-    void Process(const std::array<cudaArray_t,2>& input,const std::array<uint64_t,2>& generations,
-                 unsigned current,cudaArray_t out,cudaStream_t stream){
+    void PreparePair(const std::array<cudaArray_t,2>& input,const std::array<uint64_t,2>& generations,
+                     unsigned current,unsigned count,cudaStream_t stream){
         // Both linear buffers follow their shared texture slots. The render
         // fence retires the preceding job before either buffer can be reused.
         for(unsigned i=0;i<2;++i){
@@ -62,8 +62,20 @@ struct VfgLive {
         }
         Verify(bind(effect,"SrcImage0",image[reuseInputs?1-current:0]),"VFG previous");
         Verify(bind(effect,"SrcImage1",image[reuseInputs?current:1]),"VFG current");
-        Verify(set(effect,"ShotChange",0),"VFG continuous pair");Verify(set(effect,"FrameIndex",1),"VFG midpoint");Verify(run(effect,1),"VFG run");
+        if(multiplier!=count){
+            Verify(set(effect,"FrameMultiplier",count),"VFG multiplier");
+            multiplier=count;
+        }
+        Verify(set(effect,"ShotChange",0),"VFG continuous pair");
+    }
+    void Generate(unsigned index,cudaArray_t out,cudaStream_t stream){
+        Verify(set(effect,"FrameIndex",index),"VFG frame index");Verify(run(effect,1),"VFG run");
         Cu(cudaMemcpy2DToArrayAsync(out,0,0,rgba[2],w*4,w*4,h,cudaMemcpyDeviceToDevice,stream),"VFG output transfer");
+    }
+    void Process(const std::array<cudaArray_t,2>& input,const std::array<uint64_t,2>& generations,
+                 unsigned current,cudaArray_t out,cudaStream_t stream){
+        PreparePair(input,generations,current,2,stream);
+        Generate(1,out,stream);
     }
     ~VfgLive(){
         if(effect)destroy(effect);

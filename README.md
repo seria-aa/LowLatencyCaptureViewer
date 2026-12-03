@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.4.3.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.0.md) · [English](README.en.md)
 
 <br>
 
@@ -17,38 +17,13 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.4.3 업데이트
+## 2.5.0 업데이트
 
-`F`로 켜거나 끈 FPS 표시가 다음 실행에도 유지됩니다. 보간 기한 초과는 게임 화면 알림 대신 `Tab` 진단에 기록되며, NVIDIA VFG에서 조건에 맞는 RGB24 입력의 불필요한 색 변환을 줄였습니다.
+NVIDIA VFG에서 비압축 FHD 120Hz SDR 입력의 게임 FPS를 자동으로 인식합니다. 30fps 게임은 60fps로, 60fps 게임은 120fps로 보간하고, 40fps·120fps 영상이나 판정이 어려운 구간은 원본으로 재생합니다.
 
-## 2.4.2 업데이트
+VFG를 불러오는 동안에도 원본 영상이 재생됩니다. `Tab` 진단에서 초당 화면 변화 횟수를 볼 수 있고, 녹화 중 오디오가 잠깐 누락된 뒤 소리가 앞서던 문제도 완화했습니다.
 
-재생 중 `F`를 누르면 FPS만 표시합니다. `Tab`은 기존 종합 진단입니다. 보간이 일시적으로 원본 재생으로 전환됐다가 다시 동작할 때 ‘켜짐’ 알림이 반복되지 않으며, VFG ‘낮음’에서 이전 입력 복사를 줄였습니다.
-
-## 2.4.1 업데이트
-
-RIFE Vulkan이 백그라운드에서 준비되는 동안 원본 영상이 계속 재생됩니다. 이미 기한을 넘긴 보간은 건너뛰고, RIFE와 NVIDIA VFG의 장치 오류 처리를 개선했습니다.
-
-## 2.4.0 업데이트
-
-**RIFE Vulkan 프레임 보간**을 추가했습니다. 저지연 출력에서 FHD SDR 입력에 사용할 수 있으며 별도 다운로드가 필요 없습니다. 프레임 보간 탭에서 RIFE Vulkan 또는 NVIDIA VFG를 선택할 수 있습니다. 보간은 기본적으로 꺼져 있고, 기존 VFG 설정은 유지됩니다.
-
-[프레임 보간 안내](docs/FRAME_INTERPOLATION.ko.md)
-
-## 2.3.2 업데이트
-
-설정의 **영상 → 화면 표시**에서 재생 그래픽카드를 직접 고를 수 있습니다. 자동은 외장 그래픽을 우선합니다. 내장·외장 그래픽을 함께 쓰는 PC에서도 Windows 설정을 바꾸지 않고 VFG 호환 GPU를 선택할 수 있습니다.
-
-## 2.3.1 업데이트
-
-F2로 설정을 열거나 앱을 다시 실행해도 VFG 사용 여부와 품질 설정을 기억합니다. F7로 끄거나 켠 상태도 사용 체크와 별도로 유지됩니다.
-
-## 2.3.0 업데이트
-
-캡처 영상에 **NVIDIA VFG 프레임 보간**을 선택해 사용할 수 있습니다. Ada·Blackwell은 기본 경로를, RTX 30(SM 8.6)은 지정 런타임에서 실험적 호환 경로를 사용합니다. 기본은 꺼짐이며, NVIDIA 실행 구성품과 모델은 동봉하지 않습니다.
-녹화 중에는 화면 구석에 **REC와 경과 시간**이 표시되고, 정상 저장한 MP4의 길이는 Windows 탐색기에 표시됩니다.
-캡처 오디오를 연결하지 못하면 영상만 시작할 수 있고, F1에서는 지정된 단축키 전체를 확인할 수 있습니다.
-[전체 변경 내역](docs/release-notes-v2.3.0.md) · [프레임 보간 안내](docs/FRAME_INTERPOLATION.ko.md)
+[2.5.0 변경 내역](docs/release-notes-v2.5.0.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

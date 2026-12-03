@@ -383,6 +383,8 @@ LoadResult LoadFromIni(const std::wstring& path) {
     }
     settings.videoFrameRate =
         std::max(0, ReadInt(path, L"Video", L"FrameRate"));
+    settings.detectGameFrameRate = settings.videoFrameRate == 120 &&
+        ReadBool(path, L"Video", L"DetectGameFrameRate");
     const int rifeCaptureFrameRate = ReadInt(path, L"Video", L"RifeCaptureFrameRate", -1);
     if (rifeCaptureFrameRate == 0 || interpolation::RifeCaptureRateSupported(rifeCaptureFrameRate))
         settings.rifeCaptureFrameRate = rifeCaptureFrameRate;
@@ -595,6 +597,8 @@ static DWORD WriteSettings(const std::wstring& file, const AppSettings& settings
     WriteString(path, L"Video", L"PixelFormat",
                 PixelFormatSettingName(settings.pixelFormat));
     WriteInt(path, L"Video", L"FrameRate", settings.videoFrameRate);
+    WriteInt(path, L"Video", L"DetectGameFrameRate",
+        settings.videoFrameRate == 120 && settings.detectGameFrameRate ? 1 : 0);
     WriteInt(path, L"Video", L"RifeCaptureFrameRate",
         interpolation::RifeCaptureRateSupported(settings.rifeCaptureFrameRate)
             ? settings.rifeCaptureFrameRate : settings.rifeCaptureFrameRate == 0 ? 0 : -1);

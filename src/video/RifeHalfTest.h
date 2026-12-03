@@ -11,6 +11,9 @@
 #include <string_view>
 #include "video/RifeHistoryPolicy.h"
 #include "video/VfgGpuProbe.h"
+#ifdef LLCV_INTERPOLATION_RELEASE
+#include "video/VfgRuntimeInstall.h"
+#endif
 namespace llcv::rife_test {
 inline constexpr int CheckCommand=2087;
 inline constexpr int ScaleCommand=2088;
@@ -273,7 +276,7 @@ class Half {
     bool failed_=false;
     Scale failedScale_=Scale::Half;
 #ifdef LLCV_INTERPOLATION_RELEASE
-    bool failedVfgWithoutVerifiedRuntime_=false;
+    llcv::vfg_runtime::RendererFailure failedVfg_{};
 #endif
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
     struct VfgPacingTrace;
@@ -287,7 +290,13 @@ public:
     // on this immediate context before the next Submit (same graphics queue).
     ID3D11VideoProcessorInputView* Submit(ID3D11Device*,ID3D11DeviceContext*,
         ID3D11VideoDevice*,ID3D11VideoContext*,ID3D11VideoProcessor*,
-        ID3D11VideoProcessorEnumerator*,ID3D11Texture2D*,int width,int height,int fps,int64_t arrivalUs);
+        ID3D11VideoProcessorEnumerator*,ID3D11Texture2D*,int width,int height,int fps,int64_t arrivalUs,
+        unsigned vfg120Multiplier = 0);
+#ifdef LLCV_RIFE_OPTIONAL
+    void DiscardVfgPair();
+    void WaitVfgAutoOriginal(int64_t target);
+    ID3D11VideoProcessorInputView* TakeVfgSecondThird(ID3D11VideoProcessorEnumerator*);
+#endif
     void ScheduleOriginalSlot(int fps,int64_t arrival);
     void WaitOriginalSlot(int fps);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC

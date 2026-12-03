@@ -735,9 +735,11 @@ int main(int argc, char** argv) {
         newest->Release();
         Check(liveSamples == 1 && captured == 2 && replaced == 1,
               "mailbox retains only latest frame and releases replaced ownership");
-        auto* taken = slot.TakeLatest(arrival);
-        Check(taken == newest && arrival > 0 && slot.TakeLatest(arrival) == nullptr,
-              "take transfers latest frame exactly once with arrival timestamp");
+        uint64_t sequence = 0;
+        auto* taken = slot.TakeLatest(arrival, &sequence);
+        Check(taken == newest && arrival > 0 && sequence == 2 &&
+              slot.TakeLatest(arrival, &sequence) == nullptr && sequence == 2,
+              "take transfers the latest frame with its timestamp and accepted sample sequence");
         Check(taken && static_cast<Sample*>(taken)->References() == 1,
               "take transfers the mailbox reference without another AddRef or Release");
         if (taken) taken->Release();

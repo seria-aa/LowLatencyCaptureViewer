@@ -465,7 +465,7 @@ void TestCaptureFrameRatePersistence(const std::wstring& path) {
                 L"Video", L"FrameRate", item.text, path.c_str()),
                 "write legacy or damaged FPS fixture")) return;
         const auto loaded = LoadFromIni(path).settings;
-        Check(loaded.videoFrameRate == item.expected && loaded.allowUnlistedFps &&
+        Check(loaded.videoFrameRate == item.expected && !loaded.detectGameFrameRate && loaded.allowUnlistedFps &&
               !loaded.capture40Fps,
               "valid legacy FPS remains exact; invalid text does not affect other options");
     }
@@ -481,6 +481,24 @@ void TestCaptureFrameRatePersistence(const std::wstring& path) {
               LoadFromIni(path).settings.videoFrameRate == fps,
               "an explicit FPS selection saves plain decimal and survives reopening");
     }
+    auto autoGameRate=LoadFromIni(path).settings;
+    autoGameRate.videoFrameRate=120;
+    autoGameRate.detectGameFrameRate=true;
+    if(!CheckSaved(path,autoGameRate,"save game FPS selection"))return;
+    auto restored=LoadFromIni(path).settings;
+    Check(restored.videoFrameRate==120&&restored.detectGameFrameRate,
+        "game FPS selection survives reopening while legacy readers still see 120 fps");
+    restored.detectGameFrameRate=false;
+    if(!CheckSaved(path,restored,"switch to fixed 120 fps"))return;
+    restored=LoadFromIni(path).settings;
+    Check(restored.videoFrameRate==120&&!restored.detectGameFrameRate,
+        "fixed 120 fps remains distinct from game FPS detection");
+    if(!CheckWin32(WritePrivateProfileStringW(L"Video",L"FrameRate",L"60",path.c_str())&&
+        WritePrivateProfileStringW(L"Video",L"DetectGameFrameRate",L"1",path.c_str()),
+        "write incompatible game FPS fixture"))return;
+    restored=LoadFromIni(path).settings;
+    Check(restored.videoFrameRate==60&&!restored.detectGameFrameRate,
+        "a stray detection flag cannot change an explicit 60 fps request");
 }
 
 void TestRoundTrip(const std::wstring& path) {

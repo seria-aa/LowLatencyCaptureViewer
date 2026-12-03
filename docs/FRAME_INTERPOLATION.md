@@ -6,7 +6,7 @@ Frame interpolation inserts a generated frame between two captured frames. It sm
 
 | Method | Capture input | GPU and components |
 | --- | --- | --- |
-| NVIDIA VFG | FHD, QHD or 4K UHD SDR, 24–60 fps | NVIDIA Ada or Blackwell supported by the official Windows x64 runtime |
+| NVIDIA VFG | FHD, QHD or 4K UHD SDR, 24–60 fps · automatic content-rate detection for FHD 120 Hz input | NVIDIA Ada or Blackwell supported by the official Windows x64 runtime |
 | RIFE Vulkan | FHD SDR, 24–60 fps · low-latency output | Vulkan-capable playback GPU · Fast model included |
 
 - Enable interpolation under **Settings → Frame interpolation** and select RIFE Vulkan or NVIDIA VFG. In new profiles interpolation is off and RIFE Vulkan is selected by default. Existing VFG preferences are preserved. The method does not change automatically.
@@ -16,7 +16,9 @@ Frame interpolation inserts a generated frame between two captured frames. It sm
 - With RIFE selected, the Video tab offers Auto or a detected rate from 24 to 60 fps. Starting without RIFE uses your usual capture rate.
 - The Video tab previews the effective input without changing display resolution or saved video settings. Switch methods or disable interpolation to see your saved input again. F7 does not reconnect capture.
 - VFG works with standard low-latency output, VSync, and exclusive fullscreen. F7 toggles playback without clearing the checkbox. The last on/off choice survives reopening settings with F2 and restarting the app.
-- With VSync, the display needs at least twice the capture rate (e.g. 30 fps at 60 Hz, or 60 fps at 120 Hz). If refresh or frame-admission timing is unavailable, playback uses original frames. Legacy Compatibility (Blt) output is not supported.
+- For 2× interpolation with VSync, the display needs at least twice the capture rate (e.g. 30 fps at 60 Hz, or 60 fps at 120 Hz). If refresh or frame-admission timing is unavailable, playback uses original frames. Legacy Compatibility (Blt) output is not supported.
+- In Video → Frame rate, select **Detect game FPS** to capture uncompressed FHD SDR at 120 fps. With VFG in low-latency or exclusive fullscreen mode, stable repeat patterns are interpolated **30→60 and 60→120 fps**. Only VSync requires a 120 Hz display for automatic detection; Compatibility mode plays originals. A skipped source frame does not change the detected rate: the affected pair is skipped, and interpolation resumes on the next intact pair. 40 fps, native 120 fps, and unrecognized patterns pass through; if a generated frame misses its slot, the original is shown. **Auto (recommended)** and manual **120 fps** still set the capture rate only.
+- Detection compares consecutive captures. Isolated one-code YUV chroma changes are indistinguishable from capture noise and cannot trigger interpolation on their own. Repeated capture loss or unstable delivery also falls back to originals. Interpolation resumes when a stable repeat pattern returns. Wait for generated frames does not apply in this mode.
 - Ada and Blackwell use NVIDIA's native path. RTX 30 (SM 8.6) is experimental exact-runtime compatibility, verified on RTX 3080. This is not official support or a guarantee for every RTX 30 model.
 - If a generated frame is late or the previous job is still running, LLCV shows the original without a pop-up. **Tab diagnostics** counts missed deadlines and busy skips separately.
 - **F** shows only playback FPS, including generated frames submitted for display.

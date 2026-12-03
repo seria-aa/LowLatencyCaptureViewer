@@ -415,6 +415,7 @@ Use the configured Help or Exit key (defaults: F1/Esc), or its Close button, to
 dismiss it. The Exit key here closes only the help window, not the viewer. Unassigned actions are hidden.
 
 See [Frame interpolation](FRAME_INTERPOLATION.md) to enable optional interpolation. F7 toggles it by default.
+For NVIDIA VFG on 1080p120 input, select **Video → Frame rate → Detect game FPS** to follow the game's cadence. The regular **Auto (recommended)** setting selects the capture rate, not the game's frame rate.
 
 - NV12/YUY2 and decoded MJPEG retain the capture resolution and selected SDR color interpretation.
 - P010 HDR10 is converted to **SDR sRGB**, both in the PNG and clipboard image.
