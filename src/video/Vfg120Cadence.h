@@ -14,19 +14,32 @@
 namespace llcv::video {
 
 constexpr bool Near120(int hz) { return hz == 119 || hz == 120; }
+constexpr bool Near60(int hz) { return hz == 59 || hz == 60; }
+constexpr int VfgAutoCaptureRate(int fps) { return Near120(fps) ? 120 : Near60(fps) ? 60 : 0; }
+constexpr int PreferredVfgAutoCaptureRate(bool has120, bool has60) {
+    return has120 ? 120 : has60 ? 60 : 0;
+}
+constexpr bool SupportsVfg120Size(int width,int height) {
+    return (width==1920 && height==1080) || (width==2560 && height==1440) ||
+           (width==3840 && height==2160);
+}
 
 // Every automatic midpoint owns the first capture slot, including 30->60:
 // its second 120 Hz slot holds the previous image rather than accepting a late one.
 constexpr int64_t kVfgCaptureSlotUs=1'000'000/120;
+constexpr int64_t VfgAutoMidpointSlotUs(int captureFps, int sourceFps) {
+    const int rate=VfgAutoCaptureRate(captureFps);
+    return rate && (sourceFps==30 || sourceFps==60) ? 1'000'000/(std::max)(rate,2*sourceFps) : 0;
+}
 enum class Vfg120Admission { Midpoint, Expired, Cancelled };
-constexpr Vfg120Admission AdmitVfg120Midpoint(int64_t arrival,int64_t now,bool sameIntent) {
+constexpr Vfg120Admission AdmitVfg120Midpoint(int64_t arrival,int64_t now,bool sameIntent,
+                                             int64_t slotUs=kVfgCaptureSlotUs) {
     if(!sameIntent)return Vfg120Admission::Cancelled;
-    return arrival>0 && now>=arrival && now-arrival<kVfgCaptureSlotUs
+    return arrival>0 && now>=arrival && now-arrival<slotUs
         ? Vfg120Admission::Midpoint : Vfg120Admission::Expired;
 }
 
-// The first capture of a new original opens its display group. All times
-// are in 120 Hz slots, not the nominal FPS setting of the capture card.
+// The first capture of a new original opens its display group.
 class Vfg120Cadence {
 public:
     enum class Slot { Unlocked, UnstableInput, Native, Seed, Start, Original, Hold };
@@ -34,16 +47,21 @@ public:
         Slot slot = Slot::Unlocked;
         unsigned repeats = 0;
         bool pairedOriginal = false;
-        constexpr int SourceFps() const { return repeats ? 120 / static_cast<int>(repeats) : 0; }
+        int captureRate = 120;
+        constexpr int SourceFps() const { return repeats ? captureRate / static_cast<int>(repeats) : 0; }
     };
 
     void Reset() { *this = {}; }
 
-    Plan Observe(bool same, int64_t arrival, uint64_t sequence) {
+    Plan Observe(bool same, int64_t arrival, uint64_t sequence, int captureFps=120) {
+        const int rate=VfgAutoCaptureRate(captureFps);
+        if (!rate) { Reset(); return {}; }
+        if (rate!=captureRate_) { Reset(); captureRate_=rate; }
         if (arrival <= 0 || !sequence) { Reset(); return {}; }
         if (sequence_ && (sequence <= sequence_ || sequence - sequence_ > 4 ||
-            arrival <= arrival_ || arrival - arrival_ > 50'000)) {
+            arrival <= arrival_ || arrival - arrival_ > 6'000'000/rate)) {
             Reset();
+            captureRate_=rate;
             interrupted_ = true;
         }
         const bool contiguous = sequence_ && sequence == sequence_ + 1;
@@ -51,6 +69,7 @@ public:
         sequence_ = sequence;
         // Device negotiation is nominal. Measure delivery over ~200 ms so a
         // jittery callback isn't mistaken for a rate change or a skipped image.
+        const size_t window=rate==60 ? clock_.size()/2 : clock_.size();
         auto& old = clock_[clockIndex_];
         const bool fullWindow = old.sequence != 0;
         // Nominal 120 Hz alone is insufficient: if the renderer receives
@@ -58,16 +77,18 @@ public:
         const auto steadySince = [&](const Stamp& start, size_t slots) {
             const auto periods=sequence-start.sequence;
             const auto elapsed=arrival-start.arrival;
-            return periods<=slots+3 && elapsed>=int64_t(periods)*8'000 && elapsed<=int64_t(periods)*8'670;
+            const int factor=120/rate;
+            return periods<=slots+3 && elapsed>=int64_t(periods)*8'000*factor &&
+                   elapsed<=int64_t(periods)*8'670*factor;
         };
-        const bool clockOk = fullWindow && steadySince(old,clock_.size());
+        const bool clockOk = fullWindow && steadySince(old,window);
         // A slow start followed by a fast burst can average exactly 120 Hz.
         // Discard speculative votes from those intervals before they become usable.
-        const size_t halfWindow=clock_.size()/2;
-        const auto& halfway=clock_[(clockIndex_+halfWindow)%clock_.size()];
+        const size_t halfWindow=window/2;
+        const auto& halfway=clock_[(clockIndex_+halfWindow)%window];
         const bool provisionalOk=fullWindow || !halfway.sequence || steadySince(halfway,halfWindow);
         old = {sequence, arrival};
-        clockIndex_ = (clockIndex_ + 1) % clock_.size();
+        clockIndex_ = (clockIndex_ + 1) % window;
         if (fullWindow && !clockOk) {
             ForgetContent();
             interrupted_ = true;
@@ -87,7 +108,7 @@ public:
             if (!locked_) ForgetContent();
             run_ = 1;
             haveBoundary_ = pacedGroup_ = false;
-            return {Slot::Original, locked_};
+            return {Slot::Original, locked_, false, rate};
         }
         return ObservePicture(same, true);
     }
@@ -98,8 +119,8 @@ private:
             if (run_ < 13 && ++run_ == 13) { ForgetContent(); run_=13; }
             if (!locked_) return {};
             if (pacedGroup_ && locked_ == 4 && (run_ == 2 || run_ == 4))
-                return {Slot::Hold, locked_};
-            return {Slot::Original, locked_, pacedGroup_ && run_==1+locked_/2};
+                return {Slot::Hold, locked_, false, captureRate_};
+            return {Slot::Original, locked_, pacedGroup_ && run_==1+locked_/2, captureRate_};
         }
         const unsigned length = haveBoundary_ ? run_ : 0;
         const auto prior = locked_;
@@ -113,7 +134,7 @@ private:
                     misses_ = 0;
                 }
             }
-            if (allowLock && !locked_ && (length == 1 || length == 2 || length == 4) &&
+            if (allowLock && !locked_ && (length == 1 || length == 2 || (length == 4 && captureRate_==120)) &&
                 std::count(runs_.begin(), runs_.end(), length) >= 10)
                 locked_ = length;
         }
@@ -121,8 +142,11 @@ private:
         run_ = 1;
         pacedGroup_ = locked_ > 1 && length == locked_ && prior == locked_;
         if (!locked_) return {};
-        if (locked_ == 1) return {Slot::Native, locked_};
-        return {pacedGroup_ ? Slot::Start : Slot::Seed, locked_};
+        if (locked_ == 1) {
+            if(captureRate_==60&&(length!=1||prior!=1))return {Slot::Seed,locked_,false,captureRate_};
+            return {Slot::Native, locked_, false, captureRate_};
+        }
+        return {pacedGroup_ ? Slot::Start : Slot::Seed, locked_, false, captureRate_};
     }
 
     void ForgetContent() {
@@ -137,6 +161,7 @@ private:
     uint64_t sequence_ = 0;
     unsigned run_ = 1, locked_ = 0, misses_ = 0;
     bool haveBoundary_ = false, pacedGroup_ = false, interrupted_ = false;
+    int captureRate_ = 120;
 };
 
 // Immediate output has no vblank to space a generated image and its original.
@@ -145,9 +170,10 @@ private:
 class Vfg120ImmediatePacing {
 public:
     void Reset() { originalAt_=0; }
-    void Generated(int64_t arrival, int64_t present, int fps) {
+    void Generated(int64_t arrival, int64_t present, int fps, int captureFps=120) {
         originalAt_=0;
-        if ((fps!=30 && fps!=60) || AdmitVfg120Midpoint(arrival,present,true)!=Vfg120Admission::Midpoint) return;
+        if (AdmitVfg120Midpoint(arrival,present,true,VfgAutoMidpointSlotUs(captureFps,fps))
+            !=Vfg120Admission::Midpoint) return;
         originalAt_=present+500'000/fps;
     }
     int64_t Take(const Vfg120Cadence::Plan& plan, int64_t arrival) {
@@ -155,7 +181,7 @@ public:
         const auto target=originalAt_;
         Reset();
         if (!plan.pairedOriginal || arrival<=0 || target<=arrival) return 0;
-        return (std::min)(target, arrival+7'333);
+        return (std::min)(target, arrival+1'000'000/plan.captureRate-1'000);
     }
 private:
     int64_t originalAt_=0;

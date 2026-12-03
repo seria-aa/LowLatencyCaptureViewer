@@ -291,7 +291,7 @@ public:
     ID3D11VideoProcessorInputView* Submit(ID3D11Device*,ID3D11DeviceContext*,
         ID3D11VideoDevice*,ID3D11VideoContext*,ID3D11VideoProcessor*,
         ID3D11VideoProcessorEnumerator*,ID3D11Texture2D*,int width,int height,int fps,int64_t arrivalUs,
-        unsigned vfg120Multiplier = 0);
+        unsigned vfg120Multiplier = 0, int64_t vfgAutoSlotUs = 0);
 #ifdef LLCV_RIFE_OPTIONAL
     void DiscardVfgPair();
     void WaitVfgAutoOriginal(int64_t target);

@@ -506,6 +506,90 @@ void CheckFhdDetection() {
             planar?"NV12":layout==Layout::Yuy2?"YUY2":"UYVY",generated,ms[341]);
     }
 }
+
+void CheckHighResolutionDetection(int w, int h) {
+    using namespace llcv::video;
+    using Layout=Vfg120FrameMatch::Layout;
+    using Slot=Vfg120Cadence::Slot;
+    static_assert(SupportsVfg120Size(1920,1080) && SupportsVfg120Size(2560,1440) &&
+                  SupportsVfg120Size(3840,2160) && !SupportsVfg120Size(4096,2160) &&
+                  !SupportsVfg120Size(2560,1080));
+    for(auto layout:{Layout::Rgb,Layout::Bgrx,Layout::Nv12,Layout::Yuy2,Layout::Uyvy}) {
+        const bool planar=layout==Layout::Nv12;
+        const int bpp=planar?1:layout==Layout::Rgb?3:layout==Layout::Bgrx?4:2;
+        const int row=w*bpp,pitch=row+16,rows=planar?h+h/2:h;
+        std::vector<uint8_t> image(size_t(pitch)*rows,128);
+        const size_t last=size_t(h-1)*pitch+(w-1)*bpp+(layout==Layout::Uyvy);
+        for(int repeat:{1,2,3,4}) {
+            Vfg120FrameMatch match; Vfg120Cadence cadence;
+            int starts=0;
+            for(int i=0;i<180;++i) {
+                image[last]=uint8_t(i/repeat);
+                image[row]=uint8_t(i); // padding only
+                if(layout==Layout::Bgrx)image[3]=uint8_t(i);
+                bool same=false;
+                Require(match.Observe(image.data(),image.size(),pitch,row,rows,same,layout),"capture layout");
+                auto plan=cadence.Observe(same,1'000'000LL+i*1'000'000LL/120,i+1);
+                if(i>=60) {
+                    Require(plan.SourceFps()==(repeat==3?0:120/repeat),"detect the actual content rate");
+                    if(repeat==1||repeat==3) Require(plan.slot==Slot::Native||plan.slot==Slot::Unlocked,
+                                                     "40/120 fps must not hold or interpolate");
+                    starts+=plan.slot==Slot::Start;
+                }
+            }
+            Require(starts==((repeat==2||repeat==4)?120/repeat:0),"midpoint count");
+        }
+    }
+    std::printf("%dx%d: all five SDR layouts passed 30/40/60/120 fps\n",w,h);
+}
+
+void Check60HzDetection() {
+    using namespace llcv::video;
+    using Slot=Vfg120Cadence::Slot;
+    using Admission=Vfg120Admission;
+    static_assert(PreferredVfgAutoCaptureRate(true,true)==120 &&
+        PreferredVfgAutoCaptureRate(true,false)==120 &&
+        PreferredVfgAutoCaptureRate(false,true)==60 && PreferredVfgAutoCaptureRate(false,false)==0);
+    static_assert(VfgAutoCaptureRate(59)==60 && VfgAutoCaptureRate(50)==0);
+    static_assert(VfgAutoMidpointSlotUs(60,30)==16666 && VfgAutoMidpointSlotUs(60,60)==8333 &&
+                  VfgAutoMidpointSlotUs(120,30)==8333);
+    constexpr auto tick=[](int n){return 1'000'000LL+n*1'000'000LL/60;};
+    Require(AdmitVfg120Midpoint(tick(0),tick(0)+12000,true,VfgAutoMidpointSlotUs(60,30))==Admission::Midpoint &&
+            AdmitVfg120Midpoint(tick(0),tick(0)+16666,true,VfgAutoMidpointSlotUs(60,30))==Admission::Expired &&
+            AdmitVfg120Midpoint(tick(0),tick(0)+12000,true,VfgAutoMidpointSlotUs(60,60))==Admission::Expired &&
+            AdmitVfg120Midpoint(tick(0),tick(0)+3000,false,VfgAutoMidpointSlotUs(60,30))==Admission::Cancelled,
+            "60 Hz admission distinguishes the detected 30 and 60 fps budgets");
+    for(int fps:{59,60}) {
+        Vfg120Cadence cadence;
+        Vfg120ImmediatePacing pacing;
+        for(int i=0;i<100;++i){
+            auto p=cadence.Observe(i%2==1,tick(i),i+1,fps);
+            if(i>=28) {
+                Require(p.SourceFps()==30 && p.slot==(i%2?Slot::Original:Slot::Start),
+                    "60 Hz double repeats form one midpoint and one original");
+                if(i%2==0) pacing.Generated(tick(i),tick(i)+12000,30,fps);
+                else Require(p.pairedOriginal && pacing.Take(p,tick(i))==tick(i-1)+28666,
+                    "preserve generated-to-original spacing after a slow 30 fps midpoint");
+            }
+        }
+        auto gap=cadence.Observe(false,tick(101),102,fps);
+        Require(gap.slot==Slot::Original && !gap.pairedOriginal && !pacing.Take(gap,tick(101)),
+            "a dropped 60 Hz packet does not extend a pair or a scheduled wait");
+        for(int i=102;i<170;++i){
+            auto p=cadence.Observe(false,tick(i),i+1,fps);
+            if(i>=130) Require(p.slot==Slot::Native && p.SourceFps()==60,"stable native 60 uses the 2x path");
+        }
+        for(int i=170;i<205;++i) {
+            auto p=cadence.Observe(true,tick(i),i+1,fps);
+            Require(p.slot!=Slot::Start&&p.slot!=Slot::Native,"stationary 60 Hz input avoids generation");
+        }
+        cadence.Reset();
+        for(int i=0;i<80;++i){
+            auto p=cadence.Observe(i%3!=0,tick(i),i+1,fps);
+            Require(!p.SourceFps()&&p.slot!=Slot::Start,"unsupported rate at 60 Hz passes through");
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -530,6 +614,9 @@ int main(int argc, char** argv) {
         TestPackedLayouts(format);
     TestCumulativeChange();
     CheckAutoStartup(true);
+    CheckHighResolutionDetection(2560,1440);
+    CheckHighResolutionDetection(3840,2160);
+    Check60HzDetection();
     TestVfgAutoCadence();
     std::puts("ContentFrameRateTests passed");
 }

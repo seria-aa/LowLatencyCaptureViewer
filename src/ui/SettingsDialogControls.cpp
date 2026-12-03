@@ -857,8 +857,8 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
         instance, nullptr);
     AddSettingsTooltip(state, hwnd, state->frameRateCombo, initial.english
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-        ? L"Auto selects the capture rate. Detect game FPS captures at FHD 120 fps and adapts VFG in low-latency, exclusive fullscreen, or 120 Hz VSync mode.\n'Allow unlisted FPS' also lets you request an unlisted 30 fps mode."
-        : L"자동은 캡처 FPS를 선택합니다. 게임 FPS 자동 인식은 FHD 120fps로 캡처하고, 저지연·독점 전체화면·120Hz VSync에서 VFG를 적용합니다.\n‘목록에 없는 FPS 요청’을 켜면 목록에 없는 30fps도 선택할 수 있습니다.");
+        ? L"Auto selects the capture rate. Auto-detect FPS uses 120 fps capture when available, otherwise 60 fps, at the selected FHD, QHD, or 4K UHD resolution and adapts VFG in low-latency, exclusive fullscreen, or compatible VSync mode.\n'Allow unlisted FPS' also lets you request an unlisted 30 fps mode."
+        : L"자동은 캡처 FPS를 선택합니다. FPS 자동 인식은 선택한 해상도에서 120fps를 우선하고, 지원하지 않으면 60fps로 캡처합니다. 저지연·독점 전체화면·조건을 충족하는 VSync에서 VFG를 적용합니다.\n‘목록에 없는 FPS 요청’을 켜면 목록에 없는 30fps도 선택할 수 있습니다.");
 #else
         ? L"Enable 'Allow unlisted FPS' to add 30 fps when absent from detected modes. Startup stops if the driver rejects 30 fps or applies a different rate."
         : L"'목록에 없는 FPS 요청'을 켜면 자동 인식 목록에 없는 30fps를 추가합니다. 드라이버가 30fps를 거부하거나 다른 FPS로 적용하면 시작을 중단합니다.");

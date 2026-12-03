@@ -64,6 +64,87 @@ static void TestUnsupportedVideoModeStatus() {
             IsWindowEnabled(state.frameRateCombo), "supported refresh restores controls");
     state.videoModeCache.reset(); DestroyWindow(owner); g_settings = saved;
 }
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+static void TestAutoFpsSettings() {
+    static_assert(SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,60)==60 &&
+        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,144)==60 &&
+        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,119)==120 &&
+        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,120)==120 &&
+        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,0)==120 &&
+        SelectAutoFpsCaptureRate(true,false,PresentationMode::VSync,144)==120 &&
+        SelectAutoFpsCaptureRate(false,true,PresentationMode::VSync,120)==60 &&
+        SelectAutoFpsCaptureRate(true,true,PresentationMode::AllowTearing,144)==120 &&
+        SelectAutoFpsCaptureRate(true,true,PresentationMode::ExclusiveFullscreen,144)==120);
+    const HWND owner=CreateWindowW(L"STATIC",L"Auto FPS fixture",WS_POPUP,
+        -32000,-32000,800,600,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    Require(owner!=nullptr,"Auto FPS fixture");
+    const auto control=[&](const wchar_t* type,DWORD style){
+        const HWND hwnd=CreateWindowW(type,L"",WS_CHILD|style,0,0,600,100,
+            owner,nullptr,GetModuleHandleW(nullptr),nullptr);
+        Require(hwnd!=nullptr,"Auto FPS control");
+        return hwnd;
+    };
+    const auto insert=[](HWND combo,const wchar_t* text,LPARAM data){
+        const auto row=SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text));
+        SendMessageW(combo,CB_SETITEMDATA,row,data);
+        return row;
+    };
+    SettingsDialogState state;
+    state.videoCombo=control(L"COMBOBOX",CBS_DROPDOWNLIST);
+    state.pixelFormatCombo=control(L"COMBOBOX",CBS_DROPDOWNLIST);
+    state.frameRateCombo=control(L"COMBOBOX",CBS_DROPDOWNLIST);
+    state.presentationCombo=control(L"COMBOBOX",CBS_DROPDOWNLIST);
+    state.audioOnlyCheck=control(L"BUTTON",BS_AUTOCHECKBOX);
+    for(const auto& preset:kVideoPresets) {
+        const auto row=insert(state.videoCombo,preset.label,0);
+        if(preset.preset==VideoPreset::R3840x2160)SendMessageW(state.videoCombo,CB_SETCURSEL,row,0);
+    }
+    for(int i=0;i<llcv::presentation_ui::ModeCount;++i) insert(state.presentationCombo,L"Mode",i);
+    SendMessageW(state.presentationCombo,CB_SETCURSEL,
+        llcv::presentation_ui::SelectionFromMode(PresentationMode::AllowTearing),0);
+    insert(state.pixelFormatCombo,L"NV12",static_cast<LPARAM>(VideoPixelFormat::Nv12));
+    SendMessageW(state.pixelFormatCombo,CB_SETCURSEL,0,0);
+    const auto automatic=insert(state.frameRateCombo,L"FPS auto",kDetectGameFpsChoice);
+    const auto manual=insert(state.frameRateCombo,L"120 fps",120);
+    SendMessageW(state.frameRateCombo,CB_SETCURSEL,automatic,0);
+
+    AppSettings settings{};
+    settings.videoFrameRate=120;settings.detectGameFrameRate=true;
+    SendMessageW(state.audioOnlyCheck,BM_SETCHECK,BST_CHECKED,0);
+    ApplyCaptureFrameRateSelection(state,settings);
+    Require(settings.videoFrameRate==120&&settings.detectGameFrameRate,
+        "audio-only acceptance leaves configured auto FPS intact without video modes");
+    SendMessageW(state.audioOnlyCheck,BM_SETCHECK,BST_UNCHECKED,0);
+    state.pixelFormats={{VideoPixelFormat::Nv12,60}};
+    state.videoModesPending=true;
+    ApplyCaptureFrameRateSelection(state,settings);
+    Require(settings.videoFrameRate==120&&settings.detectGameFrameRate,
+        "pending mode results do not rewrite saved auto FPS");
+    state.videoModesPending=false;
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+    state.interpolationEnabled=true;
+    state.interpolationMethod=llcv::settings::InterpolationMethod::RifeVulkan;
+    Require(llcv::settings_ui::SettingsRifeCaptureOverride(state),"fixture uses temporary FHD mode");
+    ApplyCaptureFrameRateSelection(state,settings);
+    Require(settings.videoFrameRate==120&&settings.detectGameFrameRate,
+        "temporary RIFE capture modes cannot rewrite saved native 4K auto FPS");
+    state.interpolationEnabled=false;
+#endif
+    ApplyCaptureFrameRateSelection(state,settings);
+    Require(settings.videoFrameRate==60&&settings.detectGameFrameRate,
+        "an explicit auto FPS choice uses 60 when native capture only provides 60");
+    state.pixelFormats.push_back({VideoPixelFormat::Nv12,120});
+    ApplyCaptureFrameRateSelection(state,settings);
+    Require(settings.videoFrameRate==120&&settings.detectGameFrameRate,
+        "save 120 as a device preference when both rates are listed");
+    SendMessageW(state.frameRateCombo,CB_SETCURSEL,manual,0);
+    ApplyCaptureFrameRateSelection(state,settings);
+    Require(settings.videoFrameRate==120&&!settings.detectGameFrameRate,
+        "explicit manual 120 remains a distinct fixed request");
+    DestroyWindow(owner);
+}
+#endif
+
 struct FrameOptionsRedrawProbe {
     bool observing = false;
     unsigned transitions = 0;

@@ -1,4 +1,10 @@
-LLCV v2.5.0 x64 (continued from the v0.14.2 rework)
+LLCV v2.5.1 x64 (continued from the v0.14.2 rework)
+
+v2.5.1 automatic FPS capture
+- NVIDIA VFG auto-detects FPS with FHD, QHD and 4K SDR at 60/120 Hz.
+- Retries compatible 60 fps capture when the 120 fps video mode is rejected.
+- Skips expired VSync originals and preserves the base capture rate in temporary playback modes.
+- See tests/RELEASE_V2_5_1_AUDIT.md for verification.
 
 v2.5.0 adaptive VFG and recording timing
 - Optional 120 Hz FHD game cadence detection and Tab picture-change diagnostics.

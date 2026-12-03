@@ -643,9 +643,10 @@ HRESULT ConfigureVideoPin(
     int& configuredFps, VideoPixelFormat& configuredFormat,
     LogCallback logCallback, bool requestExactFps,
     CaptureColorMetadata* acceptedCandidateColor, bool allowUnlistedFps,
-    GUID* acceptedCandidateSubtype, CaptureRateRange range) {
+    GUID* acceptedCandidateSubtype, CaptureRateRange range, bool* driverRejectedFormat) {
     if (acceptedCandidateColor) *acceptedCandidateColor = {};
     if (acceptedCandidateSubtype) *acceptedCandidateSubtype = GUID_NULL;
+    if (driverRejectedFormat) *driverRejectedFormat = false;
     if (!videoPin) return E_POINTER;
     if (requestExactFps && !range.Contains(wantedFps)) return E_INVALIDARG;
     if (allowUnlistedFps && !requestExactFps) return E_INVALIDARG;
@@ -755,6 +756,7 @@ HRESULT ConfigureVideoPin(
         DWORD candidateBytes = 0;
         UINT32 candidateStride = 0;
         int candidateFps = candidate.fps;
+        if (driverRejectedFormat) *driverRejectedFormat = false;
         hr = ValidateVideoLayout(candidate.mediaType, wantedWidth, wantedHeight,
             candidate.format, candidateBytes, candidateStride, candidateFps, logCallback);
         if (FAILED(hr)) {
@@ -762,6 +764,7 @@ HRESULT ConfigureVideoPin(
             continue;
         }
         hr = config->SetFormat(candidate.mediaType);
+        if (driverRejectedFormat) *driverRejectedFormat = FAILED(hr);
         LogQuery(logCallback, L"SetFormat/fps", candidate.fps, hr);
         bool candidateColorMatchesReadback = true;
         if (SUCCEEDED(hr) && requestExactFps) {

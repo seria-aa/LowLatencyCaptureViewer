@@ -39,6 +39,16 @@ constexpr DWORD VfgOriginalWaitMs(unsigned refreshHz) {
     return (2000 + refreshHz - 1) / refreshHz + 4;
 }
 
+struct VfgOriginalDeadline {
+    std::int64_t endUs = 0;
+    constexpr bool Expired(std::int64_t nowUs) const {
+        return endUs > 0 && nowUs >= endUs;
+    }
+    constexpr DWORD WaitMs(std::int64_t nowUs) const {
+        return endUs > nowUs ? static_cast<DWORD>((endUs - nowUs) / 1'000) : 0;
+    }
+};
+
 // A missed second slot is not evidence that the waitable object is broken.
 // Retry after a run of successfully presented originals, not merely elapsed
 // time while hidden. A new request also allows a deliberate fresh attempt.
@@ -72,7 +82,7 @@ constexpr const wchar_t* VfgBlockText(VfgBlock reason, bool en) {
     case VfgBlock::SyncRecovering:
         return en ? L"Retrying VSync after a missed display slot" : L"VSync 표시 기한 초과 · 재시도 대기 중";
     case VfgBlock::AwaitingCadence:
-        return en ? L"120 Hz input: no stable cadence" : L"120Hz 입력 · 일정한 프레임 패턴 없음";
+        return en ? L"No stable frame cadence: passthrough" : L"일정한 프레임 패턴 없음 · 원본 재생";
     case VfgBlock::Native120:
         return en ? L"120 fps content: passthrough" : L"실제 120fps · 원본 재생";
     case VfgBlock::UnstableInput:
