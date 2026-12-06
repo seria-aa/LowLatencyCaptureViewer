@@ -1,5 +1,5 @@
-// Production renderer, synthetic NV12, real GPU. No capture/audio devices,
-// visible windows, NVIDIA profile writes, user settings loads or saves.
+// The default test uses synthetic NV12 and a hidden window on a real GPU.
+#define LLCV_VSR_RATE_DIAGNOSTIC
 #include "../src/main.cpp"
 #undef fwprintf
 #include "../src/audio/AsioOutput.cpp"
@@ -24,11 +24,36 @@ static void Check(HRESULT hr, const char* label) {
 }
 static void TestPolicy() {
     using namespace llcv::vsr;
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    {
+        DirectD3D11Renderer renderer;
+        renderer.captureFps=60;
+        HANDLE credit=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        Require(credit!=nullptr,"create a synthetic VSync credit");
+        renderer.presentationReadiness.Reset(credit);
+        const auto stale=std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()-100'000;
+        Require(renderer.WaitForAuto60Admission(stale,true)==S_FALSE &&
+                !renderer.auto60AdmissionFallback,
+                "an expired midpoint leaves the original eligible for admission");
+        Require(renderer.WaitForAuto60Admission(stale,false)==S_FALSE &&
+                renderer.auto60AdmissionFallback,
+                "an expired original without a credit returns control to the normal readiness watchdog");
+        Require(SetEvent(credit) && renderer.presentationReadiness.Poll()==S_OK &&
+                renderer.WaitForAuto60Admission(stale,false)==S_FALSE &&
+                renderer.presentationReadiness.Ready(),
+                "an expired original cannot spend a credit reserved for a fresh frame");
+    }
+#endif
     Require(Eligible(0x10de, DXGI_FORMAT_NV12, false, 1280,720,1920,1080), "720p to 1080p eligible");
     Require(Eligible(0x10de, DXGI_FORMAT_R8G8B8A8_UNORM, false, 1280,720,1920,1080) &&
             Eligible(0x10de, DXGI_FORMAT_B8G8R8X8_UNORM, false, 1280,720,1920,1080) &&
             !Eligible(0x10de, DXGI_FORMAT_R8G8B8A8_UNORM, false, 1280,720,640,360),
             "native RGB can request VSR without allowing downscale");
+    Require(BlockRgb24CaptureRate(true,120) &&
+            !BlockRgb24CaptureRate(true,60) && !BlockRgb24CaptureRate(true,100) &&
+            !BlockRgb24CaptureRate(true,0) && !BlockRgb24CaptureRate(false,120),
+            "only connected RGB24 120 fps is blocked");
     const auto previousFormat = g_activePixelFormat.load();
     for (auto format : {VideoPixelFormat::Rgb24, VideoPixelFormat::Rgb32}) {
         g_activePixelFormat.store(static_cast<int>(format));
@@ -52,6 +77,50 @@ static void TestPolicy() {
             "Intel/AMD/unknown adapter cannot enable VSR through F6");
     }
     g_vsrGpuVendor = 0x10de;
+    {
+        const int savedFps = g_videoConfiguredFps.exchange(120);
+        g_vsrMode=Mode::Off; g_settings.vsrEnabled=false;
+        Require(HandleVsrTestKey(VK_F6,0,0) && g_vsrMode.load()==Mode::Off &&
+                !g_settings.vsrEnabled && g_transientHudContent.load()==TransientHudContent::VsrRateNeedsSettings,
+                "F6 above 60 fps explains the limit without changing the session or saved request");
+        g_videoConfiguredFps=60;
+        Require(HandleVsrTestKey(VK_F6,0,0) && g_vsrMode.load()==Mode::On && g_settings.vsrEnabled,
+                "F6 at a supported rate still enables VSR");
+        g_videoConfiguredFps=savedFps;
+    }
+    {
+        DirectD3D11Renderer blocked;
+        blocked.vsrRgb24RateBlocked=BlockRgb24CaptureRate(true,120);
+        blocked.vsrEligible=true; // The rate block precedes even a supported driver request.
+        g_settings.vsrEnabled=true;
+        g_settings.pixelFormat=VideoPixelFormat::Rgb24;
+        g_settings.videoFrameRate=120;
+        g_vsrMode=Mode::On;
+        Check(blocked.applyVsrMode(true),"blocked VSR starts without a video context");
+        Require(blocked.vsrState==State::Bypassed &&
+                g_transientHudContent.load()==TransientHudContent::VsrRgb24RateUnavailable &&
+                blocked.vsrOsdLine().find(L"RGB24")!=std::wstring::npos,
+                "blocked playback carries the reason instead of showing ON");
+        Require(g_settings.pixelFormat==VideoPixelFormat::Rgb24 && g_settings.videoFrameRate==120 &&
+                g_settings.vsrEnabled && g_vsrMode.load()==Mode::On,
+                "runtime bypass preserves capture and VSR preferences");
+        Require(HandleVsrTestKey(VK_F6,0,0),"blocked VSR can be switched off");
+        Check(blocked.applyVsrMode(),"turn off requested VSR while blocked");
+        Require(blocked.vsrState==State::Off && g_vsrMode.load()==Mode::Off &&
+                g_transientHudContent.load()==TransientHudContent::VsrOff,
+                "explicit VSR OFF is acknowledged without calling the driver");
+    }
+    {
+        DirectD3D11Renderer blocked;
+        blocked.vsrHighRateBlocked = true;
+        blocked.vsrEligible = true;
+        g_vsrMode = Mode::On;
+        Check(blocked.applyVsrMode(true), "high-rate playback bypasses the driver after growing the window");
+        Require(blocked.vsrState == State::Bypassed &&
+                g_transientHudContent.load() == TransientHudContent::VsrRateNeedsSettings &&
+                g_vsrMode.load() == Mode::On,
+                "high-rate bypass keeps the requested VSR state and explains how to enable it");
+    }
     g_settings.videoPreset = VideoPreset::R1280x720;
     g_settings.capturePreset = VideoPreset::R1280x720;
     g_settings.videoFrameRate = 0;
@@ -95,6 +164,73 @@ static void TestPolicy() {
     g_vsrMode.store(Mode::Disabled);
     g_settings = savedSettings;
     g_vsrGpuVendor = savedVendor;
+    {
+        g_settings.capturePreset=VideoPreset::R1920x1080;
+        g_settings.displayMatchesCapture=true;
+        g_settings.pixelFormat=VideoPixelFormat::Nv12;
+        g_settings.videoFrameRate=120;
+        g_settings.detectGameFrameRate=true;
+        g_settings.vsrCaptureFrameRate=0;
+        g_vsrCaptureLimitRequested=true;
+        Require(RequestedVideoFrameRate()==60 && !RequestsExactCaptureRate() &&
+                !AutoFpsCaptureRequested() && VfgContentCaptureRate(VideoPixelFormat::Nv12,60)==60 &&
+                VfgContentCaptureRate(VideoPixelFormat::Mjpeg,60)==0 &&
+                VfgContentCaptureRate(VideoPixelFormat::Nv12,50)==0,
+                "legacy VSR startup negotiates at most 60 while VFG still detects content on a 60 fps capture");
+        g_settings.vsrCaptureFrameRate=30;
+        g_settings.allowUnlistedFps=true;
+        Require(RequestedVideoFrameRate()==30 && RequestsExactCaptureRate() && AllowsUnlistedCaptureRate(),
+                "explicit VSR 30 fps uses its own rate and keeps direct-request opt-in");
+        g_vsrCaptureFrameRateOverride=50;
+        Require(RequestedVideoFrameRate()==50 && RequestsExactCaptureRate() && !AllowsUnlistedCaptureRate() &&
+                g_settings.vsrCaptureFrameRate==30, "current VSR rate does not replace the preference");
+        g_settings.capture40Fps=true;
+        Require(RequestedVideoFrameRate()==40 && RequestsExactCaptureRate(), "forced 40 overrides VSR rate");
+        g_settings.capture40Fps=false;
+        g_vsrCaptureFrameRateOverride=0;
+        Require(std::wstring_view(CaptureRateRetryHint(true)).find(L"60 fps or lower") != std::wstring_view::npos &&
+                std::wstring_view(CaptureRateRetryHint(false)).find(L"VSR을 끈") != std::wstring_view::npos,
+                "VSR startup failure explains valid retries instead of suggesting Auto");
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+        g_rifeCaptureOverride=true;
+        g_settings.rifeCaptureFrameRate=50;
+        Require(RequestedVideoFrameRate()==50 && RequestsExactCaptureRate() &&
+            VfgContentCaptureRate(VideoPixelFormat::Nv12,60)==0,"RIFE fixed rates do not use auto detection");
+        g_settings.rifeCaptureFrameRate=llcv::interpolation::kRifeAutoContentRate;
+        Require(RequestedVideoFrameRate()==60 && RequestsExactCaptureRate() &&
+            VfgContentCaptureRate(VideoPixelFormat::Nv12,60)==60 &&
+            VfgContentCaptureRate(VideoPixelFormat::Mjpeg,60)<0 &&
+            VfgContentCaptureRate(VideoPixelFormat::Nv12,120)==120,
+            "explicit RIFE auto requests 60 Hz and only pairs supported uncompressed SDR inputs");
+        g_settings.rifeCaptureFrameRate=50;
+        g_rifeCaptureOverride=false;
+        Require(RequestedVideoFrameRate()==30 && RequestsExactCaptureRate() && !AutoFpsCaptureRequested(),
+                "after RIFE input failure the fallback stays capped by VSR");
+#endif
+        g_settings.capturePreset=VideoPreset::R2560x1440;
+        g_settings.videoPreset=VideoPreset::R1920x1080;
+        g_settings.displayMatchesCapture=false;
+        Require(!VsrCaptureLimited() && RequestedVideoFrameRate()==120 &&
+                RequestsExactCaptureRate() && AutoFpsCaptureRequested() &&
+                VfgContentCaptureRate(VideoPixelFormat::Nv12,120)==120,
+                "fixed downscale preserves ordinary capture and VFG content detection even with VSR selected");
+        Require(std::wstring_view(CaptureRateRetryHint(true)).find(L"VSR") == std::wstring_view::npos,
+                "downscale startup failure does not suggest changing the bypassed VSR setting");
+        g_settings.videoPreset=VideoPreset::R3840x2160;
+        Require(VsrCaptureLimited() && RequestedVideoFrameRate()==30 && !AutoFpsCaptureRequested(),
+                "fixed upscale reapplies the saved VSR rate");
+        g_vsrStartupFullscreenSize={1920,1080};
+        Require(!VsrCaptureLimited() && RequestedVideoFrameRate()==120 && AutoFpsCaptureRequested(),
+                "FHD fullscreen constrains QHD capture even with a UHD display preset");
+        g_vsrStartupFullscreenSize={2560,1440};
+        Require(VsrCaptureLimited() && RequestedVideoFrameRate()==30,
+                "fullscreen at the capture size permits VSR native-resolution processing");
+        g_vsrStartupFullscreenSize={};
+        g_vsrCaptureLimitRequested=false;
+        Require(RequestedVideoFrameRate()==120 && RequestsExactCaptureRate() && AutoFpsCaptureRequested(),
+                "disabling VSR restores original 120 fps automatic capture policy");
+        g_settings=savedSettings;
+    }
     Require(Eligible(0x10de, DXGI_FORMAT_NV12, false, 1920,1080,3840,2160), "NV12 upscale eligible");
     Require(!Eligible(0x1002, DXGI_FORMAT_NV12, false, 1920,1080,3840,2160), "AMD untouched");
     Require(!Eligible(0x8086, DXGI_FORMAT_NV12, false, 1920,1080,3840,2160), "Intel untouched");
@@ -946,14 +1082,15 @@ static void TestSettingsAudioTransitions() {
     std::printf("PASS: %u real-controller audio mode transitions; scan gates, late results and redraw coalescing.\n", transitions);
 }
 
-static std::vector<BYTE> OutputPixels(DirectD3D11Renderer& renderer) {
+static std::vector<BYTE> OutputPixels(DirectD3D11Renderer& renderer, ID3D11Texture2D* texture = nullptr) {
+    if (!texture) texture=renderer.backBuffer;
     D3D11_TEXTURE2D_DESC desc{};
-    renderer.backBuffer->GetDesc(&desc);
+    texture->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_STAGING; desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ; desc.MiscFlags = 0;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> copy;
     Check(renderer.device->CreateTexture2D(&desc, nullptr, &copy), "readback texture");
-    renderer.context->CopyResource(copy.Get(), renderer.backBuffer);
+    renderer.context->CopyResource(copy.Get(), texture);
     D3D11_MAPPED_SUBRESOURCE mapped{};
     Check(renderer.context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped), "readback outside timing");
     std::vector<BYTE> pixels(static_cast<size_t>(desc.Width)*desc.Height*4);
@@ -963,6 +1100,60 @@ static std::vector<BYTE> OutputPixels(DirectD3D11Renderer& renderer) {
     }
     renderer.context->Unmap(copy.Get(), 0);
     return pixels;
+}
+
+static void TestCaptureRateRendererReuse() {
+    using Microsoft::WRL::ComPtr;
+    constexpr int width=64,height=64;
+    const auto window=CreateWindowW(L"STATIC",L"Capture rate rebind test",WS_POPUP,
+        0,0,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    Require(window!=nullptr,"renderer reuse test window");
+    for (const auto mode : {PresentationMode::AllowTearing,PresentationMode::VSync}) {
+        g_settings={};
+        g_settings.presentationMode=mode;
+        g_settings.displayMatchesCapture=true;
+        g_vsrMode=llcv::vsr::Mode::Disabled;
+        DirectD3D11Renderer renderer;
+        llcv::video_color::Configuration color{};
+        color.range=llcv::video_color::Range::Full;
+        Check(renderer.initialize(window,width,height,120,VideoPixelFormat::Rgb24,false,color),"120 Hz rebind fixture");
+        std::vector<BYTE> pixels(width*height*3,50);
+        renderer.upload(pixels.data(),width*3);
+        Check(renderer.drawUploadedFrame(nullptr),"draw frame before capture-only reconnect");
+        const auto oldPixels=OutputPixels(renderer);
+        renderer.captureFramePresented=true; // The hidden fixture has no compositor presentation.
+        auto* const device=renderer.device;
+        auto* const chain=renderer.swapChain;
+        auto* const backBuffer=renderer.backBuffer;
+        auto* const upload=renderer.nv12Textures[0];
+        ComPtr<ID3D11VideoProcessor> oldProcessor=renderer.processor;
+        const bool hadReadiness=renderer.presentationReadiness.Enabled();
+        Require(renderer.rebindCaptureRate(window,width,height,60,VideoPixelFormat::Rgb24,color,true,{})==S_OK,
+            "120 to 60 reuses the live output");
+        Require(renderer.device==device && renderer.swapChain==chain && renderer.backBuffer==backBuffer &&
+            renderer.nv12Textures[0]==upload && renderer.presentationReadiness.Enabled()==hadReadiness,
+            "reuse preserves device, swap chain, upload buffer and DXGI readiness");
+        Require(renderer.processor!=oldProcessor.Get() && renderer.captureFps==60 &&
+            OutputPixels(renderer)==oldPixels,"rebind updates video processor timing without touching the retained frame");
+        std::fill(pixels.begin(),pixels.end(),105);
+        renderer.upload(pixels.data(),width*3);
+        Check(renderer.drawUploadedFrame(nullptr),"render a new frame after the reconnect");
+        Require(OutputPixels(renderer)!=oldPixels,"the next capture replaces the retained frame");
+
+        auto changedColor=color;
+        changedColor.range=llcv::video_color::Range::Limited;
+        Require(renderer.rebindCaptureRate(window,width,height,120,VideoPixelFormat::Rgb24,changedColor,true,{})==S_FALSE &&
+            renderer.rebindCaptureRate(window,width,height,120,VideoPixelFormat::Rgb24,color,false,{})==S_FALSE &&
+            renderer.rebindCaptureRate(window,width,height,120,VideoPixelFormat::Nv12,color,true,{})==S_FALSE,
+            "changes to color, orientation or pixel format use the full renderer path");
+        Require(renderer.rebindCaptureRate(window,width,height,120,VideoPixelFormat::Rgb24,color,true,{})==S_OK &&
+            renderer.captureFps==120 && renderer.swapChain==chain,"the same renderer also supports 60 to 120");
+        g_outputConfigurationGeneration.fetch_add(1,std::memory_order_relaxed);
+        Require(renderer.rebindCaptureRate(window,width,height,60,VideoPixelFormat::Rgb24,color,true,{})==S_FALSE,
+            "a window configuration change uses the full renderer path");
+    }
+    DestroyWindow(window);
+    std::puts("Capture-rate rebind preserves the swap chain, the retained frame, and VSync readiness.");
 }
 static std::atomic<int> modeQueryCalls{0};
 static void TestSettingsModeFlow() {
@@ -1015,16 +1206,17 @@ static void TestSettingsModeFlow() {
         SendMessageW(state.videoCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(preset.label));
         SendMessageW(state.displayResolutionCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(preset.label));
     }
-    SendMessageW(state.upscalerCombo,CB_SETCURSEL,2,0);
+    SendMessageW(state.upscalerCombo,CB_SETCURSEL,0,0);
     SendMessageW(state.displayResolutionCombo,CB_SETCURSEL,2,0);
     SendMessageW(state.videoCombo,CB_SETCURSEL,0,0);
-    auto complete = [&] {
+    auto complete = [&](bool canStart = true) {
         const auto deadline = GetTickCount64() + 2000;
         while ((state.inventoryPending || state.videoModesPending) && GetTickCount64() < deadline) {
             MsgWaitForMultipleObjects(0,nullptr,FALSE,20,QS_ALLINPUT);
             MSG msg{}; while (PeekMessageW(&msg,window,0,0,PM_REMOVE)) DispatchMessageW(&msg);
         }
-        Require(!state.videoModesPending && IsWindowEnabled(state.startButton), "current modes arrive asynchronously");
+        Require(!state.videoModesPending && bool(IsWindowEnabled(state.startButton))==canStart,
+            "current modes arrive asynchronously and Start reflects availability");
     };
     PopulatePixelFormatCombo(&state);
     Require(state.videoModesPending && !IsWindowEnabled(state.startButton), "cannot start with stale modes");
@@ -1091,27 +1283,29 @@ static void TestSettingsModeFlow() {
     SendMessageW(state.upscalerCombo,CB_SETCURSEL,2,0);
     SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_UPSCALER,CBN_SELCHANGE),0);
     Require(modeQueryCalls == 1 && !state.videoModesPending &&
-        state.pixelFormats.front().selectedFps == 144,
-        "VSR on/off preserves capture selection and never rescans capabilities");
+        state.pixelFormats.front().selectedFps == 144 && rateRows(144)==0 && !SettingsCanStart(&state),
+        "VSR hides high FPS without changing capture selection or rescanning capabilities");
     SendMessageW(state.videoCombo,CB_SETCURSEL,2,0);
     SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_VIDEO,CBN_SELCHANGE),0);
     complete();
     Require(modeQueryCalls == 2 && state.pixelFormats.front().selectedFps == 60,
         "only the capture field changes the capability query");
+    Require(SelectedCaptureFrameRate(&state)==60, "a supported asynchronous mode selects a fixed 60 fps under VSR");
     SendMessageW(state.videoCombo,CB_SETCURSEL,0,0);
     SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_VIDEO,CBN_SELCHANGE),0);
     Require(modeQueryCalls == 2 && !state.videoModesPending &&
         state.pixelFormats.front().selectedFps == 144, "revisiting capture mode uses cached capabilities");
     SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_VIDEO_REFRESH,BN_CLICKED),0);
-    complete();
+    complete(false);
     Require(modeQueryCalls == 3 && inventoryQueries == 1, "only explicit refresh repeats the same query and enumerates inventory");
     state.vsrGpuUnavailable = true;
     // GPU capability gates only the effect, never capture or display sizing.
     SendMessageW(state.upscalerCombo, CB_SETCURSEL, 2, 0);
     SendMessageW(window, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_UPSCALER, CBN_SELCHANGE), 0);
     Require(modeQueryCalls == 3 && !state.videoModesPending &&
-        SendMessageW(state.upscalerCombo, CB_GETCURSEL, 0, 0) == BST_UNCHECKED &&
-        IsWindowEnabled(state.upscalerCombo), "blocked VSR notification cannot rescan or enable");
+        SendMessageW(state.upscalerCombo, CB_GETCURSEL, 0, 0) == 2 &&
+        rateRows(144)==1 && IsWindowEnabled(state.upscalerCombo),
+        "GPU loss retains the VSR preference, not the 60 fps limit, and cannot rescan");
     SendMessageW(state.displayResolutionCombo, CB_SETCURSEL, 2, 0);
     SendMessageW(window, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_DISPLAY_RESOLUTION, CBN_SELCHANGE), 0);
     auto applied = g_settings;
@@ -1333,9 +1527,68 @@ static void TestLiveToggle(HWND window, int width, int height, const std::vector
     HandleVsrTestKey(VK_F6,0,0);
     Check(renderer.presentUploaded(), "production Present handles pending toggle");
     Require(renderer.vsrAppliedMode == llcv::vsr::Mode::On, "Present consumes request");
+
+    const auto appliedOn = renderer.vsrAppliedRevision;
+    HandleVsrTestKey(VK_F6,0,0); HandleVsrTestKey(VK_F6,0,0);
+    Check(renderer.applyVsrMode(false, false), "hidden output defers a same-mode VSR refresh");
+    Require(renderer.vsrAppliedRevision == appliedOn, "hidden refresh remains pending");
+    const auto* beforeShortcut = renderer.processor;
+    Check(renderer.applyVsrMode(), "rapid OFF/ON reaches the renderer despite unchanged mode");
+    if (renderer.vsrEligible) {
+        Require(renderer.vsrRearmPending && renderer.vsrAppliedRevision == appliedOn,
+                "driver must see an ordinary frame before ON");
+        Check(renderer.applyVsrMode(), "cannot enable before an ordinary frame is presented");
+        Require(renderer.vsrRearmPending, "one successful Present is required");
+        renderer.vsrRearmPresented = true; // The hidden fixture may not present.
+        Check(renderer.applyVsrMode(), "finish the explicit VSR refresh");
+    }
+    Require(renderer.vsrAppliedMode == llcv::vsr::Mode::On &&
+            renderer.vsrAppliedRevision == g_vsrMode.Read().revision &&
+            renderer.vsrAppliedRevision != appliedOn &&
+            g_transientHudContent.load() == (renderer.vsrEligible ? TransientHudContent::VsrOn
+                                                                : TransientHudContent::VsrUnavailable),
+            "rapid OFF/ON is acknowledged");
+    Require(renderer.processor == beforeShortcut, "rapid OFF/ON preserves the processor");
+
+    const auto resumeBefore = renderer.vsrResumeRevision;
+    const auto hudBeforeResume = g_overlayGeneration.load();
+    g_presentationMinimized.store(true);
+    renderer.suspendVsrWhileHidden();
+    Require(renderer.vsrSuspended == renderer.vsrEligible &&
+            g_vsrMode.load() == llcv::vsr::Mode::On &&
+            g_overlayGeneration.load() == hudBeforeResume, "hidden suspend keeps the ON preference and HUD");
+    NotifyVsrOutputResumed();
+    NotifyVsrOutputResumed();
+    renderer.vsrVisibilityResumed = true;
+    Check(renderer.applyVsrMode(false, false), "VSR resume stays pending while hidden");
+    Require(renderer.vsrResumeRevision == resumeBefore && renderer.vsrVisibilityResumed,
+            "hidden window does not consume focus or visibility recovery");
+    g_presentationMinimized.store(false);
+    const auto* beforeResume = renderer.processor;
+    const auto* beforeView = renderer.outputView;
+    Check(renderer.applyVsrMode(), "focus and visibility recovery are consumed together");
+    if (renderer.vsrEligible) {
+        Require(renderer.vsrSuspended && renderer.vsrResumeAtMs, "wait for presentation to resume");
+        renderer.vsrResumeAtMs = 1;
+        renderer.vsrRearmPresented = true;
+        Check(renderer.applyVsrMode(), "resume VSR after an ordinary frame");
+    }
+    const auto* afterResume = renderer.processor;
+    Require(renderer.vsrResumeRevision == g_vsrResumeRevision.load() && !renderer.vsrVisibilityResumed &&
+            g_overlayGeneration.load() == hudBeforeResume && renderer.device == originalDevice &&
+            renderer.outputView == beforeView && renderer.swapChain == originalSwapchain &&
+            afterResume == beforeResume && !renderer.vsrSuspended && !renderer.vsrRearmPending,
+            "VSR resume preserves the HUD, device, processor, swap chain and views");
+    Check(renderer.applyVsrMode(), "settled focus recovery is a no-op");
+    Require(g_overlayGeneration.load() == hudBeforeResume && renderer.processor == afterResume,
+            "settled VSR does not refresh the processor or HUD");
+
     HandleVsrTestKey(VK_F6,0,0);
     Check(renderer.presentUploaded(), "OFF while occluded is consumed");
     Require(renderer.vsrAppliedMode == llcv::vsr::Mode::Off, "occlusion does not lose request");
+    const auto resumeWhileOff = g_vsrResumeRevision.load();
+    NotifyVsrOutputResumed();
+    Require(g_vsrResumeRevision.load() == resumeWhileOff, "focus cannot re-enable disabled VSR");
     HandleVsrTestKey(VK_F6,0,0); // preserve ON intent through real output changes
     Require(SetWindowPos(window,nullptr,0,0,width,height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE) != 0,
         "hidden 1:1 output");
@@ -1616,11 +1869,49 @@ static void TestPlaybackPowerBroadcastRouting() {
             "duplicate window broadcasts do not rearm capture");
 }
 
+#include "VsrRateActivation.inl"
+
 int main(int argc, char** argv) {
+    if (argc==2 && std::string_view(argv[1])=="--vsr-bgra-pack") {
+        Check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"BGRA packing COM");
+        TestVsrBgraPacking();
+        CoUninitialize();
+        return 0;
+    }
+    if ((argc==5 || argc==6) && std::string_view(argv[1])=="--rate-focus-fixture")
+        return RunLiveFocusFixture(argv[2],argv[3],argv[4],argc==6?argv[5]:"");
+    if (argc>=6 && std::string_view(argv[1])=="--rate-activation-live") {
+        const auto hasArgument=[&](std::string_view arg) {
+            return std::any_of(argv+6,argv+argc,[&](const char* value){return arg==value;});
+        };
+        if (!hasArgument("--smoke-test") || !hasArgument("--smoke-test-video-format")) return 2;
+        return RunVsrLiveActivation(argv[2],argv[3],argv[4],argv[5]);
+    }
+    if(argc>=2&&std::string_view(argv[1])=="--rate-activation"){
+        bool rgb=false,reverse=false,visible=true;
+        for(int i=2;i<argc;++i){
+            const std::string_view opt=argv[i];
+            if(opt=="--rgb24")rgb=true;
+            else if(opt=="--reverse")reverse=true;
+            else if(opt=="--hidden")visible=false;
+            else return 2;
+        }
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        Check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"VSR rate COM");
+        const int result=RunVsrRateActivation(rgb,reverse,visible);
+        CoUninitialize();
+        return result;
+    }
     if(argc==2&&std::string(argv[1])=="--startup-probe-timeouts") {TestStartupProbeTimeouts();return 0;}
     // Every entry point is synthetic. Individual persistence tests explicitly
     // opt in only after redirecting SettingsPath to their own temporary folder.
     g_suppressSettingsSave = true;
+    if (argc==2 && std::string_view(argv[1])=="--capture-rate-reuse") {
+        Check(CoInitializeEx(nullptr,COINIT_MULTITHREADED),"capture rate rebind COM");
+        TestCaptureRateRendererReuse();
+        CoUninitialize();
+        return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--capture-fps-osd") {
         Check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "capture FPS OSD COM");
         TestCaptureFrameRateOsd();
@@ -1700,6 +1991,8 @@ int main(int argc, char** argv) {
         TestUnsupportedVideoModeStatus();
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
         TestAutoFpsSettings();
+        TestAutoFpsRenderPairSelection();
+        TestHdmiProbeWithoutRenderConsumption();
 #endif
         Require(profileBytes()==beforeProfile,"controller fixtures leave the isolated profile unchanged");
         CoUninitialize();

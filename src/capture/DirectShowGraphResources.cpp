@@ -64,8 +64,8 @@ HRESULT DirectShowGraphResources::RemoveAudioBranch() {
     return result;
 }
 
-void DirectShowGraphResources::Reset() {
-    if (control) control->Stop();
+void DirectShowGraphResources::Reset(bool graphAlreadyStopped) {
+    if (control && !graphAlreadyStopped) control->Stop();
     events.Reset();
     if (audioGrabber) audioGrabber->SetCallback(nullptr, 0);
     SafeRelease(audioCallback);

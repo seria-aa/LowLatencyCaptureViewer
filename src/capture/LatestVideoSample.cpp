@@ -1,4 +1,8 @@
 #include "capture/LatestVideoSample.h"
+#include "capture/HdmiAutoInputObserver.h"
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+#include "diagnostics/HdmiTransitionTrace.h"
+#endif
 #ifdef LLCV_RECORDING
 #include "recording/Recorder.h"
 #endif
@@ -31,6 +35,10 @@ LatestVideoSample::~LatestVideoSample() {
     SafeRelease(latest_);
 }
 
+bool LatestVideoSample::AcceptHdmiMediaType(const AM_MEDIA_TYPE* type) {
+    return hdmiAutoObserver_ && hdmiAutoObserver_->AcceptMediaType(type);
+}
+
 bool LatestVideoSample::TrackingActive() const {
     return telemetry_.trackingStartMilliseconds &&
         GetTickCount64() >= telemetry_.trackingStartMilliseconds->load(
@@ -47,6 +55,7 @@ void LatestVideoSample::Push(IMediaSample* sample) {
     const int64_t arrivalMicroseconds =
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (hdmiAutoObserver_) hdmiAutoObserver_->Observe(*sample,static_cast<size_t>(bytes),arrivalMicroseconds);
     sample->AddRef();
     IMediaSample* replaced = nullptr;
     bool rejected = false;
@@ -145,8 +154,12 @@ STDMETHODIMP VideoSampleGrabberCallback::SampleCB(
     if (FAILED(sampleSlot_->FormatFailure())) return VFW_E_TYPE_NOT_ACCEPTED;
     AM_MEDIA_TYPE* changed = nullptr;
     const HRESULT typeHr = sample->GetMediaType(&changed);
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+    if (hdmiTrace_) hdmiTrace_->Record(*sample, typeHr, changed);
+#endif
     const bool matches = (typeHr == S_FALSE && !changed) ||
-        (typeHr == S_OK && changed && video::MatchesVideoSampleFormat(changed, format_));
+        (typeHr == S_OK && changed && (sampleSlot_->AcceptHdmiMediaType(changed) ||
+                                       video::MatchesVideoSampleFormat(changed, format_)));
     if (changed) {
         CoTaskMemFree(changed->pbFormat);
         if (changed->pUnk) changed->pUnk->Release();

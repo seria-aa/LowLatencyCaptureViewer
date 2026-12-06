@@ -15,6 +15,7 @@
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
 #include "video/InterpolationMethodPolicy.h"
 #include "video/PresentationPolicy.h"
+#include "video/Vfg120Cadence.h"
 #include "ui/PresentationModeUi.h"
 #endif
 
@@ -93,6 +94,15 @@ static void LayoutVideoStatus(SettingsControls* state, UINT dpi) {
     PlaceSettingsControl(state->unlistedFpsStatus,184,bottom-16,376,16,dpi);
 }
 
+static void RefreshVsrCaption(SettingsControls* state) {
+    const auto* text=state->vsrGpuUnavailable
+        ? (state->english ? L"VSR requires an NVIDIA GPU" : L"VSR은 NVIDIA GPU가 필요합니다")
+        : state->vsrOutputDownscales
+        ? (state->english ? L"VSR skipped: display size is below capture size" : L"표시 해상도가 캡처보다 작아 VSR을 적용하지 않습니다")
+        : L"SDR / HDR10 · VSR: F6";
+    SetSettingsText(state->vsrStatus,shortcuts::Expand(text,state->shortcutBindings).c_str());
+}
+
 void RefreshShortcutCaptions(SettingsControls* state) {
     for (size_t i=0;i<state->guideKeys.size();++i)
         SetSettingsText(state->guideKeys[i],viewer_help::KeyLabel(i,state->shortcutBindings,state->english).c_str());
@@ -101,7 +111,7 @@ void RefreshShortcutCaptions(SettingsControls* state) {
         : L"키 버튼을 눌러 변경\n* 영상 모드 전용");
     for (const auto& [control,source]:state->shortcutCaptionTemplates)
         SetSettingsText(control,shortcuts::Expand(source.c_str(),state->shortcutBindings).c_str());
-    SetSettingsText(state->vsrStatus,shortcuts::Expand(L"SDR / HDR10 · VSR: F6",state->shortcutBindings).c_str());
+    RefreshVsrCaption(state);
     if (!state->uiFonts.empty()) LayoutSettingsControls(state,state->layoutDpi);
 }
 ShortcutLayout MeasureShortcutLayout(const SettingsControls* state,UINT dpi,int rowWidth) {
@@ -875,8 +885,9 @@ void UpdateInterpolationAvailability(SettingsControls* state) {
     for(HWND child:{state->rifeScaleLabel,state->rifeScaleCombo,state->interpolationQualityHelp})
         SetSettingsControlVisible(child,page&&showVfg);
     const auto fpsRow=SendMessageW(state->frameRateCombo,CB_GETCURSEL,0,0);
+    const auto fpsItem=fpsRow>=0 ? SendMessageW(state->frameRateCombo,CB_GETITEMDATA,fpsRow,0) : CB_ERR;
     const bool autoRate=state->frameRateCombo && fpsRow>=0 &&
-        SendMessageW(state->frameRateCombo,CB_GETITEMDATA,fpsRow,0)==kDetectGameFpsChoice &&
+        (fpsItem==kDetectGameFpsChoice || (state->vsrKeepsContentDetection && video::Near60(static_cast<int>(fpsItem)))) &&
         SendMessageW(state->capture40Check,BM_GETCHECK,0,0)!=BST_CHECKED;
     SetSettingsControlVisible(state->rifeQualityCheck,page&&showVfg,!autoRate);
     for(HWND child:{state->rifeAutoUiLabel,state->rifeAutoUiCombo})SetSettingsControlVisible(child,page&&showRife);
@@ -1116,8 +1127,15 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
     SetSettingsControlVisible(state->guideLogFolderButton, guide);
     SetSettingsControlVisible(state->guideReportButton, guide, !state->reportPending);
     SetSettingsControlVisible(state->screenshotTitle, updates);
-    if (state->vsrGpuUnavailable && SendMessageW(state->upscalerCombo,CB_GETCURSEL,0,0)==2)
-        SendMessageW(state->upscalerCombo,CB_SETCURSEL,0,0);
+    const auto upscaler=SendMessageW(state->upscalerCombo,CB_GETCURSEL,0,0);
+    if (upscaler>=0) {
+        // A disabled row is not selectable, but temporary GPU changes must
+        // not erase a VSR preference that was already accepted.
+        if (state->vsrGpuUnavailable && upscaler==2 && state->retainedUpscalerRow!=2)
+            SendMessageW(state->upscalerCombo,CB_SETCURSEL,state->retainedUpscalerRow,0);
+        else
+            state->retainedUpscalerRow=static_cast<int>(upscaler);
+    }
     const bool cmaaNis=SendMessageW(state->upscalerCombo,CB_GETCURSEL,0,0)==1;
     // Keep option indices and the saved SDR preference stable across formats.
     // Do not report CMAA2 as active when HDR runs NIS without AA.
@@ -1281,9 +1299,7 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
     SetSettingsText(state->pixelCheck, HasSplitResolution(*state)
         ? (state->english ? L"Lock display size" : L"표시 크기 고정")
         : L"Pixel-perfect (1:1)");
-    SetSettingsText(state->vsrStatus, shortcuts::Expand(state->vsrGpuUnavailable
-        ? (state->english ? L"VSR requires an NVIDIA GPU" : L"VSR은 NVIDIA GPU가 필요합니다")
-        : L"SDR / HDR10 · VSR: F6", state->shortcutBindings).c_str());
+    RefreshVsrCaption(state);
     SetSettingsControlVisible(state->screenshotClipboardCheck, updates);
     SetSettingsControlVisible(state->screenshotHelp, updates);
     SetSettingsControlVisible(state->screenshotFolderButton, updates);

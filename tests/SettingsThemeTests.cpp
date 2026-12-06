@@ -1391,14 +1391,15 @@ void CheckReleaseVfgControls() {
             (GetWindowLongPtrW(c.rifeCaptureFps,GWL_STYLE)&WS_VISIBLE) &&
             (GetWindowLongPtrW(c.rifeCaptureFps,GWL_STYLE)&WS_TABSTOP),
             "RIFE capture rate picker is visible and keyboard accessible");
-        constexpr int expectedRates[]{0, 60, 40, 30, 24};
+        constexpr int expectedRates[]{0, kDetectGameFpsChoice, 60, 40, 30, 24};
         Check(SendMessageW(c.rifeCaptureFps,CB_GETCOUNT,0,0)==ARRAYSIZE(expectedRates),
             "RIFE rate list excludes unsupported rates and duplicates");
         for (size_t i=0;i<ARRAYSIZE(expectedRates);++i)
             Check(SendMessageW(c.rifeCaptureFps,CB_GETITEMDATA,i,0)==expectedRates[i],
-                "RIFE rates are Auto followed by detected rates from 60 to 24");
+                "RIFE lists Auto and Auto-detect FPS before the fixed rates");
         const auto selectedRifeRate=SendMessageW(c.rifeCaptureFps,CB_GETCURSEL,0,0);
-        Check(selectedRifeRate==3,"RIFE selects its own capture rate");
+        Check(selectedRifeRate>=0 && SendMessageW(c.rifeCaptureFps,CB_GETITEMDATA,selectedRifeRate,0)==30,
+            "RIFE selects its own capture rate");
         if(compact) {
             RECT resolution{}, rate{};
             GetWindowRect(c.rifeCaptureResolution,&resolution);

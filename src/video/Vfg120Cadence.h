@@ -16,8 +16,8 @@ namespace llcv::video {
 constexpr bool Near120(int hz) { return hz == 119 || hz == 120; }
 constexpr bool Near60(int hz) { return hz == 59 || hz == 60; }
 constexpr int VfgAutoCaptureRate(int fps) { return Near120(fps) ? 120 : Near60(fps) ? 60 : 0; }
-constexpr int PreferredVfgAutoCaptureRate(bool has120, bool has60) {
-    return has120 ? 120 : has60 ? 60 : 0;
+constexpr bool UseAutoContentPairing(int autoCaptureRate, int connectedFps) {
+    return autoCaptureRate == 60 && Near60(connectedFps);
 }
 constexpr bool SupportsVfg120Size(int width,int height) {
     return (width==1920 && height==1080) || (width==2560 && height==1440) ||

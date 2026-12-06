@@ -1,5 +1,6 @@
 // Runs against the real sample callback/mailbox; no capture device is opened.
 #include "video/PresentationPolicy.h"
+#include "capture/HdmiAutoInputObserver.h"
 
 static void TestVideoSampleChanges() {
     using namespace llcv::capture;
@@ -129,6 +130,70 @@ static void TestVideoSampleChanges() {
         sample->typeResult = S_FALSE;
         Check(callback->SampleCB(0, sample) == VFW_E_TYPE_NOT_ACCEPTED,
               "later untagged sample cannot clear rate-change rejection");
+        sample->Release();
+        callback->Release();
+    }
+    // With FPS auto detection, a real callback can report a compatible new
+    // rate, continue supplying originals, then revoke it if the signal reverts.
+    for (const GUID subtype : {MEDIASUBTYPE_NV12, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_RGB24})
+    for (int connected : {60,120}) {
+        auto testInfo=info;
+        auto testType=type;
+        testType.subtype=subtype;
+        testType.pbFormat=reinterpret_cast<BYTE*>(&testInfo);
+        if (subtype==MEDIASUBTYPE_RGB24) {
+            testInfo.bmiHeader.biPlanes=1;
+            testInfo.bmiHeader.biBitCount=24;
+            testInfo.bmiHeader.biCompression=BI_RGB;
+        }
+        testInfo.bmiHeader.biSizeImage=subtype==MEDIASUBTYPE_RGB24?48:
+            subtype==MEDIASUBTYPE_YUY2?32:24;
+        testInfo.AvgTimePerFrame=10'000'000/connected;
+        VideoSampleFormat format{};
+        Check(ReadVideoSampleFormat(&testType,connected,format),"adaptive connected media type");
+        LatestVideoSample slot(format.bytes,ready);
+        HdmiAutoInputObserver observer(format);
+        slot.SetHdmiAutoObserver(&observer);
+        auto* callback=new VideoSampleGrabberCallback(&slot,nullptr,format);
+        auto* sample=new Sample(format.bytes);
+        sample->dynamicType=&testType;
+        sample->typeResult=S_OK;
+        const int next=180-connected;
+        testInfo.AvgTimePerFrame=10'010'000/next;
+        Check(callback->SampleCB(0,sample)==S_OK && observer.ConnectedRateChanged(),
+              "a layout-compatible 59.94/119.88 announcement does not poison adaptive capture");
+        int64_t arrival=0;
+        auto* displayed=slot.TakeLatest(arrival);
+        Check(displayed==sample && observer.RequestedRate(arrival)==next,
+              "the writer/player can still consume originals while the reconnect is deferred");
+        if (displayed) displayed->Release();
+
+        testInfo.AvgTimePerFrame=10'000'000/connected;
+        Check(callback->SampleCB(0,sample)==S_OK && !observer.ConnectedRateChanged() &&
+              !observer.RequestedRate(arrival),"an explicit return to the connected rate cancels the switch");
+        testInfo.AvgTimePerFrame=10'000'000/next;
+        testInfo.bmiHeader.biSizeImage*=2;
+        Check(callback->SampleCB(0,sample)==VFW_E_TYPE_NOT_ACCEPTED && FAILED(slot.FormatFailure()),
+              "a rate change plus different stride is still rejected");
+        sample->Release();
+        callback->Release();
+
+        testInfo.bmiHeader.biSizeImage=format.bytes;
+        testInfo.AvgTimePerFrame=10'000'000/next;
+        HdmiAutoInputObserver fallbackObserver(format,next);
+        LatestVideoSample fallbackSlot(format.bytes,ready);
+        fallbackSlot.SetHdmiAutoObserver(&fallbackObserver);
+        callback=new VideoSampleGrabberCallback(&fallbackSlot,nullptr,format);
+        sample=new Sample(format.bytes);
+        sample->dynamicType=&testType;
+        sample->typeResult=S_OK;
+        Check(callback->SampleCB(0,sample)==S_OK && callback->SampleCB(0,sample)==S_OK &&
+              fallbackObserver.ConnectedRateChanged(),
+              "a restored graph still plays valid original samples even if the driver repeats a rejected rate");
+        displayed=fallbackSlot.TakeLatest(arrival);
+        Check(displayed==sample && !fallbackObserver.RequestedRate(arrival),
+              "restoring the graph cannot queue the same rejected rate again");
+        if (displayed) displayed->Release();
         sample->Release();
         callback->Release();
     }

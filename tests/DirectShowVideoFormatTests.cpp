@@ -35,9 +35,8 @@ void TestAutoFpsCaptureRetry() {
     static_assert(!CanRetryAutoFpsMode(true,120,HRESULT_FROM_WIN32(ERROR_BUSY),Stage::SubmitVideoFormat));
     static_assert(!CanRetryAutoFpsMode(false,120,kRequestedFrameRateMismatch));
     static_assert(!CanRetryAutoFpsMode(true,60,kRequestedFrameRateMismatch));
-    static_assert(Prefer60HzVSyncCapture(59) && Prefer60HzVSyncCapture(60) && Prefer60HzVSyncCapture(144));
-    static_assert(!Prefer60HzVSyncCapture(0) && !Prefer60HzVSyncCapture(50) &&
-                  !Prefer60HzVSyncCapture(119) && !Prefer60HzVSyncCapture(120));
+    static_assert(PreferredAutoContentCaptureRate(true,true)==60 && PreferredAutoContentCaptureRate(false,true)==60 &&
+                  PreferredAutoContentCaptureRate(true,false)==120 && PreferredAutoContentCaptureRate(false,false)==0);
     static_assert(AutoFpsRetryFormat(VideoPixelFormat::Auto,VideoPixelFormat::Yuy2)==VideoPixelFormat::Yuy2);
     static_assert(AutoFpsRetryFormat(VideoPixelFormat::Nv12,VideoPixelFormat::Auto)==VideoPixelFormat::Nv12);
     FakeVideoPin pin;
@@ -67,6 +66,47 @@ void TestAutoFpsCaptureRetry() {
     rejected=true;
     Check(negotiate(120)==E_FAIL&&!rejected,
           "generic failure querying capabilities is not reported as rejected format submission");
+}
+
+void TestUnavailableVsrRatePreference() {
+    using namespace llcv::video;
+    FakeVideoPin pin;
+    pin.modes={{50},{60},{120}};
+    pin.echoAcceptedFormat=true;
+    DWORD bytes=0;
+    UINT32 stride=0;
+    int fps=0;
+    VideoPixelFormat format=VideoPixelFormat::Auto;
+    const auto negotiate=[&](bool allowFallback,bool direct=false) {
+        return ConfigureVideoPin(&pin,1920,1080,30,VideoPixelFormat::Nv12,bytes,stride,fps,
+            format,nullptr,true,nullptr,direct,nullptr,{1,60},nullptr,allowFallback);
+    };
+    Check(FAILED(negotiate(false)) && pin.attemptedRates.empty(),
+          "an ordinary exact request never substitutes another rate");
+    Check(SUCCEEDED(negotiate(true)) && fps==60 && pin.attemptedRates==std::vector<int>{60},
+          "missing VSR preference uses the highest allowed advertised rate, never 120");
+    pin.attemptedRates.clear();
+    pin.rejectedRate=30;
+    Check(FAILED(negotiate(true,true)) && !pin.attemptedRates.empty() &&
+          std::all_of(pin.attemptedRates.begin(),pin.attemptedRates.end(),[](int rate){return rate==30;}),
+          "explicit unlisted 30 must never fall back");
+    pin.modes.push_back({30});
+    pin.attemptedRates.clear();
+    Check(FAILED(negotiate(true)) && pin.attemptedRates==std::vector<int>{30},
+          "advertised VSR rate rejected by the driver must not become a different rate");
+    pin.rejectedRate=0;
+    pin.attemptedRates.clear();
+    Check(SUCCEEDED(negotiate(true)) && fps==30 && pin.attemptedRates==std::vector<int>{30},
+          "the original VSR preference is used when available again");
+
+    pin.modes={{50},{60},{120}};
+    pin.modes[1].subtype=MEDIASUBTYPE_YUY2;
+    pin.modes[1].imageBytes=1920*1080*2;
+    pin.attemptedRates.clear();
+    Check(SUCCEEDED(ConfigureVideoPin(&pin,1920,1080,30,VideoPixelFormat::Auto,bytes,stride,fps,
+              format,nullptr,true,nullptr,false,nullptr,{1,60},nullptr,true)) &&
+          fps==60 && format==VideoPixelFormat::Yuy2 && pin.attemptedRates==std::vector<int>{60},
+          "automatic format fallback chooses the same highest rate as the settings picker");
 }
 
 void TestPixelFormatHelpers() {
@@ -1416,6 +1456,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--stress") return RunVideoLayoutStress();
     TestPixelFormatHelpers();
     TestAutoFpsCaptureRetry();
+    TestUnavailableVsrRatePreference();
     TestVideoInfo2Details();
     TestColorMetadataMerge();
     TestChangingDriverCapabilities();

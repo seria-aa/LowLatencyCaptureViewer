@@ -122,7 +122,8 @@ void PopulateCaptureDevicePicker(HWND picker, std::span<const capture::DeviceInf
 void PopulateNisSharpnessPicker(HWND picker, int selectedPercent);
 int SelectedNisSharpness(HWND picker);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-void PopulateRifeCaptureRatePicker(HWND picker, bool english, int rate, std::span<const int> detectedRates);
+void PopulateRifeCaptureRatePicker(HWND picker, bool english, int rate, std::span<const int> detectedRates,
+                                   bool allowDetection = true);
 #endif
 void ApplyResolutionSelections(const SettingsControls& state,
                               std::span<const settings::VideoPresetInfo> presets,

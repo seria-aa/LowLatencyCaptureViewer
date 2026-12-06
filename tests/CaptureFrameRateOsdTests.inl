@@ -1,16 +1,185 @@
 // Included by VsrExperimentTests. Exercises production diagnostic text and
 // private fonts with CPU-only DirectWrite; no window, GPU, capture or audio I/O.
+static void TestRuntimeVideoColorOsd() {
+    using namespace llcv::video_color;
+    const auto savedSettings = g_settings;
+    const int savedFormat = g_activePixelFormat.load();
+    const int savedMatrix = g_activeVideoColorMatrix.load();
+    const int savedRange = g_activeVideoColorRange.load();
+    g_settings.audioOnly = false;
+    struct ColorCase {
+        unsigned matrix;
+        unsigned nominalRange;
+        RangeOverride overrideRange;
+        const wchar_t* expected;
+    };
+    constexpr ColorCase cases[] = {
+        {0, 0, RangeOverride::Auto,    L"BT.709 · Limited range"},
+        {2, 1, RangeOverride::Auto,    L"BT.601 · Full range"},
+        {1, 2, RangeOverride::Auto,    L"BT.709 · Limited range"},
+        {1, 2, RangeOverride::Full,    L"BT.709 · Full range"},
+        {2, 1, RangeOverride::Limited, L"BT.601 · Limited range"},
+    };
+    for (const auto language : {UiLanguage::Korean, UiLanguage::English}) {
+        g_settings.uiLanguage = language;
+        const std::wstring_view label = IsEnglishUi() ? L"Video quality" : L"영상 품질";
+        for (auto format : {VideoPixelFormat::Nv12, VideoPixelFormat::Yuy2, VideoPixelFormat::Uyvy}) {
+            g_activePixelFormat = static_cast<int>(format);
+            for (const auto& test : cases) {
+                DirectShowColorMetadata metadata{};
+                metadata.present = test.nominalRange != 0;
+                metadata.transferMatrix = test.matrix;
+                metadata.nominalRange = test.nominalRange;
+                g_settings.sdrRangeOverride = test.overrideRange;
+                const auto active = ResolveRawSdrVideoColor(format, 1920, 1080, metadata);
+                g_activeVideoColorMatrix = static_cast<int>(active.matrix);
+                g_activeVideoColorRange = static_cast<int>(active.range);
+                // The setting is not the diagnostic source: only the resolved
+                // color tuple published by the renderer describes its input.
+                g_settings.sdrRangeOverride = active.range == Range::Full
+                    ? RangeOverride::Limited : RangeOverride::Full;
+                const auto text = BuildRuntimeOsdText(1920, 1080);
+                const auto row = text.find(label);
+                Require(row != std::wstring::npos, "video quality row exists");
+                const auto line = text.substr(row, text.find(L'\n', row) - row);
+                Require(line.ends_with(std::wstring(test.expected) + L" · D3D11 Video Processor"),
+                    "raw SDR quality reports the active matrix and range in both languages");
+            }
+        }
+    }
+    g_settings = savedSettings;
+    g_activePixelFormat = savedFormat;
+    g_activeVideoColorMatrix = savedMatrix;
+    g_activeVideoColorRange = savedRange;
+}
+
+#ifdef LLCV_VSR_FEATURE
+static void TestIneligibleVsrOff(DirectD3D11Renderer& renderer) {
+    using namespace llcv::vsr;
+    const auto savedSettings = g_settings;
+    const auto savedMode = g_vsrMode.load();
+    const auto savedGpu = g_vsrGpuVendor.exchange(0x10de);
+    const auto savedFps = g_videoConfiguredFps.exchange(60);
+    const auto savedCmaa = g_cmaaNisRequest.load();
+    const auto savedHud = g_transientHudContent.load();
+    const auto savedHudUntil = g_volumeHudUntilMs.load();
+    const auto savedOverlayGeneration = g_overlayGeneration.load();
+
+    g_settings.audioOnly = false;
+    g_settings.shortcuts = keys::Defaults;
+    g_settings.preferredUpscaler = llcv::settings::UpscalingMethod::NvidiaVsr;
+    g_settings.vsrEnabled = true;
+    g_settings.cmaaNisEnabled = false;
+    renderer.vsrInputWidth = 3840;
+    renderer.vsrInputHeight = 2160;
+    renderer.vsrDisplayWidth = 1920;
+    renderer.vsrDisplayHeight = 1080;
+    renderer.vsrEligible = Eligible(0x10de, DXGI_FORMAT_NV12, false, 3840, 2160, 1920, 1080);
+    Require(!renderer.vsrEligible, "VSR cannot apply to the downscaled output");
+
+    g_vsrMode = Mode::On;
+    Check(renderer.applyVsrMode(true), "configure downscaled VSR without calling the driver");
+    Require(renderer.vsrState == State::Bypassed &&
+            g_transientHudContent.load() == TransientHudContent::VsrUnavailable,
+            "an enabled but ineligible VSR request is unavailable");
+    Require(HandleVsrTestKey(VK_F6, 0, 0), "F6 handles the ineligible VSR request");
+    Check(renderer.applyVsrMode(), "turn off VSR on ineligible output without calling the driver");
+    Require(!g_settings.vsrEnabled && g_vsrMode.load() == Mode::Off &&
+            renderer.vsrState == State::Off &&
+            g_transientHudContent.load() == TransientHudContent::VsrOff &&
+            renderer.vsrOsdLine().find(L"OFF") != std::wstring::npos,
+            "explicit OFF appears in the VSR HUD and Tab even on ineligible output");
+
+    g_settings = savedSettings;
+    g_vsrMode = savedMode;
+    g_vsrGpuVendor = savedGpu;
+    g_videoConfiguredFps = savedFps;
+    g_cmaaNisRequest = savedCmaa;
+    g_transientHudContent = savedHud;
+    g_volumeHudUntilMs = savedHudUntil;
+    g_overlayGeneration = savedOverlayGeneration;
+}
+#endif
+
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+static void TestVfgRecoveryOsd() {
+    using namespace llcv::rife_test;
+    using llcv::presentation::VfgBlock;
+    NotificationTracker notices;
+    const auto observe = [&](Status frame, VfgBlock block = VfgBlock::None) {
+        return notices.Observe(true, Scale::VfgMedium, InterpolationNoticeStatus(frame, block), 1);
+    };
+    Require(observe(Status::Active) == Status::Active, "initial VFG ON notice appears");
+    for (auto temporary : {VfgBlock::SyncRecovering, VfgBlock::AwaitingCadence,
+            VfgBlock::UnstableInput, VfgBlock::Native120}) {
+        Require(!observe(Status::Unsupported, temporary) && !observe(Status::Active),
+                "temporary VFG playback neither reports unavailable nor announces recovery");
+    }
+    Require(observe(Status::Unsupported, VfgBlock::SyncUnavailable) == Status::Unsupported,
+            "a missing VSync signal remains a VFG unavailable notice");
+    Require(observe(Status::Failed, VfgBlock::SyncRecovering) == Status::Failed,
+            "a real VFG backend failure is not hidden during VSync recovery");
+
+    const auto savedLanguage = g_settings.uiLanguage;
+    const auto savedComponents = componentsEnabled.exchange(true);
+    const auto savedRequested = requested.exchange(true);
+    const auto savedScale = selectedScale.exchange(Scale::VfgMedium);
+    const auto savedState = status.exchange(Status::Unsupported);
+    const auto savedBlock = g_vfgPresentationBlock.exchange(VfgBlock::SyncRecovering);
+    const auto savedObservation = g_vfgAutoObservation.exchange(0);
+    for (auto language : {UiLanguage::Korean, UiLanguage::English}) {
+        g_settings.uiLanguage = language;
+        const bool en = IsEnglishUi();
+        status = Status::Unsupported;
+        const auto text = BuildRuntimeOsdText(1920, 1080);
+        Require(text.find(en ? L"Original · VSync recovering" : L"원본 재생 · VSync 복구 중") != std::wstring::npos,
+                "Tab distinguishes temporary VSync recovery from an unsupported mode");
+        status = Status::Failed;
+        const auto error = BuildRuntimeOsdText(1920, 1080);
+        Require(error.find(StateLabel(true, Status::Failed, en)) != std::wstring::npos,
+                "Tab prefers the actual backend error over the recovery reason");
+    }
+    g_settings.uiLanguage = savedLanguage;
+    componentsEnabled = savedComponents;
+    requested = savedRequested;
+    selectedScale = savedScale;
+    status = savedState;
+    g_vfgPresentationBlock = savedBlock;
+    g_vfgAutoObservation = savedObservation;
+}
+#endif
+
 static void TestCaptureFrameRateOsd() {
+    TestRuntimeVideoColorOsd();
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    TestVfgRecoveryOsd();
+#endif
     const auto savedSettings = g_settings;
     const bool savedTab = g_osdVisible.exchange(false);
     const bool savedBadge = g_fpsOsdVisible.exchange(true);
     const auto savedContent = g_contentSample.load();
-    Require(!SampleDiagnosticContent(), "FPS-only badge does not compare captures");
+    Require(SampleDiagnosticContent(), "FPS-only badge samples original frames even without interpolation");
+    g_fpsOsdVisible = false;
+    Require(!SampleDiagnosticContent(), "hidden FPS panels do not compare captures");
     g_osdVisible = true;
     Require(SampleDiagnosticContent(), "full diagnostics sample captures");
     const uint64_t sessionBits = uint64_t(static_cast<uint16_t>(g_contentSession.load())) << 48;
     g_contentSample = sessionBits | (uint64_t(100) << 16) | 301;
     Require(ContentRateTenths(100) == 300 && ContentRateTenths(1700) == -1, "content rate expires without input");
+    Require(FpsBadgeRates(100).detected == 30, "FPS badge uses the original-frame sample");
+    using llcv::overlay_ui::FpsBadge;
+    wchar_t badgeLabel[24]{};
+    struct BadgeCase { int source; double submitted; bool generated; const wchar_t* expected; };
+    const BadgeCase badgeCases[] = {
+        {300, 59.94, true, L"30 → 60"}, {600, 119.88, true, L"60 → 120"},
+        {600, 116.4, true, L"60 → 116"}, {300, 59.94, false, L"30 FPS"},
+        {600, 59.94, false, L"60 FPS"}, {1200, 119.88, false, L"120 FPS"},
+        {300, 0.0, true, L"30 FPS"}, {-1, 119.88, true, L"— FPS"},
+    };
+    for (const auto& [source, submitted, generated, expected] : badgeCases) {
+        FpsBadge::FormatLabel(badgeLabel, FpsBadge::DisplayRates(source, submitted, generated));
+        Require(std::wstring_view(badgeLabel) == expected, "FPS badge uses only the active interpolation arrow and measured rates");
+    }
     g_contentSample = (sessionBits ^ (1ull << 48)) | (uint64_t(100) << 16) | 301;
     Require(ContentRateTenths(100) == -1, "previous Tab session never leaks its estimate");
     const auto savedCaptureName = g_activeCaptureDeviceName;
@@ -44,6 +213,7 @@ static void TestCaptureFrameRateOsd() {
     {
     DirectD3D11Renderer renderer;
 #ifdef LLCV_VSR_FEATURE
+    TestIneligibleVsrOff(renderer);
     renderer.vsrInputWidth = 1920;
     renderer.vsrInputHeight = 1080;
     renderer.vsrDisplayWidth = 3840;

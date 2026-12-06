@@ -635,6 +635,12 @@ void TestRoundTrip(const std::wstring& path) {
     Check(loaded.skipStartupSettings && !loaded.checkForUpdates &&
               loaded.audioOnly && !loaded.preventSleep,
           "general settings round trip");
+    saved.rifeCaptureFrameRate = -2; // RIFE's independent Auto-detect FPS option.
+    if (!CheckSaved(path, saved, "save RIFE auto-detect FPS fixture")) return;
+    const auto autoRife = LoadFromIni(path).settings;
+    Check(autoRife.rifeCaptureFrameRate == -2 && autoRife.videoFrameRate == 60 &&
+          autoRife.detectGameFrameRate == saved.detectGameFrameRate,
+          "RIFE auto-detect FPS round trips without changing the normal capture choice");
 }
 
 void TestPresentationModes(const std::wstring& path) {
@@ -886,6 +892,23 @@ int main(int argc, char** argv) {
     TestResolutionRoundTrips(path);
     TestDisplayMatchesCapturePersistence(path);
     TestCaptureFrameRatePersistence(path);
+    {
+        llcv::settings::AppSettings prefs{};
+        prefs.videoFrameRate=120;
+        prefs.detectGameFrameRate=true;
+        prefs.vsrCaptureFrameRate=50;
+        for(bool enabled:{true,false}) {
+            prefs.vsrEnabled=enabled;
+            if (!CheckSaved(path,prefs,"save separate VSR frame rate")) break;
+            const auto replay=llcv::settings::LoadFromIni(path).settings;
+            Check(replay.videoFrameRate==120 && replay.detectGameFrameRate &&
+                    replay.vsrCaptureFrameRate==50 && replay.vsrEnabled==enabled,
+                  "VSR preference and ordinary automatic FPS survive a restart independently");
+        }
+        WritePrivateProfileStringW(L"Video",L"VsrCaptureFrameRate",L"120",path.c_str());
+        Check(llcv::settings::LoadFromIni(path).settings.vsrCaptureFrameRate==0,
+              "invalid stored VSR rate is ignored");
+    }
     TestRoundTrip(path);
     for (const wchar_t* version : {L"1", L"0"}) {
         WritePrivateProfileStringW(L"ExclusiveEndpointCache", L"ProbeVersion", version, path.c_str());

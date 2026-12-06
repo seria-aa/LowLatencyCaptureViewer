@@ -386,7 +386,7 @@ LoadResult LoadFromIni(const std::wstring& path) {
     settings.detectGameFrameRate = (settings.videoFrameRate == 120 || settings.videoFrameRate == 60) &&
         ReadBool(path, L"Video", L"DetectGameFrameRate");
     const int rifeCaptureFrameRate = ReadInt(path, L"Video", L"RifeCaptureFrameRate", -1);
-    if (rifeCaptureFrameRate == 0 || interpolation::RifeCaptureRateSupported(rifeCaptureFrameRate))
+    if (interpolation::RifeCaptureRatePreferenceValid(rifeCaptureFrameRate))
         settings.rifeCaptureFrameRate = rifeCaptureFrameRate;
     settings.capture40Fps = ReadBool(path, L"Video", L"Capture40Fps");
     settings.allowUnlistedFps = ReadBool(path, L"Video", L"AllowUnlistedFps");
@@ -437,6 +437,8 @@ LoadResult LoadFromIni(const std::wstring& path) {
     settings.saveLog = ReadBool(path, L"Diagnostics", L"SaveLog");
     settings.screenshotClipboard = ReadBool(path, L"Screenshot", L"CopyToClipboard");
     settings.vsrEnabled = ReadBool(path, L"Video", L"VsrEnabled");
+    const int vsrCaptureFrameRate = ReadInt(path, L"Video", L"VsrCaptureFrameRate");
+    if (VsrCaptureRateSupported(vsrCaptureFrameRate)) settings.vsrCaptureFrameRate = vsrCaptureFrameRate;
     settings.cmaaNisEnabled = ReadBool(path, L"Video", L"CmaaNisEnabled");
     const int nisSharpness = ReadInt(path, L"Video", L"NisSharpness", 15);
     settings.nisSharpnessPercent = nisSharpness >= 0 && nisSharpness <= 100 ? nisSharpness : 15;
@@ -600,8 +602,8 @@ static DWORD WriteSettings(const std::wstring& file, const AppSettings& settings
     WriteInt(path, L"Video", L"DetectGameFrameRate",
         (settings.videoFrameRate == 120 || settings.videoFrameRate == 60) && settings.detectGameFrameRate ? 1 : 0);
     WriteInt(path, L"Video", L"RifeCaptureFrameRate",
-        interpolation::RifeCaptureRateSupported(settings.rifeCaptureFrameRate)
-            ? settings.rifeCaptureFrameRate : settings.rifeCaptureFrameRate == 0 ? 0 : -1);
+        interpolation::RifeCaptureRatePreferenceValid(settings.rifeCaptureFrameRate)
+            ? settings.rifeCaptureFrameRate : -1);
     WriteInt(path, L"Video", L"Capture40Fps", settings.capture40Fps ? 1 : 0);
     WriteInt(path, L"Video", L"AllowUnlistedFps", settings.allowUnlistedFps ? 1 : 0);
     WriteString(path, L"Video", L"Presentation",
@@ -638,6 +640,8 @@ static DWORD WriteSettings(const std::wstring& file, const AppSettings& settings
     WriteInt(path, L"Diagnostics", L"SaveLog", settings.saveLog ? 1 : 0);
     WriteInt(path, L"Screenshot", L"CopyToClipboard", settings.screenshotClipboard ? 1 : 0);
     WriteInt(path, L"Video", L"VsrEnabled", settings.vsrEnabled && !settings.cmaaNisEnabled ? 1 : 0);
+    WriteInt(path, L"Video", L"VsrCaptureFrameRate",
+        VsrCaptureRateSupported(settings.vsrCaptureFrameRate) ? settings.vsrCaptureFrameRate : 0);
     WriteInt(path, L"Video", L"CmaaNisEnabled", settings.cmaaNisEnabled ? 1 : 0);
     WriteInt(path, L"Video", L"PreferredUpscaler", static_cast<int>(SelectedUpscaler(settings)));
     WriteInt(path, L"Video", L"NisSharpness", std::clamp(settings.nisSharpnessPercent, 0, 100));

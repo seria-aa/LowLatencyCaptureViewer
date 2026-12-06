@@ -25,11 +25,17 @@ constexpr bool UseRifeCaptureOverride(Provider provider, bool optedIn, bool audi
 
 inline constexpr int kRifeMinCaptureRate = 24;
 inline constexpr int kRifeMaxCaptureRate = 60;
+inline constexpr int kRifeAutoContentRate = -2;
 constexpr bool RifeCaptureRateSupported(int fps) noexcept {
     return fps >= kRifeMinCaptureRate && fps <= kRifeMaxCaptureRate;
 }
 
+constexpr bool RifeCaptureRatePreferenceValid(int rate) noexcept {
+    return rate == 0 || rate == kRifeAutoContentRate || RifeCaptureRateSupported(rate);
+}
+
 constexpr int RifeCaptureRate(int overrideRate, int originalRate, bool capture40) noexcept {
+    if (overrideRate == kRifeAutoContentRate) return kRifeMaxCaptureRate;
     if (overrideRate == 0 || RifeCaptureRateSupported(overrideRate)) return overrideRate;
     if (capture40) return 40;
     return RifeCaptureRateSupported(originalRate) ? originalRate : 0;

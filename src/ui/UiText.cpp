@@ -7,16 +7,24 @@ namespace llcv::ui_text {
 
 const wchar_t* VsrSetupGuide(bool useEnglish) {
     return useEnglish
-        ? L"In NVIDIA App → System → Video, enable RTX Video Super Resolution. During playback, check the active indicator in NVIDIA App; LLCV cannot verify activation.\n\n"
-          L"VSR works at source size or larger. Supported inputs include NV12/YUY2, MJPEG, RGB and P010 HDR10. Native HDR10 is preserved. GPU processing can add latency.\n\n"
-          L"Press F6 to turn VSR on or off without changing the display size. Recordings and screenshots do not include the effect."
-        : L"NVIDIA App → 시스템 → 비디오에서 ‘RTX Video Super Resolution’을 켭니다.\n"
-          L"실제 적용 여부는 재생 중 NVIDIA App의 활성 표시로 확인합니다.\n\n"
-          L"VSR은 영상을 원본 크기 이상으로 표시할 때 사용합니다.\n"
-          L"NV12/YUY2, MJPEG, RGB, P010 HDR10 입력을 지원하며 원래 HDR10을 유지합니다.\n"
-          L"GPU 처리로 표시 지연이 늘 수 있습니다.\n\n"
-          L"F6으로 표시 크기를 바꾸지 않고 VSR을 켜거나 끌 수 있습니다.\n"
-          L"녹화와 스크린샷에는 적용되지 않습니다.";
+        ? L"VSR only works at capture rates of 60 fps or less.\n\n"
+          L"Turn on RTX Video Super Resolution in NVIDIA App → System → Video.\n"
+          L"In LLCV, select NVIDIA VSR under Video → Upscaling.\n\n"
+          L"VSR does not work when the video is displayed smaller than the source. Check NVIDIA App during playback to see if VSR is active.\n\n"
+          L"F6 toggles VSR without changing the capture rate. Recordings and screenshots are unaffected."
+        : L"VSR은 60프레임 이하로 캡처할 때만 사용할 수 있습니다.\n\n"
+          L"NVIDIA App의 시스템 → 비디오에서 ‘RTX Video Super Resolution’을 켭니다.\n"
+          L"LLCV의 영상 → 업스케일링에서 ‘NVIDIA VSR’을 선택합니다.\n\n"
+          L"영상을 원본보다 작게 표시하면 VSR이 적용되지 않습니다. VSR이 적용됐는지는 재생 중 NVIDIA App에서 확인합니다.\n\n"
+          L"F6은 VSR만 켜고 끕니다. 녹화와 스크린샷에는 적용되지 않습니다.";
+}
+
+const wchar_t* VfgQualityGuide(bool useEnglish) {
+    return useEnglish
+        ? L"Low: Faster. Choose this if frames often miss their deadline.\n"
+          L"Medium: Choose this if moving outlines often break up."
+        : L"낮음: 속도를 우선합니다. 기한 초과가 잦을 때 선택합니다.\n"
+          L"중간: 움직이는 물체의 윤곽이 자주 깨질 때 선택합니다.";
 }
 
 const wchar_t* Translate(const wchar_t* korean, bool useEnglish) {

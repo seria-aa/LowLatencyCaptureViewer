@@ -22,7 +22,7 @@ public:
     DirectShowGraphResources& operator=(
         const DirectShowGraphResources&) = delete;
 
-    void Reset();
+    void Reset(bool graphAlreadyStopped = false);
     // Detaches a partly or fully built audio branch so the video branch can
     // start alone: releases every audio object and removes the audio grabber,
     // audio null renderer and a separate audio capture filter from the graph.

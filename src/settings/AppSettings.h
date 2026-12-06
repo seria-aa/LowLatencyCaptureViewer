@@ -11,6 +11,10 @@
 namespace llcv::settings {
 
 enum class UpscalingMethod { NvidiaVsr = 0, CmaaNis = 1 };
+inline constexpr int kVsrMaxCaptureRate = 60;
+constexpr bool VsrCaptureRateSupported(int rate) noexcept {
+    return rate > 0 && rate <= kVsrMaxCaptureRate;
+}
 
 enum class AudioMode {
     WasapiShared,
@@ -151,6 +155,7 @@ struct AppSettings {
     bool saveLog = false;
     bool screenshotClipboard = false;
     bool vsrEnabled = false;
+    int vsrCaptureFrameRate = 0; // Separate preference; 0 inherits or negotiates up to 60 fps.
     bool vfgEnabled = false;
     bool vfgPlaybackEnabled = false;
     bool vfgLowQuality = false;

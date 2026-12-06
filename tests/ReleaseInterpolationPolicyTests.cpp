@@ -93,6 +93,9 @@ static_assert(llcv::interpolation::RifeCaptureRate(24, 120, false) == 24);
 static_assert(llcv::interpolation::RifeCaptureRate(60, 30, true) == 60);
 static_assert(!llcv::interpolation::RifeCaptureRateSupported(23) &&
               !llcv::interpolation::RifeCaptureRateSupported(61));
+static_assert(llcv::interpolation::RifeCaptureRatePreferenceValid(llcv::interpolation::kRifeAutoContentRate) &&
+              llcv::interpolation::RifeCaptureRate(llcv::interpolation::kRifeAutoContentRate, 120, false)==60 &&
+              llcv::interpolation::RifeCaptureRate(30, 120, false)==30);
 #ifdef LLCV_RIFE_VULKAN
 static_assert(SupportsVulkanSdrTexture(DXGI_FORMAT_NV12) && SupportsVulkanSdrTexture(DXGI_FORMAT_YUY2) &&
     SupportsVulkanSdrTexture(DXGI_FORMAT_B8G8R8X8_UNORM) && SupportsVulkanSdrTexture(DXGI_FORMAT_R8G8B8A8_UNORM) &&

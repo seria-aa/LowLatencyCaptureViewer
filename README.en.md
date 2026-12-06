@@ -5,7 +5,7 @@
 A low-latency Windows viewer for video and audio from HDMI capture devices.
 Use it to play console games without OBS, or listen in audio-only mode.
 
-**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.1.md) · [한국어](README.md)
+**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.2.md) · [한국어](README.md)
 
 <br>
 
@@ -17,13 +17,13 @@ Use it to play console games without OBS, or listen in audio-only mode.
 
 <br>
 
-## What's new in 2.5.1
+## What's new in 2.5.2
 
-NVIDIA VFG **Auto-detect FPS** now works with uncompressed 60 Hz and 120 Hz SDR capture at 1080p, 1440p and 2160p. It interpolates 30→60 or 60→120 fps and plays originals when the cadence is uncertain.
+**Auto-detect FPS** rechecks 60 Hz and 120 Hz when the HDMI signal changes. At 60 Hz it can interpolate 30→60 or 60→120 fps; at 120 Hz it plays originals. RIFE Vulkan also supports auto detection on eligible capture.
 
-If the device rejects the 120 Hz video mode, LLCV tries 60 Hz at the same resolution. VSync skips expired original frames, and audio-only or temporary RIFE playback preserves the saved capture rate.
+**F** shows the original FPS and, while generated frames are submitted, the output rate (for example `60 → 120`). **NVIDIA VSR** recovers more reliably after toggling or returning to the viewer and saves its capture rate (up to 60 fps) separately.
 
-[2.5.1 release notes](docs/release-notes-v2.5.1.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.2 release notes](docs/release-notes-v2.5.2.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 
