@@ -1,13 +1,13 @@
-; LLCV v2.5.1
+; LLCV v2.5.2
 ; Build this script with Inno Setup 7 from the installer directory.
 
 #define MyAppName "LLCV"
-#define MyAppVersion "2.5.1"
+#define MyAppVersion "2.5.2"
 #define MyAppPublisher "seria-aa"
 #define MyAppURL "https://github.com/seria-aa/LowLatencyCaptureViewer"
 #define MyAppExeName "LowLatencyCaptureViewer.exe"
 #ifndef BuildDir
-#define BuildDir "..\build-v2510-release"
+#define BuildDir "..\build-v2520-release-final"
 #endif
 #if FileExists(BuildDir + "\llcv-audio-recovery-diagnostic.txt")
   #error Audio-input recovery diagnostic builds cannot be packaged as a regular release.
@@ -54,9 +54,9 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
-OutputDir=..\outputs\v2.5.1
-OutputBaseFilename=LowLatencyCaptureViewer_v2.5.1_Setup
-OutputManifestFile=LowLatencyCaptureViewer_v2.5.1_Setup-manifest.txt
+OutputDir=..\outputs\v2.5.2
+OutputBaseFilename=LowLatencyCaptureViewer_v2.5.2_Setup
+OutputManifestFile=LowLatencyCaptureViewer_v2.5.2_Setup-manifest.txt
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -64,7 +64,7 @@ CloseApplications=yes
 SetupIconFile=..\assets\LowLatencyCaptureViewer.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Uninstallable=yes
-VersionInfoVersion=2.5.1.0
+VersionInfoVersion=2.5.2.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName}
 VersionInfoCopyright=Copyright (C) 2026 seria-aa

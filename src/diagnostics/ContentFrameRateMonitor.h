@@ -16,6 +16,11 @@
 
 namespace llcv::diagnostics {
 
+inline uint64_t PackContentRateSample(uint32_t session, uint32_t tick, int rateTenths) {
+    return (uint64_t(static_cast<uint16_t>(session)) << 48) |
+        (uint64_t(tick) << 16) | static_cast<uint16_t>(rateTenths + 1);
+}
+
 // Diagnostic estimate, not a duplicate-drop decision. Compare the same rows
 // every time (rotating rows would turn a static picture into apparent motion).
 class ContentFrameRateMonitor {
@@ -26,6 +31,10 @@ public:
     static constexpr int64_t kWindowUs = 990'000;
     static constexpr int64_t kMaxGapUs = 125'000;
 
+    bool LastComparable() const { return lastComparable_; }
+    bool LastSame() const { return lastSame_; }
+    void ReserveSamples(size_t maximumRowBytes) { reference_.reserve(96 * maximumRowBytes); }
+
     void Reset() {
         previousArrival_ = 0;
         previousSequence_ = 0;
@@ -33,11 +42,14 @@ public:
         changes_ = 0;
         rateTenths_ = kUnavailable;
         allocationFailed_ = false;
+        lastComparable_ = false;
     }
 
     int Observe(const uint8_t* data, size_t size, size_t stride, int width, int height,
-                settings::VideoPixelFormat format, int64_t arrivalUs, uint64_t sequence) {
+                settings::VideoPixelFormat format, int64_t arrivalUs, uint64_t sequence,
+                unsigned windowAlignment = 1) {
         using settings::VideoPixelFormat;
+        lastComparable_ = false;
         if (allocationFailed_) return kUnavailable;
         if (!data || arrivalUs <= 0 || !sequence || width <= 0 || height <= 0 ||
             width > 16384 || height > 16384) {
@@ -74,6 +86,7 @@ public:
         format_ = format; stride_ = stride; width_ = width; height_ = height;
         if (discontinuity) {
             windowStart_ = arrivalUs;
+            windowSequence_ = sequence;
             changes_ = 0;
             rateTenths_ = kUnavailable;
             sampleRows_ = 0;
@@ -85,17 +98,22 @@ public:
             Copy(data, rowBytes);
             return kUnavailable;
         }
+        lastComparable_ = true;
+        lastSame_ = true;
         for (size_t row = 0; row < sampleRows_; ++row) {
             if (!SameRow(data + offsets_[row], reference_.data() + row * rowBytes, rowBytes, format)) {
+                lastSame_ = false;
                 ++changes_;
                 Copy(data, rowBytes);
                 break;
             }
         }
-        if (const auto elapsed = arrivalUs - windowStart_; elapsed >= kWindowUs) {
+        if (const auto elapsed = arrivalUs - windowStart_; elapsed >= kWindowUs &&
+            (windowAlignment <= 1 || (sequence - windowSequence_) % windowAlignment == 0)) {
             const auto rounded = (changes_ * 10'000'000 + elapsed / 2) / elapsed;
             rateTenths_ = static_cast<int>((std::min)(rounded, int64_t{9999}));
             windowStart_ = arrivalUs;
+            windowSequence_ = sequence;
             changes_ = 0;
         }
         return rateTenths_;
@@ -182,8 +200,10 @@ private:
     int width_ = 0, height_ = 0;
     int64_t previousArrival_ = 0, windowStart_ = 0, changes_ = 0;
     uint64_t previousSequence_ = 0;
+    uint64_t windowSequence_ = 0;
     int rateTenths_ = kUnavailable;
     bool allocationFailed_ = false;
+    bool lastComparable_ = false, lastSame_ = false;
 };
 
 } // namespace llcv::diagnostics

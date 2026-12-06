@@ -293,8 +293,8 @@ public:
         ID3D11VideoProcessorEnumerator*,ID3D11Texture2D*,int width,int height,int fps,int64_t arrivalUs,
         unsigned vfg120Multiplier = 0, int64_t vfgAutoSlotUs = 0);
 #ifdef LLCV_RIFE_OPTIONAL
-    void DiscardVfgPair();
-    void WaitVfgAutoOriginal(int64_t target);
+    void DiscardAutoPair();
+    void WaitAutoOriginal(int64_t target);
     ID3D11VideoProcessorInputView* TakeVfgSecondThird(ID3D11VideoProcessorEnumerator*);
 #endif
     void ScheduleOriginalSlot(int fps,int64_t arrival);

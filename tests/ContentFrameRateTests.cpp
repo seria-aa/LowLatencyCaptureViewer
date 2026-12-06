@@ -1,4 +1,5 @@
 #include "diagnostics/ContentFrameRateMonitor.h"
+#include "video/HdmiAutoCaptureProbe.h"
 #include "video/Vfg120Cadence.h"
 
 #include <algorithm>
@@ -547,9 +548,9 @@ void Check60HzDetection() {
     using namespace llcv::video;
     using Slot=Vfg120Cadence::Slot;
     using Admission=Vfg120Admission;
-    static_assert(PreferredVfgAutoCaptureRate(true,true)==120 &&
-        PreferredVfgAutoCaptureRate(true,false)==120 &&
-        PreferredVfgAutoCaptureRate(false,true)==60 && PreferredVfgAutoCaptureRate(false,false)==0);
+    static_assert(UseAutoContentPairing(60,60) && UseAutoContentPairing(60,59) &&
+                  !UseAutoContentPairing(0,60) && !UseAutoContentPairing(120,120) &&
+                  !UseAutoContentPairing(60,120) && !UseAutoContentPairing(60,30));
     static_assert(VfgAutoCaptureRate(59)==60 && VfgAutoCaptureRate(50)==0);
     static_assert(VfgAutoMidpointSlotUs(60,30)==16666 && VfgAutoMidpointSlotUs(60,60)==8333 &&
                   VfgAutoMidpointSlotUs(120,30)==8333);
@@ -564,6 +565,7 @@ void Check60HzDetection() {
         Vfg120ImmediatePacing pacing;
         for(int i=0;i<100;++i){
             auto p=cadence.Observe(i%2==1,tick(i),i+1,fps);
+            Require(p.slot!=Slot::Hold,"60 Hz auto detection never skips a capture slot");
             if(i>=28) {
                 Require(p.SourceFps()==30 && p.slot==(i%2?Slot::Original:Slot::Start),
                     "60 Hz double repeats form one midpoint and one original");
@@ -590,9 +592,96 @@ void Check60HzDetection() {
         }
     }
 }
+void CheckHdmiReconnectionPolicy() {
+    using Probe=llcv::video::HdmiAutoCaptureProbe;
+    const auto replay=[](Probe& probe, int repeats, int64_t start, uint64_t firstSequence=1) {
+        for(int i=0;i<410;++i) {
+            const int64_t t=start+i*1'000'000LL/120;
+            probe.OnFrame(t,0);
+            probe.OnPicture(t,firstSequence+i,repeats ? i%repeats!=0 : i>0,i>0 || firstSequence>1);
+        }
+        return probe.RequestedRate();
+    };
+    for(const auto [repeats,detected] : {std::pair{0,0},std::pair{1,120},std::pair{2,60},
+                                       std::pair{3,0},std::pair{4,30}}) {
+        Probe probe(120);
+        Require(replay(probe,repeats,1'000'000)==(detected==60 || detected==30 ? 60 : 0) &&
+            probe.DetectedRate()==detected,"only stable 30 or 60 fps content asks for 60 Hz capture");
+    }
+    Probe deferred(120);
+    const auto at=[](int i) { return 1'000'000+i*1'000'000LL/120; };
+    Require(replay(deferred,2,at(0))==60 && deferred.WantsPicture(at(410)),
+        "the recorder can defer a downgrade without stopping observation");
+    Require(replay(deferred,2,at(410),411)==60,
+        "continuing the same cadence keeps the deferred request eligible");
+    for (int i=820;i<824;++i) {
+        deferred.OnFrame(at(i),0);
+        deferred.OnPicture(at(i),i+1,false,true);
+        if (i==821) Require(!deferred.RequestedRate(),
+            "the first contradictory complete group revokes the deferred downgrade");
+    }
+    Require(replay(deferred,1,at(824),825)==0 && deferred.DetectedRate()==120,
+        "a native 120 fps stream cannot inherit a deferred downgrade without an HDMI gap");
+    Probe interrupted(120);
+    Require(replay(interrupted,2,1'000'000)==60,"lower cadence has a pending downgrade");
+    interrupted.OnFrame(5'500'000,5'500'000);
+    Require(!interrupted.RequestedRate() && !interrupted.WantsPicture(5'600'000) &&
+        replay(interrupted,1,5'750'000)==0 && interrupted.DetectedRate()==120,
+        "a new gap cancels the deferred downgrade before the new input is classified");
+    Probe afterRejectedDowngrade(120,60);
+    Require(replay(afterRejectedDowngrade,2,1'000'000)==0,"a rejected mode is not retried without a new gap");
+    afterRejectedDowngrade.OnFrame(5'500'000,5'500'000);
+    Require(!afterRejectedDowngrade.WantsPicture(5'600'000) &&
+        replay(afterRejectedDowngrade,2,5'750'000)==60,"120 Hz rechecks lower cadence after a settled gap");
+
+    Probe lower(60);
+    lower.OnFrame(1'000'000,0);
+    lower.OnFrame(1'800'000,1'800'000);
+    lower.OnFrame(2'100'000,1'800'000);
+    Require(!lower.RequestedRate(),"startup or reconnect grace ignores early gaps");
+    lower.OnFrame(3'000'000,3'000'000);
+    lower.OnFrame(3'200'000,3'000'000);
+    Require(!lower.RequestedRate(),"60 Hz waits until the resumed input settles");
+    lower.OnFrame(3'220'000,3'000'000);
+    lower.OnFrame(4'000'000,3'000'000);
+    Require(lower.RequestedRate()==120,"the owner can reopen at 120 after recording finalizes");
+    lower.OnFrame(4'500'000,4'500'000);
+    Require(!lower.RequestedRate(),"a second signal interruption restarts the settling window");
+
+    for (int connected : {60,120}) {
+        const int rejected=180-connected;
+        Probe restored(connected,rejected);
+        Require(restored.AnnounceRate(rejected) && restored.ConnectedRateChanged(),
+            "the rejected rate remains a valid layout-compatible media announcement");
+        restored.OnFrame(at(0),0);
+        Require(!restored.RequestedRate(),"replaying the rejected announcement cannot reopen the graph");
+        Require(restored.AnnounceRate(connected),"the device may first announce a brief startup return");
+        restored.OnFrame(at(2),0);
+        Require(restored.AnnounceRate(rejected),"the rejected startup announcement may be repeated");
+        restored.OnFrame(at(130),0);
+        Require(!restored.RequestedRate(),"a brief return during startup does not unblock the failed mode");
+        restored.OnFrame(at(240),at(240));
+        Require(!restored.RequestedRate(),"a new HDMI gap still waits for the signal to settle");
+        restored.OnFrame(at(240)+Probe::kResumeSettleUs,at(240));
+        Require(restored.RequestedRate()==rejected,"the failed mode can be retried after a genuine new gap");
+
+        Probe explicitReturn(connected,rejected);
+        explicitReturn.AnnounceRate(rejected);
+        explicitReturn.OnFrame(at(0),0);
+        explicitReturn.AnnounceRate(connected);
+        explicitReturn.OnFrame(at(120),0);
+        explicitReturn.OnFrame(at(150),0);
+        explicitReturn.AnnounceRate(rejected);
+        explicitReturn.OnFrame(at(151),0);
+        Require(explicitReturn.RequestedRate()==rejected,
+            "a settled driver-announced return also permits a later mode change without a gap");
+    }
+    std::puts("HDMI auto: 120 Hz original, 30/60 Hz reconnection and deferred decisions passed");
+}
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc==2 && std::string_view(argv[1])=="--check-hdmi-auto") { CheckHdmiReconnectionPolicy(); return 0; }
     if (argc==2 && std::string_view(argv[1])=="--check-startup") { CheckAutoStartup(false); return 0; }
     if (argc==2 && std::string_view(argv[1])=="--check-fhd-detection") { CheckFhdDetection(); return 0; }
     if (argc == 7 && std::string_view(argv[1]) == "--replay-luma") {
@@ -617,6 +706,7 @@ int main(int argc, char** argv) {
     CheckHighResolutionDetection(2560,1440);
     CheckHighResolutionDetection(3840,2160);
     Check60HzDetection();
+    CheckHdmiReconnectionPolicy();
     TestVfgAutoCadence();
     std::puts("ContentFrameRateTests passed");
 }

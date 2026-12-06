@@ -9,7 +9,13 @@
 #include <cstdint>
 #include <mutex>
 
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+namespace llcv::diagnostics { class HdmiTransitionTrace; }
+#endif
+
 namespace llcv::capture {
+
+class HdmiAutoInputObserver;
 
 struct VideoSampleTelemetry {
     const std::atomic<uint64_t>* trackingStartMilliseconds = nullptr;
@@ -38,6 +44,8 @@ public:
     uint64_t RejectedSamples() const { return rejectedSamples_.load(std::memory_order_relaxed); }
     void RejectFormat(HRESULT failure);
     HRESULT FormatFailure() const { return formatFailure_.load(std::memory_order_acquire); }
+    void SetHdmiAutoObserver(HdmiAutoInputObserver* observer) { hdmiAutoObserver_=observer; } // Before graph start.
+    bool AcceptHdmiMediaType(const AM_MEDIA_TYPE* type);
 
 private:
     bool TrackingActive() const;
@@ -47,6 +55,7 @@ private:
     size_t expectedBytes_ = 0;
     HANDLE readyEvent_ = nullptr;
     int64_t latestArrivalMicroseconds_ = 0;
+    HdmiAutoInputObserver* hdmiAutoObserver_=nullptr;
     uint64_t latestSequence_ = 0;
     VideoSampleTelemetry telemetry_{};
     // Updated only on invalid input, not on the normal per-frame path.
@@ -59,6 +68,9 @@ public:
     explicit VideoSampleGrabberCallback(
         LatestVideoSample* sampleSlot, diagnostics::LogSink log = nullptr,
         video::VideoSampleFormat format = {});
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+    void SetHdmiTransitionTrace(diagnostics::HdmiTransitionTrace* trace) { hdmiTrace_=trace; }
+#endif
 
     STDMETHODIMP QueryInterface(REFIID id, void** object) override;
     STDMETHODIMP_(ULONG) AddRef() override;
@@ -71,6 +83,9 @@ private:
     std::atomic<ULONG> references_{1};
     LatestVideoSample* sampleSlot_ = nullptr;
     const video::VideoSampleFormat format_;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+    diagnostics::HdmiTransitionTrace* hdmiTrace_=nullptr;
+#endif
 };
 
 }  // namespace llcv::capture

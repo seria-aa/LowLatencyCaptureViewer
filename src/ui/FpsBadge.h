@@ -11,11 +11,20 @@
 namespace llcv::overlay_ui {
 class FpsBadge {
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
+public:
+    struct Rates {
+        int detected=0;
+        int submitted=0; // Only populated when the output includes generated frames.
+        bool operator==(const Rates&) const = default;
+    };
+    static constexpr LONG Width=116, Height=34;
+
+private:
     Ptr<ID3D11ShaderResourceView> view_;
     Ptr<ID2D1RenderTarget> target_;
     Ptr<ID2D1SolidColorBrush> background_, text_;
     Ptr<IDWriteTextFormat> format_;
-    int drawn_=-1;
+    Rates drawn_{-1,0};
     bool unavailable_=false;
 
     HRESULT Initialize(ID3D11Device* device,ID2D1Factory* d2d,IDWriteFactory* dwrite,
@@ -46,31 +55,36 @@ class FpsBadge {
         return S_OK;
     }
 public:
-    static constexpr LONG Width=104, Height=34;
-
     static int DisplayRate(double fps) {
         return std::isfinite(fps)&&fps>0.0
             ? static_cast<int>(std::lround((std::min)(fps,9999.0))) : 0;
     }
+    static Rates DisplayRates(int detectedTenths, double submittedFps, bool generated) {
+        const int detected=DisplayRate(detectedTenths / 10.0);
+        return {detected, detected && generated ? DisplayRate(submittedFps) : 0};
+    }
+    static void FormatLabel(wchar_t (&label)[24], Rates rates) {
+        if(rates.submitted)swprintf_s(label,L"%d → %d",rates.detected,rates.submitted);
+        else if(rates.detected)swprintf_s(label,L"%d FPS",rates.detected);
+        else wcscpy_s(label,L"— FPS");
+    }
     void Reset(){*this=FpsBadge{};}
 
     ID3D11ShaderResourceView* Refresh(ID3D11Device* device,ID2D1Factory* d2d,
-            IDWriteFactory* dwrite,const Fonts& fonts,bool hdr,bool english,double fps) {
+            IDWriteFactory* dwrite,const Fonts& fonts,bool hdr,bool english,Rates rates) {
         if(unavailable_)return nullptr;
-        const int rate=DisplayRate(fps);
         HRESULT hr=S_OK;
         if(!target_)hr=Initialize(device,d2d,dwrite,fonts,hdr,english);
-        if(SUCCEEDED(hr)&&drawn_!=rate){
-            wchar_t label[16]{};
-            if(rate)swprintf_s(label,L"%d FPS",rate);
-            else wcscpy_s(label,L"— FPS");
+        if(SUCCEEDED(hr)&&drawn_!=rates){
+            wchar_t label[24]{};
+            FormatLabel(label,rates);
             const auto bounds=D2D1::RectF(0,0,Width,Height);
             target_->BeginDraw();
             target_->Clear(D2D1::ColorF(0,0.0f));
             target_->FillRoundedRectangle(D2D1::RoundedRect(bounds,8.0f,8.0f),background_.Get());
             target_->DrawText(label,static_cast<UINT32>(wcslen(label)),format_.Get(),bounds,text_.Get());
             hr=target_->EndDraw();
-            if(SUCCEEDED(hr))drawn_=rate;
+            if(SUCCEEDED(hr))drawn_=rates;
         }
         if(FAILED(hr)){
             // A cosmetic badge must not interrupt normal playback.

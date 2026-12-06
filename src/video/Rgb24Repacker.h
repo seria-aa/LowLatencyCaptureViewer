@@ -25,7 +25,8 @@ public:
     // with a less specific error.
     HRESULT CreateRawTexture(UINT pixelWidth, UINT height,
                              ID3D11Texture2D** texture,
-                             ID3D11ShaderResourceView** view) const noexcept;
+                             ID3D11ShaderResourceView** view,
+                             bool dynamic = false) const noexcept;
     // Output: a real (non-aliased) R8G8B8A8_UNORM texture; the caller creates
     // it (e.g. as the shared VP-input texture) and passes it here only to
     // obtain a plain UAV on its own native format.

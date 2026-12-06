@@ -643,7 +643,8 @@ HRESULT ConfigureVideoPin(
     int& configuredFps, VideoPixelFormat& configuredFormat,
     LogCallback logCallback, bool requestExactFps,
     CaptureColorMetadata* acceptedCandidateColor, bool allowUnlistedFps,
-    GUID* acceptedCandidateSubtype, CaptureRateRange range, bool* driverRejectedFormat) {
+    GUID* acceptedCandidateSubtype, CaptureRateRange range, bool* driverRejectedFormat,
+    bool preferAllowedRateIfMissing) {
     if (acceptedCandidateColor) *acceptedCandidateColor = {};
     if (acceptedCandidateSubtype) *acceptedCandidateSubtype = GUID_NULL;
     if (driverRejectedFormat) *driverRejectedFormat = false;
@@ -721,14 +722,29 @@ HRESULT ConfigureVideoPin(
         return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
     }
 
+    // Only an absent preference can fall back. An advertised rate that the
+    // driver rejects (or a deliberate unlisted request) still fails exactly.
+    const bool useAvailableRate = preferAllowedRateIfMissing && requestExactFps && !allowUnlistedFps &&
+        std::none_of(candidates.begin(), candidates.end(), [wantedFps](const FormatCandidate& candidate) {
+            return candidate.fps == wantedFps;
+        });
+    if (useAvailableRate) {
+        LogQuery(logCallback, L"preferred-rate-unavailable/fps", wantedFps,
+                 HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+        requestExactFps = false;
+        wantedFps = range.maximum;
+    }
+
     std::stable_sort(
         candidates.begin(), candidates.end(),
-        [wantedFps, wantedFormat](const FormatCandidate& a,
-                                 const FormatCandidate& b) {
+        [wantedFps, wantedFormat, useAvailableRate](const FormatCandidate& a,
+                                                  const FormatCandidate& b) {
             // A supported exact-rate format wins over an unlisted timing probe
             // in another format. Auto's normal format/fallback order is intact.
             if (a.unlistedProbe != b.unlistedProbe)
                 return !a.unlistedProbe;
+            if (useAvailableRate && a.fps != b.fps)
+                return a.fps > b.fps;
             if (wantedFormat == VideoPixelFormat::Auto &&
                 a.format != b.format) {
                 return PixelFormatRank(a.format) < PixelFormatRank(b.format);

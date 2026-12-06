@@ -798,9 +798,18 @@ static void TestHelpText() {
               std::wcsstr(ls, english ? L"not start" : L"시작할 수 없") && std::wcsstr(ls, english ? L"latency" : L"지연") &&
               std::wcsstr(ls, english ? L"stutter" : L"끊김"), "40 fps help explains unsupported capture and variable game frame rates");
         const wchar_t* guide = llcv::ui_text::VsrSetupGuide(english);
-        Check(std::wcsstr(guide,L"NV12/YUY2") && std::wcsstr(guide,L"MJPEG") && std::wcsstr(guide,L"P010 HDR10") &&
-              std::wcsstr(guide,L"NVIDIA App") && std::wcsstr(guide,L"F6") && std::wcsstr(guide,english?L"active indicator":L"활성 표시") &&
-              std::wcsstr(guide,english?L"latency":L"지연"), "VSR help covers input, activation checks, shortcut and latency");
+        Check(std::wcsstr(guide,english?L"VSR only works at capture rates of 60 fps or less.":
+              L"VSR은 60프레임 이하로 캡처할 때만 사용할 수 있습니다.")==guide &&
+              std::wcsstr(guide,L"NVIDIA App") && std::wcsstr(guide,L"NVIDIA VSR") &&
+              std::wcsstr(guide,english?L"smaller than the source":L"원본보다 작게 표시") &&
+              std::wcsstr(guide,english?L"see if VSR is active":L"재생 중 NVIDIA App에서 확인") &&
+              std::wcsstr(guide,english?L"F6 toggles VSR":L"F6은 VSR만 켜고 끕니다"),
+              "VSR guide opens with the 60 fps limit and explains setup, verification and F6");
+        const auto* quality = llcv::ui_text::VfgQualityGuide(english);
+        const auto* secondLine = std::wcschr(quality,L'\n');
+        Check(std::wcsstr(quality,english?L"Low:":L"낮음:")==quality && secondLine &&
+              std::wcsstr(secondLine+1,english?L"Medium:":L"중간:")==secondLine+1 &&
+              !std::wcschr(secondLine+1,L'\n'), "VFG quality help contains only Low and Medium");
         const auto* boost = SettingsHelpText(SettingsHelpTopic::VolumeBoost, english);
         const auto* buffer = SettingsHelpText(SettingsHelpTopic::PcmQueue, english);
         const auto* drift = SettingsHelpText(SettingsHelpTopic::Drift, english);
@@ -1459,14 +1468,16 @@ static void TestActualControlCreation() {
             const auto savedVsrCheck = SendMessageW(state.upscalerCombo, CB_GETCURSEL, 0, 0);
             state.activeTab = SettingsTab::VideoWindow;
             for (bool unknown : {false, true}) {
+                state.vsrGpuUnavailable = false;
+                SendMessageW(state.upscalerCombo, CB_SETCURSEL, 2, 0);
+                UpdateAdvancedControlVisibility(&state, false, VideoPixelFormat::Nv12);
                 state.vsrGpuUnavailable = true;
                 state.vsrGpuUnknown = unknown;
-                SendMessageW(state.upscalerCombo, CB_SETCURSEL, 2, 0);
                 UpdateAdvancedControlVisibility(&state, false, VideoPixelFormat::Nv12);
                 Check(IsWindowEnabled(state.upscalerCombo) &&
                     IsWindowEnabled(state.displayResolutionCombo) &&
-                    SendMessageW(state.upscalerCombo, CB_GETCURSEL, 0, 0) == BST_UNCHECKED,
-                    "GPU gate disables only VSR, not display resolution");
+                    SendMessageW(state.upscalerCombo, CB_GETCURSEL, 0, 0) == 2,
+                    "temporary GPU fallback keeps the selected VSR preference and display resolution editable");
                 Check(IsWindowEnabled(state.vsrGuideButton), "VSR guidance remains accessible");
                 CheckCaptionFits(state.vsrStatus, "VSR GPU reason", textDpi, english, 0, false);
                 wchar_t reason[256]{};
@@ -1477,7 +1488,9 @@ static void TestActualControlCreation() {
                 UpdateAdvancedControlVisibility(&state, false, VideoPixelFormat::Nv12);
                 state.activeTab = SettingsTab::VideoWindow;
                 UpdateAdvancedControlVisibility(&state, false, VideoPixelFormat::Nv12);
-                Check(IsWindowEnabled(state.upscalerCombo), "page switching cannot bypass GPU gate");
+                Check(IsWindowEnabled(state.upscalerCombo) &&
+                      SendMessageW(state.upscalerCombo, CB_GETCURSEL, 0, 0) == 2,
+                      "page switching retains the dormant VSR selection");
             }
             state.vsrGpuUnavailable = state.vsrGpuUnknown = false;
             SendMessageW(state.upscalerCombo, CB_SETCURSEL, savedVsrCheck, 0);

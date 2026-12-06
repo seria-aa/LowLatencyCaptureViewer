@@ -1,4 +1,14 @@
-LLCV v2.5.1 x64 (continued from the v0.14.2 rework)
+LLCV v2.5.2 x64 (continued from the v0.14.2 rework)
+
+v2.5.2 automatic capture switching and VSR playback
+- Auto-detect FPS rechecks 60/120 Hz after an HDMI change and defers reconnection while recording.
+- RIFE Vulkan supports automatic FPS detection on uncompressed FHD SDR in low-latency output.
+- F shows original FPS and, during interpolation, the submitted FPS.
+- VSR keeps a separate capture FPS up to 60; starting without VSR or with downscaled output uses the regular rate.
+- VSR refreshes its request after F6 and when returning to the viewer.
+- Auto 60-to-120 VFG with VSync prioritizes original frames; Tab reports temporary recovery.
+- Tab shows the applied SDR range for NV12, YUY2 and UYVY.
+- See tests/RELEASE_V2_5_2_AUDIT.md for verification.
 
 v2.5.1 automatic FPS capture
 - NVIDIA VFG auto-detects FPS with FHD, QHD and 4K SDR at 60/120 Hz.

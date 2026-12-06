@@ -45,11 +45,36 @@ int main() {
               VfgPresentationBlock(Mode::VSync,60,119,true)==VfgBlock::None &&
               VfgPresentationBlock(Mode::VSync,60,144,true)==VfgBlock::None,
               "VSync accepts full double-rate cadence and fractional Windows modes");
+        Check(VfgPresentationBlock(Mode::VSync,40,80,true,false)==VfgBlock::None &&
+              VfgPresentationBlock(Mode::VSync,30,60,true,true)==VfgBlock::None,
+              "fixed 40 fps and auto-detected 30 fps are not subject to the 120 fps capture restriction");
+        Check(std::wcsstr(VfgBlockText(VfgBlock::AutoDisplay,true),L"120 fps") &&
+              std::wcsstr(VfgBlockText(VfgBlock::AutoDisplay,false),L"120fps") &&
+              std::wcsstr(VfgBlockText(VfgBlock::RefreshRate,true),L"interpolated FPS") &&
+              std::wcsstr(VfgBlockText(VfgBlock::RefreshRate,false),L"보간 후 FPS"),
+              "diagnostics distinguish the 120 fps capture rule from output refresh requirements");
         Check(!UseVfgOriginalTimer(Mode::VSync,60,120) &&
                UseVfgOriginalTimer(Mode::VSync,30,144) &&
                UseVfgOriginalTimer(Mode::ExclusiveFullscreen,60,0) &&
                VfgOriginalWaitMs(48)<=50 && VfgOriginalWaitMs(240)>=8,
               "VSync lets the next refresh pace 2x output and bounds the second-slot wait");
+        Check(VfgOriginalPriorityMidpointUs(8333,144,4000)==5721 &&
+              VfgOriginalPriorityMidpointUs(8333,120,4000)==4332 &&
+              VfgOriginalPriorityMidpointUs(8333,240,4000)==8333 &&
+              VfgOriginalPriorityMidpointUs(8333,144,1000)==8333,
+              "the midpoint leaves a refresh and original render budget without extending its own slot");
+        Check(VfgOriginalPriorityMidpointUs(8333,60,4000)==0 && VfgOriginalPriorityMidpointUs(8333,0,4000)==0,
+              "unavailable original headroom never admits a midpoint");
+        VfgAuto60OriginalBudget budget;
+        Check(budget.RenderReserveUs()==4'000,"new output protects originals while startup is settling");
+        for (int i=0; i<12; ++i) budget.OriginalPresented(3'000);
+        Check(budget.RenderReserveUs()==1'000,"steady original submission restores the midpoint budget");
+        budget.OriginalPresented(1'000);
+        Check(budget.RenderReserveUs()==4'000,"a near-deadline original immediately tightens the midpoint budget");
+        for (int i=0; i<11; ++i) budget.OriginalPresented(3'000);
+        budget.OriginalMissed();
+        budget.OriginalPresented(3'000);
+        Check(budget.RenderReserveUs()==4'000,"a missed original restarts the protected interval");
         Readiness admission;
         HANDLE signal=CreateEventW(nullptr,FALSE,TRUE,nullptr);
         Check(signal!=nullptr,"create synthetic readiness signal");
@@ -91,6 +116,25 @@ int main() {
         Check(!recovery.OriginalOnly() &&
                   VfgPresentationBlock(Mode::VSync,60,120,admission.Enabled())==VfgBlock::None,
               "VFG can automatically retry after stable original playback");
+        recovery.MissedAutoOriginal();
+        recovery.ObserveRequest(true, 1);
+        Check(recovery.OriginalOnly() && !admission.Ready(),
+              "the first expired original reserves the next successful credit for an original");
+        for (int i=0; i<4; ++i) {
+            Check(recovery.OriginalOnly() && !admission.Ready(),
+                  "automatic VFG remains paused until four originals present");
+            Check(SetEvent(signal)!=FALSE && admission.Poll()==S_OK,"admit the next original");
+            admission.Presented();
+            recovery.OriginalPresented();
+        }
+        Check(!recovery.OriginalOnly(),"automatic VFG retries after four successful originals");
+        recovery.MissedAutoOriginal();
+        recovery.ObserveRequest(true, 2);
+        Check(!recovery.OriginalOnly(),"a new request clears the automatic VFG recovery interval");
+        recovery.TimedOut(60);
+        recovery.MissedAutoOriginal();
+        for (int i=0; i<4; ++i) recovery.OriginalPresented();
+        Check(recovery.OriginalOnly(),"a short automatic recovery does not shorten a longer wait");
         recovery.TimedOut(30);
         recovery.ObserveRequest(true, 3);
         Check(!recovery.OriginalOnly(),"rapid F7 off/on permits a fresh attempt");

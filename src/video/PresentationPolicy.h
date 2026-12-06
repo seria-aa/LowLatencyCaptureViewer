@@ -39,6 +39,33 @@ constexpr DWORD VfgOriginalWaitMs(unsigned refreshHz) {
     return (2000 + refreshHz - 1) / refreshHz + 4;
 }
 
+// Native 60->120 VSync must leave room for the next refresh and the
+// original's draw/submission, rather than spending both on the midpoint.
+constexpr std::int64_t VfgOriginalPriorityMidpointUs(std::int64_t halfCaptureUs,
+                                                     unsigned refreshHz,
+                                                     std::int64_t originalRenderReserveUs) {
+    if (halfCaptureUs <= 0 || refreshHz <= 1) return 0;
+    const auto refreshUs = (1'000'000LL + refreshHz - 1) / refreshHz;
+    const auto remaining = 2 * halfCaptureUs - refreshUs - originalRenderReserveUs;
+    return remaining <= 0 ? 0 : remaining < halfCaptureUs ? remaining : halfCaptureUs;
+}
+
+class VfgAuto60OriginalBudget {
+  public:
+    std::int64_t RenderReserveUs() const { return protectedFrames_ ? 4'000 : 1'000; }
+    void OriginalMissed() { protectedFrames_ = kProtectedFrames; }
+    void OriginalPresented(std::int64_t slackUs) {
+        if (slackUs <= 2'167) OriginalMissed();
+        else if (protectedFrames_) --protectedFrames_;
+    }
+
+  private:
+    // Protect startup and bursts, but recover based on successfully submitted
+    // originals, not on elapsed time or on successfully generated midpoints.
+    static constexpr unsigned kProtectedFrames = 12;
+    unsigned protectedFrames_ = kProtectedFrames;
+};
+
 struct VfgOriginalDeadline {
     std::int64_t endUs = 0;
     constexpr bool Expired(std::int64_t nowUs) const {
@@ -61,6 +88,12 @@ class VfgSecondSlotRecovery {
     void TimedOut(int captureFps) {
         remaining_ = captureFps < 24 ? 24 : captureFps > 60 ? 60 : captureFps;
     }
+    // A midpoint already used this pair's first credit. Do not give the
+    // next credit to another midpoint before originals are flowing again.
+    void MissedAutoOriginal() {
+        constexpr int stableOriginals = 4;
+        if (remaining_ < stableOriginals) remaining_ = stableOriginals;
+    }
     bool OriginalOnly() const { return remaining_ != 0; }
     void OriginalPresented() {
         if (remaining_) --remaining_;
@@ -76,7 +109,8 @@ constexpr const wchar_t* VfgBlockText(VfgBlock reason, bool en) {
     case VfgBlock::Compatibility:
         return en ? L"Not available in Compatibility mode" : L"호환 모드에서는 사용할 수 없음";
     case VfgBlock::RefreshRate:
-        return en ? L"VSync needs double the capture rate" : L"VSync: 캡처 FPS의 두 배 주사율 필요";
+        return en ? L"VSync: refresh rate below interpolated FPS"
+                  : L"VSync: 보간 후 FPS 이상의 주사율 필요";
     case VfgBlock::SyncUnavailable:
         return en ? L"VSync timing signal unavailable" : L"VSync 표시 준비 신호 없음";
     case VfgBlock::SyncRecovering:
@@ -84,11 +118,12 @@ constexpr const wchar_t* VfgBlockText(VfgBlock reason, bool en) {
     case VfgBlock::AwaitingCadence:
         return en ? L"No stable frame cadence: passthrough" : L"일정한 프레임 패턴 없음 · 원본 재생";
     case VfgBlock::Native120:
-        return en ? L"120 fps content: passthrough" : L"실제 120fps · 원본 재생";
+        return en ? L"120 Hz capture: passthrough" : L"120Hz 캡처 · 원본 재생";
     case VfgBlock::UnstableInput:
         return en ? L"Unstable capture input: passthrough" : L"캡처 입력 불안정 · 원본 재생";
     case VfgBlock::AutoDisplay:
-        return en ? L"Auto FPS with VSync needs a 120 Hz display" : L"VSync에서 자동 FPS 보간은 120Hz 표시가 필요합니다";
+        return en ? L"VSync: 120 fps auto-detect capture needs 120 Hz"
+                  : L"VSync: 120fps 캡처에서 자동 인식은 120Hz 필요";
     default: return L"";
     }
 }

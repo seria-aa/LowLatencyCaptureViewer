@@ -677,7 +677,7 @@ struct Half::VulkanFast {
         }
         return state==SharedFenceState::Ready;
     }
-    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival){
+    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,int64_t autoSlotUs){
         ++inputAttempts;
         const auto fenceValue=[&]{return fence->GetCompletedValue();};
         if(ticket&&!FenceReady(CheckPreviousVulkanJob(ticket,[&]{return backend->Free();},fenceValue))){
@@ -732,7 +732,7 @@ struct Half::VulkanFast {
         const auto submitted=Now();
         const auto available=++serial;ticket=++serial;
         Hr(context->Signal(fence.Get(),available),"Vulkan input signal");context->Flush();
-        const auto deadline=CompletionDeadlineUs(arrival,submitted,fps,false);
+        const auto deadline=autoSlotUs>0 ? arrival+autoSlotUs-1'000 : CompletionDeadlineUs(arrival,submitted,fps,false);
         const auto admitted=Now();
         const auto kind=CanGeneratePair(step.pairReady,admitted,deadline)
             ?rife_vulkan::JobKind::Generate:rife_vulkan::JobKind::HistoryOnly;
@@ -1006,7 +1006,7 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
                 vulkanFast_=std::make_unique<VulkanFast>();vulkanFast_->Initialize(d,c,vd,vc,width,height,fps);
             }
             if(!vulkanFast_->PollBackend()){status=Status::Pending;return nullptr;}
-            return vulkanFast_->Submit(source,processor,owner,fps,arrival);
+            return vulkanFast_->Submit(source,processor,owner,fps,arrival,vfgAutoSlotUs);
         }catch(const std::exception& e){
 #ifdef LLCV_RIFE_OPTIONAL
             fallbackDetail.store(L"Vulkan runtime error");
@@ -1104,10 +1104,20 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
         return nullptr;}
 }
 #ifdef LLCV_RIFE_OPTIONAL
-void Half::DiscardVfgPair(){
+void Half::DiscardAutoPair(){
+#ifdef LLCV_RIFE_VULKAN
+    if(vulkanFast_)vulkanFast_->history=false;
+#endif
     if(impl_){impl_->history=false;impl_->vfgSecondTicket=0;}
 }
-void Half::WaitVfgAutoOriginal(int64_t target){
+void Half::WaitAutoOriginal(int64_t target){
+#ifdef LLCV_RIFE_VULKAN
+    if(vulkanFast_ && target>Now()) {
+        vulkanFast_->originalAt=target;
+        vulkanFast_->WaitOriginalSlot(60);
+        return;
+    }
+#endif
     if(!impl_ || !impl_->vfg || target<=Now())return;
     impl_->originalAt=target;
     WaitOriginalSlot(120);

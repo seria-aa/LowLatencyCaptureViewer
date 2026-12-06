@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -12,6 +13,30 @@
 namespace llcv::vsr {
 enum class Mode { Disabled, Off, On };
 enum class State { Untouched, Bypassed, Off, Requested, Rejected, Unknown };
+
+// Publish the mode and its revision together: OFF -> ON between two frames
+// still requests an OFF/ON refresh on the render thread.
+class ModeRequest {
+public:
+    struct Snapshot { Mode mode; uint64_t revision; };
+    Snapshot Read() const noexcept {
+        const auto value = value_.load(std::memory_order_acquire);
+        return {static_cast<Mode>(value & kModeMask), value >> 2};
+    }
+    Mode load() const noexcept { return Read().mode; }
+    operator Mode() const noexcept { return load(); }
+    void store(Mode mode) noexcept {
+        auto previous = value_.load(std::memory_order_relaxed);
+        const auto nextMode = static_cast<uint64_t>(mode);
+        while ((previous & kModeMask) != nextMode &&
+               !value_.compare_exchange_weak(previous, ((previous & ~kModeMask) + 4) | nextMode,
+                                             std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+    void operator=(Mode mode) noexcept { store(mode); }
+private:
+    static constexpr uint64_t kModeMask = 3;
+    std::atomic<uint64_t> value_{0};
+};
 constexpr bool NvidiaAdapter(UINT vendor) { return vendor == 0x10de; }
 // Display hint only; device/effect initialization still decides availability.
 inline bool IsGeForceRtx30(UINT vendor,const wchar_t* name){
@@ -31,6 +56,21 @@ struct AdapterProbe {
 };
 // Identify the intended playback device without requesting NVIDIA effects.
 AdapterProbe ProbeDefaultAdapter(IDXGIAdapter* adapter = nullptr);
+constexpr bool BlockRgb24CaptureRate(bool rgb24, int negotiatedFps) {
+    // Use the connected capture rate (119.88 rounds to 120), not the
+    // requested setting, game FPS, or monitor refresh. Other formats at
+    // the same rate use a different driver route.
+    return rgb24 && negotiatedFps == 120;
+}
+constexpr bool OutputCanUseVsr(UINT width, UINT height, UINT outputWidth, UINT outputHeight) {
+    return width > 0 && height > 0 && outputWidth >= width && outputHeight >= height;
+}
+constexpr bool CapturePlanCanUseVsr(UINT width, UINT height, UINT outputWidth, UINT outputHeight,
+                                    UINT fullscreenWidth = 0, UINT fullscreenHeight = 0) {
+    return OutputCanUseVsr(width, height, outputWidth, outputHeight) &&
+        (!fullscreenWidth || !fullscreenHeight ||
+         OutputCanUseVsr(width, height, fullscreenWidth, fullscreenHeight));
+}
 constexpr bool Eligible(UINT vendor, DXGI_FORMAT format, bool hdr,
                         UINT width, UINT height, UINT outputWidth, UINT outputHeight) {
     // Native-resolution de-artifacting uses the same processor request as
@@ -41,7 +81,7 @@ constexpr bool Eligible(UINT vendor, DXGI_FORMAT format, bool hdr,
                                     : (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_YUY2 ||
                                        format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM);
     return vendor == 0x10de && supportedRoute &&
-        width > 0 && height > 0 && outputWidth >= width && outputHeight >= height;
+        OutputCanUseVsr(width, height, outputWidth, outputHeight);
 }
 
 // Some drivers accept the extension but reject Blt for a particular format.

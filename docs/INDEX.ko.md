@@ -4,7 +4,7 @@
 
 [README](../README.md) · [English](INDEX.md)
 
-현재 사용 가이드는 **LLCV 2.5.1** 기준입니다. 평소 사용에는 아래 가이드를 참고하세요.
+현재 사용 가이드는 **LLCV 2.5.2** 기준입니다. 평소 사용에는 아래 가이드를 참고하세요.
 과거 기록에 적힌 기능·기본값·테스트 결과는 해당 버전과 시험 환경을 기준으로 합니다.
 사용 가이드와 필요한 이미지는 배포본에 포함합니다. 개발·검증 기록은 GitHub 링크로 제공하며 인터넷 연결이 필요합니다.
 
@@ -28,6 +28,7 @@
 
 ## 릴리스 노트
 
+- [v2.5.2](release-notes-v2.5.2.md)
 - [v2.5.1](release-notes-v2.5.1.md)
 - [v2.5.0](release-notes-v2.5.0.md)
 - [v2.4.3](release-notes-v2.4.3.md)
@@ -95,6 +96,7 @@
 
 과거의 구현 과정과 측정 조건을 남긴 기록입니다. 현재 버전의 사용 가이드나 모든 장치에 대한 호환성 보증은 아닙니다. 일부 기록은 한 언어로만 제공됩니다.
 
+- [v2.5.2 릴리스 검증](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/tests/RELEASE_V2_5_2_AUDIT.md)
 - [Rounded viewer corners — development validation](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/docs/rounded-corners-validation.md)
 - [호환성 출력 비교 안내 — v1.2.7](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/docs/TEST-BLT.ko.md)
 - [VSR formats and 120fps investigation — development build](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/docs/vsr-all-formats-validation.md)

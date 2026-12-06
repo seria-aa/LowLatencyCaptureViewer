@@ -9,5 +9,6 @@ const wchar_t* Translate(const wchar_t* korean, bool useEnglish);
 
 // Instructions only: does not query the GPU or claim VSR is active.
 const wchar_t* VsrSetupGuide(bool useEnglish);
+const wchar_t* VfgQualityGuide(bool useEnglish);
 
 } // namespace llcv::ui_text

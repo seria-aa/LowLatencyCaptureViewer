@@ -31,7 +31,7 @@ HRESULT Rgb24Repacker::Initialize(ID3D11Device* device) noexcept {
     return hr;
 }
 HRESULT Rgb24Repacker::CreateRawTexture(UINT w, UINT h, ID3D11Texture2D** texture,
-                                        ID3D11ShaderResourceView** view) const noexcept {
+                                        ID3D11ShaderResourceView** view, bool dynamic) const noexcept {
     if (texture)
         *texture = nullptr;
     if (view)
@@ -49,6 +49,10 @@ HRESULT Rgb24Repacker::CreateRawTexture(UINT w, UINT h, ID3D11Texture2D** textur
     d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
     d.Format = DXGI_FORMAT_R8_UINT;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (dynamic) {
+        d.Usage = D3D11_USAGE_DYNAMIC;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    }
     Microsoft::WRL::ComPtr<ID3D11Texture2D> t;
     HRESULT hr = device_->CreateTexture2D(&d, nullptr, &t);
     if (FAILED(hr))

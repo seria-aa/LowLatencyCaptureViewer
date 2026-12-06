@@ -63,6 +63,8 @@ struct SettingsControls {
     bool english = false;
     // Supplied once by the controller; view refresh never probes hardware.
     bool vsrGpuUnavailable = false;
+    bool vsrOutputDownscales = false;
+    int retainedUpscalerRow = 0; // Keep an existing VSR choice on a temporary GPU fallback.
     bool vfgRtx30 = false;
 #ifdef LLCV_INTERPOLATION_RELEASE
     bool vfgGpuSupported = false;
@@ -276,6 +278,7 @@ struct SettingsControls {
     HWND captureAudioDeviceCombo = nullptr;
     HWND pixelFormatCombo = nullptr;
     HWND frameRateCombo = nullptr;
+    bool vsrKeepsContentDetection = false;
     HWND pixelCheck = nullptr;
     HWND relativeSizeCheck = nullptr;
     HWND relativeSizeWarning = nullptr;

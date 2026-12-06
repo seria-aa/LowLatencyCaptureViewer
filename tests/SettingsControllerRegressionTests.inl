@@ -66,15 +66,6 @@ static void TestUnsupportedVideoModeStatus() {
 }
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
 static void TestAutoFpsSettings() {
-    static_assert(SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,60)==60 &&
-        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,144)==60 &&
-        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,119)==120 &&
-        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,120)==120 &&
-        SelectAutoFpsCaptureRate(true,true,PresentationMode::VSync,0)==120 &&
-        SelectAutoFpsCaptureRate(true,false,PresentationMode::VSync,144)==120 &&
-        SelectAutoFpsCaptureRate(false,true,PresentationMode::VSync,120)==60 &&
-        SelectAutoFpsCaptureRate(true,true,PresentationMode::AllowTearing,144)==120 &&
-        SelectAutoFpsCaptureRate(true,true,PresentationMode::ExclusiveFullscreen,144)==120);
     const HWND owner=CreateWindowW(L"STATIC",L"Auto FPS fixture",WS_POPUP,
         -32000,-32000,800,600,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     Require(owner!=nullptr,"Auto FPS fixture");
@@ -135,13 +126,118 @@ static void TestAutoFpsSettings() {
         "an explicit auto FPS choice uses 60 when native capture only provides 60");
     state.pixelFormats.push_back({VideoPixelFormat::Nv12,120});
     ApplyCaptureFrameRateSelection(state,settings);
+    Require(settings.videoFrameRate==60&&settings.detectGameFrameRate,
+        "auto FPS prefers 60 Hz pairing over 120 Hz passthrough");
+    state.pixelFormats={{VideoPixelFormat::Nv12,120}};
+    ApplyCaptureFrameRateSelection(state,settings);
     Require(settings.videoFrameRate==120&&settings.detectGameFrameRate,
-        "save 120 as a device preference when both rates are listed");
+        "auto FPS can use 120 Hz passthrough on a 120-only input");
     SendMessageW(state.frameRateCombo,CB_SETCURSEL,manual,0);
     ApplyCaptureFrameRateSelection(state,settings);
     Require(settings.videoFrameRate==120&&!settings.detectGameFrameRate,
         "explicit manual 120 remains a distinct fixed request");
     DestroyWindow(owner);
+}
+
+static void TestAutoFpsRenderPairSelection() {
+    using namespace llcv::rife_test;
+    using Slot=llcv::video::Vfg120Cadence::Slot;
+    const auto savedMode=g_settings.presentationMode;
+    const auto savedScale=selectedScale.load();
+    const bool savedRequested=requested.exchange(true);
+    g_settings.presentationMode=PresentationMode::AllowTearing;
+#ifdef LLCV_RIFE_VULKAN
+    const auto savedModels=vulkanModelDirectory;
+    vulkanModelDirectory=L"cadence-fixture"; // No backend is constructed in this test.
+#endif
+    constexpr int w=1920,h=1080;
+    const std::vector<BYTE> dark(w*h*3/2,32),light(w*h*3/2,96);
+    const auto run=[&](Scale provider, int capture, int autoRate, int repeats, bool enabled) {
+        selectedScale=provider;
+        requested=enabled;
+        DirectD3D11Renderer renderer;
+        renderer.captureWidth=w;renderer.captureHeight=h;
+        renderer.captureFps=capture;renderer.autoFpsCaptureRate=autoRate;
+        renderer.adapterVendor=IsVfg(provider)?0x10de:0x1002;
+        const bool pairs=enabled && capture==60 && autoRate==60;
+        for(int i=0;i<80;++i) {
+            const auto& frame=(i/repeats)%2?light:dark;
+            renderer.ObserveVfgCadence(frame.data(),frame.size(),w,1'000'000+i*1'000'000LL/capture,
+                i+1,VideoPixelFormat::Nv12,false);
+            Require(renderer.vfg120Eligible==pairs && renderer.vfg120Plan.slot!=Slot::Hold,
+                "only enabled 60 Hz auto capture may pair; 120 Hz never holds");
+        }
+        const auto& plan=renderer.vfg120Plan;
+        Require(plan.SourceFps()==(pairs?60/repeats:0),"render path follows the detected original rate");
+        if(pairs) Require(plan.slot==(repeats==1?Slot::Native:Slot::Original) &&
+            plan.pairedOriginal==(repeats==2), "60 Hz auto pairs only a new frame, then presents the original");
+    };
+    for(const auto provider : {
+        Scale::VfgMedium,
+#ifdef LLCV_RIFE_VULKAN
+        vulkanScale,
+#endif
+    }) {
+        run(provider,60,60,2,true);
+        run(provider,60,60,1,true);
+        run(provider,60,60,2,false);
+        run(provider,60,0,2,true);
+        for(const int repeats:{1,2,4}) run(provider,120,120,repeats,true);
+    }
+    requested=savedRequested;
+    selectedScale=savedScale;
+    g_settings.presentationMode=savedMode;
+#ifdef LLCV_RIFE_VULKAN
+    vulkanModelDirectory=savedModels;
+#endif
+}
+
+static void TestHdmiProbeWithoutRenderConsumption() {
+    using Microsoft::WRL::ComPtr;
+    constexpr long bytes=64*64*3/2;
+    ComPtr<IMemAllocator> allocator;
+    Require(SUCCEEDED(CoCreateInstance(CLSID_MemoryAllocator,nullptr,CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(&allocator))),"HDMI probe sample allocator");
+    ALLOCATOR_PROPERTIES requestedProps{1,bytes,1,0},actualProps{};
+    Require(SUCCEEDED(allocator->SetProperties(&requestedProps,&actualProps)) && actualProps.cbBuffer>=bytes &&
+        SUCCEEDED(allocator->Commit()),"HDMI probe sample memory");
+    ComPtr<IMediaSample> sample;
+    Require(SUCCEEDED(allocator->GetBuffer(&sample,nullptr,nullptr,0)),"HDMI probe sample");
+    BYTE* pixels=nullptr;
+    Require(SUCCEEDED(sample->GetPointer(&pixels)) && pixels,"HDMI probe sample pixels");
+
+    llcv::video::VideoSampleFormat format;
+    format.valid=true;format.width=64;format.height=64;format.fps=120;format.stride=64;
+    format.format=VideoPixelFormat::Nv12;
+    std::atomic<uint32_t> overlaySession{7};
+    std::atomic<uint64_t> overlaySample{0};
+    const auto telemetry=llcv::capture::ContentRateTelemetry{
+        +[] { return true; },&overlaySession,&overlaySample};
+    llcv::capture::HdmiAutoInputObserver observer(format,0,telemetry);
+    // Give the callback every capture; never consume a renderer frame.
+    for(int i=0;i<320;++i) {
+        std::memset(pixels,(i/2)%2?96:32,bytes);
+        observer.Observe(*sample.Get(),bytes,1'000'000+i*1'000'000LL/120);
+    }
+    constexpr int64_t last=1'000'000+319*1'000'000LL/120;
+    Require(observer.DetectedRate()==60 && observer.RequestedRate(last)==60 &&
+            observer.RequestedRate(last+100'000)==60 && observer.RequestedRate(last+150'000)==0,
+        "the render owner can defer a fresh request while busy, but cannot reopen from stale input");
+    const auto overlayRate=[&] { return int(overlaySample.load()&0xffff)-1; };
+    Require((overlaySample.load()>>48)==7 && overlayRate()==600,
+        "FPS telemetry uses full input when the renderer has not consumed any frames");
+
+    llcv::capture::HdmiAutoInputObserver native(format,0,telemetry);
+    overlaySession=8;
+    for(int i=0;i<420;++i) {
+        std::memset(pixels,i%2?96:32,bytes);
+        native.Observe(*sample.Get(),bytes,1'000'000+i*1'000'000LL/120);
+    }
+    Require(native.DetectedRate()==120 && !native.RequestedRate(4'490'000) &&
+            (overlaySample.load()>>48)==8 && overlayRate()==1200,
+        "FPS telemetry keeps measuring native 120 after the initial probe ends");
+    sample.Reset();
+    allocator->Decommit();
 }
 #endif
 
@@ -502,6 +598,133 @@ static void TestExplicitCaptureRateSelection() {
     query(4);
     Require(SelectedPixelFormat(&state) == VideoPixelFormat::Nv12 && SelectedCaptureFrameRate(&state) == 60 && SettingsCanStart(&state),
         "later refresh retains the user's new format and FPS");
+    const auto selectUpscaler = [&](int item) {
+        SendMessageW(state.upscalerCombo,CB_SETCURSEL,item,0);
+        SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_UPSCALER,CBN_SELCHANGE),0);
+    };
+    const auto offeredRates = [&] {
+        std::vector<int> rates;
+        for (LRESULT row=0;row<SendMessageW(state.frameRateCombo,CB_GETCOUNT,0,0);++row)
+            rates.push_back(static_cast<int>(SendMessageW(state.frameRateCombo,CB_GETITEMDATA,row,0)));
+        return rates;
+    };
+    state.pixelFormats={{VideoPixelFormat::Nv12,144},{VideoPixelFormat::Nv12,120},
+        {VideoPixelFormat::Nv12,60},{VideoPixelFormat::Nv12,50},{VideoPixelFormat::Nv12,30}};
+    refresh();
+    chooseRate(144);
+    selectUpscaler(2);
+    Require(offeredRates()==std::vector<int>{60,50,30} &&
+            SelectedCaptureFrameRate(&state)==60 && SettingsCanStart(&state),
+        "entering VSR drops all automatic and above-60 rates and selects 60");
+    auto staged=g_settings;
+    staged.detectGameFrameRate=false; staged.videoFrameRate=144;
+    ApplyCaptureFrameRateSelection(state,staged);
+    Require(staged.vsrCaptureFrameRate==60 && staged.videoFrameRate==144 && !staged.detectGameFrameRate,
+        "VSR stores an exact rate separately from the original high rate");
+    selectUpscaler(0);
+    Require(SelectedCaptureFrameRate(&state)==144 && SettingsCanStart(&state),
+        "disabling VSR before saving restores the previous high rate");
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    chooseRate(kDetectGameFpsChoice);
+    selectUpscaler(2);
+    Require(offeredRates()==std::vector<int>{60,50,30} &&
+            SelectedCaptureFrameRate(&state)==60 && SettingsCanStart(&state) && state.vsrKeepsContentDetection,
+        "VSR replaces FPS auto-detection with a supported fixed rate");
+    staged.detectGameFrameRate=true; staged.videoFrameRate=120;
+    ApplyCaptureFrameRateSelection(state,staged);
+    Require(staged.detectGameFrameRate && staged.videoFrameRate==120 && staged.vsrCaptureFrameRate==60,
+        "accepting VSR preserves the saved normal FPS auto-detection request");
+    selectUpscaler(1);
+    Require(SelectedCaptureFrameRate(&state)==kDetectGameFpsChoice,
+        "switching to CMAA2 restores the previous auto-detect choice");
+#endif
+    chooseRate(120); selectUpscaler(2); chooseRate(30); selectUpscaler(1);
+    Require(SelectedCaptureFrameRate(&state)==120,
+        "an explicit VSR rate does not replace the normal rate");
+    selectUpscaler(2);
+    Require(SelectedCaptureFrameRate(&state)==30,"reselecting VSR restores its own draft");
+    selectUpscaler(1);
+    chooseRate(120); selectUpscaler(2);
+    state.pixelFormats={{VideoPixelFormat::Nv12,120},{VideoPixelFormat::Nv12,50}};
+    refresh();
+    Require(offeredRates()==std::vector<int>{50} && SelectedCaptureFrameRate(&state)==50 &&
+            SettingsCanStart(&state), "VSR falls back to the highest supported rate below 60");
+    staged.vsrCaptureFrameRate=60;
+    Require(ApplyCaptureFrameRateSelection(state,staged)==50 && staged.vsrCaptureFrameRate==30,
+        "temporarily missing VSR draft stays preferred, while this session uses the visible fallback");
+    state.vsrFrameRateDraft.reset();
+    const int originalVsrRate=g_settings.vsrCaptureFrameRate;
+    g_settings.vsrCaptureFrameRate=30;
+    refresh();
+    Require(ApplyCaptureFrameRateSelection(state,staged)==50 && staged.vsrCaptureFrameRate==30,
+        "temporarily missing saved VSR rate is not overwritten by the visible fallback");
+    wchar_t rateStatus[128]{};
+    GetWindowTextW(state.unlistedFpsStatus,rateStatus,ARRAYSIZE(rateStatus));
+    Require(std::wstring_view(rateStatus).find(L"30")!=std::wstring_view::npos &&
+            std::wstring_view(rateStatus).find(L"50")!=std::wstring_view::npos,
+        "VSR fallback hint distinguishes the saved rate from the current session rate");
+    state.pixelFormats.push_back({VideoPixelFormat::Nv12,30});
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==30 && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            staged.vsrCaptureFrameRate==30, "returning to a supported format restores the preferred VSR rate");
+    g_settings.vsrCaptureFrameRate=originalVsrRate;
+    state.pixelFormats={{VideoPixelFormat::Nv12,120}}; refresh();
+    Require(SelectedCaptureFrameRate(&state)==0 && !SettingsCanStart(&state) &&
+            !IsWindowEnabled(state.startButton), "VSR cannot start in a high-rate-only mode");
+    SendMessageW(state.capture40Check,BM_SETCHECK,BST_CHECKED,0);
+    UpdateVideoCapabilityStatus(&state);
+    staged.detectGameFrameRate=false; staged.videoFrameRate=120;
+    Require(ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            SettingsCanStart(&state) && staged.videoFrameRate==120 && staged.vsrCaptureFrameRate==30,
+        "the 40 fps override remains available without overwriting either rate preference");
+    SendMessageW(state.capture40Check,BM_SETCHECK,BST_UNCHECKED,0);
+    selectUpscaler(1);
+    Require(SelectedCaptureFrameRate(&state)==120 && SettingsCanStart(&state),
+        "clearing VSR recovers the high-rate-only mode");
+    state.displayResolutionCombo = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_DISPLAY_RESOLUTION);
+    for (const auto& preset : kVideoPresets)
+        SendMessageW(state.displayResolutionCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(preset.label));
+    const auto matchRow = SendMessageW(state.displayResolutionCombo, CB_ADDSTRING, 0,
+        reinterpret_cast<LPARAM>(L"Match capture"));
+    SendMessageW(state.displayResolutionCombo, CB_SETITEMDATA, matchRow, llcv::settings_ui::kDisplayMatchCaptureItem);
+    if (!state.vsrStatus) state.vsrStatus = child(L"STATIC", SS_LEFT, 0);
+    const auto selectDisplay = [&](LRESULT item) {
+        SendMessageW(state.displayResolutionCombo, CB_SETCURSEL, item, 0);
+        SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_DISPLAY_RESOLUTION, CBN_SELCHANGE), 0);
+    };
+    selectDisplay(matchRow);
+    selectUpscaler(2);
+    Require(!SettingsCanStart(&state), "matching capture still requires a VSR-compatible rate");
+    selectDisplay(0);
+    wchar_t vsrStatus[128]{};
+    GetWindowTextW(state.vsrStatus, vsrStatus, ARRAYSIZE(vsrStatus));
+    Require(state.vsrOutputDownscales && SelectedCaptureFrameRate(&state) == 120 &&
+            SettingsCanStart(&state) && SendMessageW(state.upscalerCombo, CB_GETCURSEL, 0, 0) == 2 &&
+            std::wstring_view(vsrStatus).find(state.english ? L"VSR skipped" : L"표시 해상도가 캡처보다 작아") !=
+                std::wstring_view::npos,
+        "downscale retains VSR selection, explains the bypass and restores the normal high rate");
+    state.pixelFormats={{VideoPixelFormat::Nv12,120},{VideoPixelFormat::Nv12,60}};
+    selectDisplay(matchRow);
+    Require(!state.vsrOutputDownscales && SelectedCaptureFrameRate(&state) == 60 && SettingsCanStart(&state),
+        "matching capture again reapplies the VSR rate limit without a probe");
+    state.vsrGpuUnavailable=true;
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==120 &&
+            SendMessageW(state.upscalerCombo,CB_GETCURSEL,0,0)==2 && SettingsCanStart(&state),
+        "temporary GPU fallback restores normal FPS without discarding selected VSR");
+    state.vsrGpuUnavailable=false;
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==60 &&
+            SendMessageW(state.upscalerCombo,CB_GETCURSEL,0,0)==2 && SettingsCanStart(&state),
+        "returning to NVIDIA restores VSR rate controls without reselecting VSR");
+    selectUpscaler(1);
+    Require(SelectedCaptureFrameRate(&state) == 120, "leaving VSR still restores the original rate");
+    state.vsrGpuUnavailable=true;
+    selectUpscaler(2);
+    Require(SendMessageW(state.upscalerCombo,CB_GETCURSEL,0,0)==1,
+        "a new VSR request on a non-NVIDIA GPU retains the existing CMAA2 selection");
+    state.vsrGpuUnavailable=false;
+    refresh(); chooseRate(60);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
     state.presentationCombo = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_PRESENTATION);
     SendMessageW(state.presentationCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Low latency"));
@@ -512,10 +735,16 @@ static void TestExplicitCaptureRateSelection() {
     state.pixelFormats = {{VideoPixelFormat::Nv12, 120}, {VideoPixelFormat::Nv12, 60},
                           {VideoPixelFormat::Nv12, 30}, {VideoPixelFormat::Yuy2, 40}};
     PopulateFrameRateCombo(&state);
-    Require(SendMessageW(state.rifeCaptureFps, CB_GETCOUNT, 0, 0) == 3 &&
-            SendMessageW(state.rifeCaptureFps, CB_GETITEMDATA, 2, 0) == 30,
+    Require(SendMessageW(state.rifeCaptureFps, CB_GETCOUNT, 0, 0) == 4 &&
+            SendMessageW(state.rifeCaptureFps, CB_GETITEMDATA, 1, 0) == llcv::interpolation::kRifeAutoContentRate &&
+            SendMessageW(state.rifeCaptureFps, CB_GETITEMDATA, 3, 0) == 30,
         "RIFE FPS list omits high rates and rates from unselected formats");
-    SendMessageW(state.rifeCaptureFps, CB_SETCURSEL, 2, 0);
+    SendMessageW(state.rifeCaptureFps, CB_SETCURSEL, 1, 0);
+    SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_RIFE_CAPTURE_FPS, CBN_SELCHANGE), 0);
+    Require(state.rifeCaptureFrameRate == llcv::interpolation::kRifeAutoContentRate &&
+            SelectedCaptureFrameRate(&state) == 60 && g_settings.rifeCaptureFrameRate == -1,
+        "selecting RIFE auto-detect changes only its draft, not the ordinary capture setting");
+    SendMessageW(state.rifeCaptureFps, CB_SETCURSEL, 3, 0);
     SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_RIFE_CAPTURE_FPS, CBN_SELCHANGE), 0);
     Require(state.rifeCaptureFrameRate == 30 && SelectedCaptureFrameRate(&state) == 60 &&
             g_settings.rifeCaptureFrameRate == -1,

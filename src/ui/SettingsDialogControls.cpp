@@ -23,7 +23,8 @@ using settings::FullscreenCursorMode;
 using settings::ScalingMode;
 
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-void PopulateRifeCaptureRatePicker(HWND picker, bool english, int rate, std::span<const int> detectedRates) {
+void PopulateRifeCaptureRatePicker(HWND picker, bool english, int rate, std::span<const int> detectedRates,
+                                   bool allowDetection) {
     const auto add = [&](const wchar_t* text, int fps) {
         const auto row = SendMessageW(picker, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
         if (row >= 0) SendMessageW(picker, CB_SETITEMDATA, row, fps);
@@ -31,6 +32,13 @@ void PopulateRifeCaptureRatePicker(HWND picker, bool english, int rate, std::spa
     };
     SendMessageW(picker, CB_RESETCONTENT, 0, 0);
     auto selected = add(english ? L"Auto (up to 60 fps)" : L"자동 (최대 60 fps)", 0);
+    const bool canDetect=allowDetection && std::find(detectedRates.begin(), detectedRates.end(), 60) != detectedRates.end();
+    if (canDetect || rate == interpolation::kRifeAutoContentRate) {
+        const auto label=canDetect ? (english ? L"Auto-detect FPS" : L"FPS 자동 인식")
+            : (english ? L"Auto-detect FPS (unavailable)" : L"FPS 자동 인식 (지원 안 됨)");
+        const auto row = add(label, interpolation::kRifeAutoContentRate);
+        if (rate == interpolation::kRifeAutoContentRate) selected = row;
+    }
     for (int fps = interpolation::kRifeMaxCaptureRate; fps >= interpolation::kRifeMinCaptureRate; --fps) {
         if (std::find(detectedRates.begin(), detectedRates.end(), fps) == detectedRates.end()) continue;
         const auto row = add((std::to_wstring(fps) + L" fps").c_str(), fps);
@@ -539,8 +547,8 @@ void CreateSettingsDialogControls(SettingsControls* state, HWND hwnd,
     for (const auto* label : {initial.english ? L"Off" : L"끄기", L"CMAA2 → NIS", L"NVIDIA VSR"}) {
         SendMessageW(state->upscalerCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
     }
-    SendMessageW(state->upscalerCombo, CB_SETCURSEL,
-        initial.settings.cmaaNisEnabled ? 1 : initial.settings.vsrEnabled && !state->vsrGpuUnavailable ? 2 : 0, 0);
+    state->retainedUpscalerRow = initial.settings.cmaaNisEnabled ? 1 : initial.settings.vsrEnabled ? 2 : 0;
+    SendMessageW(state->upscalerCombo, CB_SETCURSEL, state->retainedUpscalerRow, 0);
     state->cmaaQualityLabel = makeLabel(initial.english ? L"CMAA2 correction" : L"CMAA2 보정", 600, 450);
     state->cmaaQualityCombo = CreateWindowExW(0,L"COMBOBOX",nullptr,kSettingsDropdownStyle,
         600,474,180,140,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_CMAA_QUALITY)),instance,nullptr);
@@ -857,8 +865,8 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
         instance, nullptr);
     AddSettingsTooltip(state, hwnd, state->frameRateCombo, initial.english
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-        ? L"Auto selects the capture rate. Auto-detect FPS uses 120 fps capture when available, otherwise 60 fps, at the selected FHD, QHD, or 4K UHD resolution and adapts VFG in low-latency, exclusive fullscreen, or compatible VSync mode.\n'Allow unlisted FPS' also lets you request an unlisted 30 fps mode."
-        : L"자동은 캡처 FPS를 선택합니다. FPS 자동 인식은 선택한 해상도에서 120fps를 우선하고, 지원하지 않으면 60fps로 캡처합니다. 저지연·독점 전체화면·조건을 충족하는 VSync에서 VFG를 적용합니다.\n‘목록에 없는 FPS 요청’을 켜면 목록에 없는 30fps도 선택할 수 있습니다.");
+        ? L"Auto (recommended) selects the capture rate. Auto-detect FPS can double 30 or 60 fps content from a 60 Hz capture. A 120 Hz capture plays originals.\n'Allow unlisted FPS' adds 30 fps if it is missing."
+        : L"‘자동 (권장)’은 캡처 FPS를 선택합니다. ‘FPS 자동 인식’은 60Hz 캡처에서 원본이 30fps 또는 60fps일 때 2배로 보간할 수 있습니다. 120Hz 캡처는 원본을 재생합니다.\n‘목록에 없는 FPS 요청’을 켜면 목록에 없는 30fps도 선택할 수 있습니다.");
 #else
         ? L"Enable 'Allow unlisted FPS' to add 30 fps when absent from detected modes. Startup stops if the driver rejects 30 fps or applies a different rate."
         : L"'목록에 없는 FPS 요청'을 켜면 자동 인식 목록에 없는 30fps를 추가합니다. 드라이버가 30fps를 거부하거나 다른 FPS로 적용하면 시작을 중단합니다.");
@@ -886,7 +894,8 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
         kSettingsDropdownStyle & ~WS_VISIBLE,0,0,180,200,hwnd,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_RIFE_CAPTURE_FPS)),instance,nullptr);
     PopulateRifeCaptureRatePicker(state->rifeCaptureFps,initial.english,
-        interpolation::RifeCaptureRate(initial.settings),{});
+        state->rifeCaptureFrameRate == interpolation::kRifeAutoContentRate ? state->rifeCaptureFrameRate
+            : interpolation::RifeCaptureRate(initial.settings),{});
     state->rifeCaptureHint=CreateWindowExW(0,L"STATIC",initial.english
         ? L"RIFE uses FHD capture at up to 60 fps. Starting without RIFE restores your usual capture settings."
         : L"RIFE는 FHD로 최대 60 fps까지 캡처합니다. RIFE 없이 시작하면 기존 캡처 설정을 사용합니다.",

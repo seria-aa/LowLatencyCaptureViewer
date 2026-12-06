@@ -8,9 +8,8 @@ namespace llcv::video {
 // error could instead belong to audio, another process or a lost device.
 enum class AutoFpsFailureStage { Negotiation, SubmitVideoFormat, ValidateVideoLayout };
 
-constexpr bool CanRetryAutoFpsMode(bool autoFps, int preferredFps, HRESULT failure,
+constexpr bool IsAutoFpsRateRejection(HRESULT failure,
     AutoFpsFailureStage stage = AutoFpsFailureStage::Negotiation) {
-    if (!autoFps || preferredFps != 120) return false;
     return failure == kRequestedFrameRateMismatch ||
            failure == VFW_E_TYPE_NOT_ACCEPTED ||
            failure == VFW_E_NO_ACCEPTABLE_TYPES ||
@@ -22,10 +21,14 @@ constexpr bool CanRetryAutoFpsMode(bool autoFps, int preferredFps, HRESULT failu
             (failure == E_FAIL || failure == E_INVALIDARG));
 }
 
-// A 120 Hz input cannot be paced against a non-120 Hz VSync clock. A known
-// display rate of at least 59 Hz can still show 30->60 from 60 Hz capture.
-constexpr bool Prefer60HzVSyncCapture(unsigned refreshHz) {
-    return refreshHz >= 59 && refreshHz != 119 && refreshHz != 120;
+constexpr bool CanRetryAutoFpsMode(bool autoFps, int preferredFps, HRESULT failure,
+    AutoFpsFailureStage stage = AutoFpsFailureStage::Negotiation) {
+    return autoFps && preferredFps==120 && IsAutoFpsRateRejection(failure, stage);
+}
+
+// Only the 60 Hz capture can feed automatic pairing. 120 Hz is passthrough.
+constexpr int PreferredAutoContentCaptureRate(bool has120, bool has60) {
+    return has60 ? 60 : has120 ? 120 : 0;
 }
 
 constexpr settings::VideoPixelFormat AutoFpsRetryFormat(

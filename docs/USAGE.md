@@ -258,7 +258,7 @@ with or without Ctrl/Alt/Shift. All valid assigned keys continue to work in the 
 | --- | --- |
 | `F2` | Open the default settings page (finish-recording confirmation when recording) |
 | `Tab` | Show/hide live diagnostics |
-| `F` | Show/hide playback FPS, including interpolated frames submitted for display (video mode). The app remembers this choice across restarts. |
+| `F` | Show/hide detected source FPS. When generated frames are submitted for display, the badge shows source → submitted FPS, for example `60 → 120`. The app remembers this choice across restarts. |
 | `F3` | Show/hide the audio meter over video (audio-only has its own view) |
 | `F5` | Restore source-resolution 1:1 size (video mode) |
 | `F6` | Toggle selected upscaling (video mode) |
@@ -373,6 +373,10 @@ size** keeps that selected window size; disable it for manual resizing. F6 chang
 only the effect, without restarting capture or changing either resolution. F5
 restores source-size display. Detected formats/FPS and screenshots follow the input
 resolution. YUY2 uses the existing processor directly, with no extra app-side conversion pass.
+When the display size is at least as large as capture, selecting VSR in Settings shows fixed rates up to 60 fps. The VSR rate is saved separately and survives playback on a device or format that does not offer it.
+Starting with VSR off or with a smaller display or fullscreen area uses the regular capture FPS setting. If Auto-detect FPS was selected there,
+VFG can still detect the source rate within a 60 fps SDR VSR capture.
+During playback above 60 fps, start again from Settings at a supported rate to use VSR; F6 does not reconnect capture.
 Downscaling in either dimension bypasses VSR. Capture resolutions
 include 1280x720, 1920x1080, 2560x1440 and 3840x2160, subject to device support.
 
@@ -415,7 +419,7 @@ Use the configured Help or Exit key (defaults: F1/Esc), or its Close button, to
 dismiss it. The Exit key here closes only the help window, not the viewer. Unassigned actions are hidden.
 
 See [Frame interpolation](FRAME_INTERPOLATION.md) to enable optional interpolation. F7 toggles it by default.
-For NVIDIA VFG on 60 or 120 Hz SDR capture at 1080p, 1440p, or 2160p, select **Video → Frame rate → Auto-detect FPS** to follow the game's cadence. The regular **Auto (recommended)** setting selects the capture rate, not the game's frame rate.
+NVIDIA VFG can interpolate fixed 30 or 60 fps capture to 60 or 120 fps respectively. **Video → Frame rate → Auto-detect FPS** follows 30 or 60 fps content within a 60 Hz SDR capture. A 120 Hz capture plays originals. The regular **Auto (recommended)** setting only selects the capture rate.
 
 - NV12/YUY2 and decoded MJPEG retain the capture resolution and selected SDR color interpretation.
 - P010 HDR10 is converted to **SDR sRGB**, both in the PNG and clipboard image.

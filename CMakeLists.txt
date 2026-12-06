@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LowLatencyCaptureViewer VERSION 2.5.1 LANGUAGES CXX)
+project(LowLatencyCaptureViewer VERSION 2.5.2 LANGUAGES CXX)
 
 include(cmake/MsvcDependencies.cmake)
 
@@ -709,6 +709,8 @@ if (BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/src/video/VsrExperiment.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/SettingsControllerRegressionTests.inl"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/CaptureFrameRateOsdTests.inl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/VsrRateActivation.inl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/VsrLivePerf.inl"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/ViewerLifecycleTests.inl"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/ExclusiveViewerLifecycleTests.inl"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/ExclusiveRendererRegression.inl"
@@ -731,6 +733,8 @@ if (BUILD_TESTING)
         add_test(NAME SettingsControllerTests COMMAND VsrExperimentTests --settings-controller)
         add_test(NAME CaptureFrameRateOsdTests COMMAND VsrExperimentTests --capture-fps-osd)
         set_tests_properties(CaptureFrameRateOsdTests PROPERTIES TIMEOUT 30)
+        add_test(NAME CaptureRateRendererReuseTests COMMAND VsrExperimentTests --capture-rate-reuse)
+        set_tests_properties(CaptureRateRendererReuseTests PROPERTIES TIMEOUT 30 LABELS GPU)
         add_test(NAME ViewerLifecycleTests COMMAND VsrExperimentTests --viewer-lifecycle --smoke-test)
         set_tests_properties(ViewerLifecycleTests PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
         add_test(NAME ExclusiveViewerLifecycleTests COMMAND VsrExperimentTests --exclusive-viewer-lifecycle)
