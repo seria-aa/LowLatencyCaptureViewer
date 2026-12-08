@@ -19,8 +19,12 @@ static LRESULT CALLBACK ExclusiveViewerTestProc(HWND hwnd, UINT message, WPARAM 
 #ifdef LLCV_RECORDING
         // Exercise acknowledgement consumption without creating a visible,
         // nested recording dialog in this hidden-window protocol fixture.
-        if (w == static_cast<WPARAM>(DeferredPresentationUi::RecordingSettings))
-            return WndProc(hwnd, message, static_cast<WPARAM>(DeferredPresentationUi::None), l);
+        if (w == static_cast<WPARAM>(DeferredPresentationUi::RecordingSettings)) {
+            const bool running = g_running.exchange(false);
+            const auto reply = WndProc(hwnd, message, w, l);
+            g_running.store(running);
+            return reply;
+        }
 #endif
     }
     return WndProc(hwnd, message, w, l);
@@ -40,7 +44,7 @@ static void TestExclusiveViewerLifecycle() {
     const auto savedDeferredUi = g_deferredPresentationUi.load();
     const auto savedDeferredSerial = g_deferredPresentationSerial.load();
     const auto savedUiSerial = g_presentationUiSerial;
-    const bool savedUiPending = g_presentationUiPending;
+    const auto savedUiPending = g_presentationUiPending;
     const MSG savedHelpMessage = g_deferredHelpMessage;
     const unsigned savedHelpModifiers = g_deferredHelpModifiers;
     const bool savedRestart = g_restartToSettings.load();
@@ -212,7 +216,7 @@ static void TestExclusiveViewerLifecycle() {
             }
         });
         for (unsigned publication = 0; publication < 2000; ++publication) {
-            g_presentationUiPending = false; // simulate cancellation/supersession on the UI owner
+            g_presentationUiPending.reset(); // simulate cancellation/supersession on the UI owner
             Require(DeferPresentationUi(publication % 2
                 ? DeferredPresentationUi::ClosePrompt : DeferredPresentationUi::Help),
                 "publish superseding UI request in pair stress");
@@ -221,7 +225,7 @@ static void TestExclusiveViewerLifecycle() {
         requestConsumer.join();
         Require(requestPairsMatch && consumedRequests != 0,
                 "concurrent consumption never pairs an old UI action with a newer request ticket");
-        g_presentationUiPending = false;
+        g_presentationUiPending.reset();
         RefreshPresentationUiBlock();
 
         Require(DeferPresentationUi(DeferredPresentationUi::Help, &helpRequest),

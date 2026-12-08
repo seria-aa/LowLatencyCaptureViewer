@@ -22,34 +22,42 @@ using settings::DriftCorrectionMode;
 using settings::FullscreenCursorMode;
 using settings::ScalingMode;
 
+void PopulateCaptureRatePicker(HWND picker, bool english, RateProfile profile, int desired,
+                               std::span<const int> rates, bool allowDetection) {
+    const auto choices = MakeRateChoices(profile, desired, rates, allowDetection);
+    const bool vsr = profile == RateProfile::Vsr;
+    SendMessageW(picker, CB_RESETCONTENT, 0, 0);
+    LRESULT selected = CB_ERR;
+    const auto add = [&](const wchar_t* label, int value) {
+        const auto row = SendMessageW(picker, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        if (row < 0) return;
+        SendMessageW(picker, CB_SETITEMDATA, row, value);
+        if (value == choices.selected) selected = row;
+    };
+    if (profile == RateProfile::Ordinary)
+        add(english ? L"Auto (recommended)" : L"자동 (권장)", 0);
+    else if (!vsr || !choices.listed.empty())
+        add(CappedAutomaticCaptureRateLabel(english), vsr ? settings::kVsrAutoCaptureRate : 0);
+    if (choices.canDetect || choices.selected == settings::kAutoContentRate)
+        add(AutoDetectFpsLabel(english, choices.canDetect), settings::kAutoContentRate);
+    for (const int fps : choices.listed)
+        add((std::to_wstring(fps) + L" fps").c_str(), fps);
+    for (const int choice : kForcedChoices)
+        if (choices.OfferForced(choice)) add(ForcedCaptureRateLabel(choice, english), choice);
+    if (selected == CB_ERR) {
+        if (vsr && choices.selected == 0)
+            add(english ? L"No mode at 60 fps or lower" : L"60fps 이하 지원 모드 없음", 0);
+        else
+            add((std::to_wstring(choices.selected) +
+                (english ? L" fps (unavailable)" : L" fps (지원 안 됨)")).c_str(), choices.selected);
+    }
+    SendMessageW(picker, CB_SETCURSEL, selected, 0);
+}
+
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
 void PopulateRifeCaptureRatePicker(HWND picker, bool english, int rate, std::span<const int> detectedRates,
                                    bool allowDetection) {
-    const auto add = [&](const wchar_t* text, int fps) {
-        const auto row = SendMessageW(picker, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
-        if (row >= 0) SendMessageW(picker, CB_SETITEMDATA, row, fps);
-        return row;
-    };
-    SendMessageW(picker, CB_RESETCONTENT, 0, 0);
-    auto selected = add(english ? L"Auto (up to 60 fps)" : L"자동 (최대 60 fps)", 0);
-    const bool canDetect=allowDetection && std::find(detectedRates.begin(), detectedRates.end(), 60) != detectedRates.end();
-    if (canDetect || rate == interpolation::kRifeAutoContentRate) {
-        const auto label=canDetect ? (english ? L"Auto-detect FPS" : L"FPS 자동 인식")
-            : (english ? L"Auto-detect FPS (unavailable)" : L"FPS 자동 인식 (지원 안 됨)");
-        const auto row = add(label, interpolation::kRifeAutoContentRate);
-        if (rate == interpolation::kRifeAutoContentRate) selected = row;
-    }
-    for (int fps = interpolation::kRifeMaxCaptureRate; fps >= interpolation::kRifeMinCaptureRate; --fps) {
-        if (std::find(detectedRates.begin(), detectedRates.end(), fps) == detectedRates.end()) continue;
-        const auto row = add((std::to_wstring(fps) + L" fps").c_str(), fps);
-        if (fps == rate) selected = row;
-    }
-    if (interpolation::RifeCaptureRateSupported(rate) &&
-        std::find(detectedRates.begin(), detectedRates.end(), rate) == detectedRates.end()) {
-        selected = add((std::to_wstring(rate) +
-            (english ? L" fps (unavailable)" : L" fps (지원 안 됨)")).c_str(), rate);
-    }
-    SendMessageW(picker, CB_SETCURSEL, selected, 0);
+    PopulateCaptureRatePicker(picker, english, RateProfile::Rife, rate, detectedRates, allowDetection);
 }
 #endif
 
@@ -501,36 +509,6 @@ void CreateSettingsDialogControls(SettingsControls* state, HWND hwnd,
     state->guideDiagnosticsTitle = makeLabel(
         initial.english ? L"Diagnostics" : L"진단", 505, 62);
     state->screenshotTitle = makeLabel(text(L"스크린샷 (F12)"), 505, 470);
-    state->capture40Check = CreateWindowExW(0, L"BUTTON",
-        initial.english ? L"40 fps capture" : L"40fps 캡처",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-        0, 0, 344, 32, hwnd,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_CAPTURE_40)), instance, nullptr);
-    SendMessageW(state->capture40Check, BM_SETCHECK,
-        initial.settings.capture40Fps ? BST_CHECKED : BST_UNCHECKED, 0);
-    state->unlistedFpsCheck = CreateWindowExW(0, L"BUTTON",
-        initial.english ? L"Allow unlisted FPS" : L"목록에 없는 FPS 요청",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-        0, 0, 240, 28, hwnd,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_UNLISTED_FPS)), instance, nullptr);
-    SendMessageW(state->unlistedFpsCheck, BM_SETCHECK,
-        initial.settings.allowUnlistedFps ? BST_CHECKED : BST_UNCHECKED, 0);
-    state->capture40Help = CreateWindowExW(0, L"BUTTON", L"?",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-        0, 0, 24, 24, hwnd,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_CAPTURE_40_HELP)), instance, nullptr);
-    state->frameOptionsButton = CreateWindowExW(0, L"BUTTON",
-        initial.english ? L"More ▾" : L"추가 설정 ▾",
-        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 96, 28, hwnd,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_FRAME_OPTIONS)), instance, nullptr);
-    state->frameOptionsTitle = makeLabel(initial.english ? L"Frame options" : L"프레임 추가 설정", 0, 0);
-    state->frameOptionsClose = CreateWindowExW(0, L"BUTTON", L"×",
-        WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 28, 28, hwnd,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_FRAME_OPTIONS_CLOSE)), instance, nullptr);
-    state->frameOptionsHint = CreateWindowExW(0, L"STATIC",
-        initial.english ? L"Unlisted FPS adds a 30 fps request.\n40 fps overrides the frame selection.\nDevice support is required."
-                        : L"목록에 없는 30fps를 직접 요청합니다.\n40fps는 프레임 선택보다 우선합니다.\n장치 지원이 필요합니다.",
-        WS_CHILD | SS_LEFT, 0, 0, 312, 56, hwnd, nullptr, instance, nullptr);
     state->guideLsButton = CreateWindowExW(0, L"BUTTON",
         initial.english ? L"40 fps capture guide" : L"40fps 캡처 안내",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
@@ -863,20 +841,19 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
         reinterpret_cast<HMENU>(
             static_cast<INT_PTR>(IDC_SETTINGS_FRAME_RATE)),
         instance, nullptr);
-    AddSettingsTooltip(state, hwnd, state->frameRateCombo, initial.english
-#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-        ? L"Auto (recommended) selects the capture rate. Auto-detect FPS can double 30 or 60 fps content from a 60 Hz capture. A 120 Hz capture plays originals.\n'Allow unlisted FPS' adds 30 fps if it is missing."
-        : L"‘자동 (권장)’은 캡처 FPS를 선택합니다. ‘FPS 자동 인식’은 60Hz 캡처에서 원본이 30fps 또는 60fps일 때 2배로 보간할 수 있습니다. 120Hz 캡처는 원본을 재생합니다.\n‘목록에 없는 FPS 요청’을 켜면 목록에 없는 30fps도 선택할 수 있습니다.");
-#else
-        ? L"Enable 'Allow unlisted FPS' to add 30 fps when absent from detected modes. Startup stops if the driver rejects 30 fps or applies a different rate."
-        : L"'목록에 없는 FPS 요청'을 켜면 자동 인식 목록에 없는 30fps를 추가합니다. 드라이버가 30fps를 거부하거나 다른 FPS로 적용하면 시작을 중단합니다.");
-#endif
+    const wchar_t* forcedRateHelp=initial.english
+        ? L"Forced rates ask the device for a rate it did not list. If capture does not start, select Auto or a listed rate."
+        : L"‘강제’는 장치 목록에 없는 FPS를 직접 요청합니다. 시작할 수 없으면 자동이나 장치가 지원하는 FPS를 선택하세요.";
+    AddSettingsTooltip(state, hwnd, state->frameRateCombo, forcedRateHelp);
     state->videoCapabilityStatus = CreateWindowExW(
         0, L"STATIC", text(L"지원 모드 확인 중..."),
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         430, 234, 365, 90, hwnd, nullptr, instance, nullptr);
     state->unlistedFpsStatus = CreateWindowExW(0, L"STATIC", L"",
         WS_CHILD | SS_LEFT | SS_NOPREFIX, 0, 0, 376, 16, hwnd,
+        nullptr, instance, nullptr);
+    state->startAudioWarning = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, hwnd,
         nullptr, instance, nullptr);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
     // The normal pickers keep the user's saved choices while RIFE uses FHD.
@@ -893,9 +870,9 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
     state->rifeCaptureFps=CreateWindowExW(0,L"COMBOBOX",nullptr,
         kSettingsDropdownStyle & ~WS_VISIBLE,0,0,180,200,hwnd,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_RIFE_CAPTURE_FPS)),instance,nullptr);
+    AddSettingsTooltip(state, hwnd, state->rifeCaptureFps, forcedRateHelp);
     PopulateRifeCaptureRatePicker(state->rifeCaptureFps,initial.english,
-        state->rifeCaptureFrameRate == interpolation::kRifeAutoContentRate ? state->rifeCaptureFrameRate
-            : interpolation::RifeCaptureRate(initial.settings),{});
+        interpolation::RifeCaptureChoice(initial.settings,state->rifeCaptureFrameRate),{});
     state->rifeCaptureHint=CreateWindowExW(0,L"STATIC",initial.english
         ? L"RIFE uses FHD capture at up to 60 fps. Starting without RIFE restores your usual capture settings."
         : L"RIFE는 FHD로 최대 60 fps까지 캡처합니다. RIFE 없이 시작하면 기존 캡처 설정을 사용합니다.",
@@ -1201,9 +1178,6 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
         state->rifeCaptureResolution, state->rifeCaptureFps,
 #endif
-        state->frameOptionsButton, state->frameOptionsTitle,
-        state->unlistedFpsCheck, state->capture40Check, state->capture40Help,
-        state->frameOptionsHint, state->frameOptionsClose,
         state->pixelFormatLabel, state->pixelFormatCombo, state->videoCapabilityStatus,
         state->forceHdr10Check, state->forceHdr10Help,
         state->hdrChromaLabel, state->hdrChromaCombo, state->hdrChromaHelp,

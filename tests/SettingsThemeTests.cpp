@@ -115,10 +115,6 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
     }
     if (state) {
-        const bool wasOpen=state->controls.frameOptionsOpen;
-        const bool handled=HandleFrameOptionsMessage(&state->controls,hwnd,message,wParam,lParam);
-        if (wasOpen!=state->controls.frameOptionsOpen) RefreshPreview(*state);
-        if (handled) return 0;
         LRESULT result = 0;
         if (state->theme.HandleMessage(message, wParam, lParam, result)) return result;
         if (message == WM_COMMAND && HIWORD(wParam) == BN_CLICKED) ++state->clicks;
@@ -464,7 +460,7 @@ void CheckActualTabOrder() {
                 expected.push_back(c.videoRefreshButton);
                 expected.push_back(c.captureDeviceCombo);
                 if (externalCaptureAudio) expected.push_back(c.captureAudioDeviceCombo);
-                expected.insert(expected.end(), {c.videoCombo, c.frameRateCombo, c.frameOptionsButton, c.pixelFormatCombo});
+                expected.insert(expected.end(), {c.videoCombo, c.frameRateCombo, c.pixelFormatCombo});
                 if (format == VideoPixelFormat::P010)
                     expected.insert(expected.end(), {c.forceHdr10Check, c.forceHdr10Help,
                         c.hdrChromaCombo, c.hdrChromaHelp});
@@ -1229,11 +1225,6 @@ void ActualSnapshots(const wchar_t* directory, bool videoOnly = false, bool wind
             UpdateAdvancedControlVisibility(&c,false,VideoPixelFormat::Mjpeg);
             SaveSnapshot(hwnd, (std::wstring(directory) + (light ? L"/light" : L"/dark") +
                 (english ? L"-en-match-capture.bmp" : L"-ko-match-capture.bmp")).c_str());
-            c.frameOptionsOpen=true;
-            UpdateAdvancedControlVisibility(&c,false,VideoPixelFormat::Mjpeg);
-            SaveSnapshot(hwnd, (std::wstring(directory) + (light ? L"/light" : L"/dark") +
-                (english ? L"-en-frame-options.bmp" : L"-ko-frame-options.bmp")).c_str());
-            c.frameOptionsOpen=false;
             SendMessageW(c.displayResolutionCombo, CB_SETCURSEL, savedDisplay, 0);
             UpdateAdvancedControlVisibility(&c,false,VideoPixelFormat::Mjpeg);
         }
@@ -1323,7 +1314,7 @@ void CheckReleaseVfgControls() {
         RefreshPreview(state);
         wchar_t text[256]{};
         GetWindowTextW(c.vfgDownloadButton, text, ARRAYSIZE(text));
-        Check(std::wstring_view(text) == (english ? L"Windows graphics settings" : L"Windows 그래픽 설정") &&
+        Check(std::wstring_view(text) == (english ? L"Playback GPU settings" : L"재생 그래픽카드 설정") &&
               (GetWindowLongPtrW(c.vfgDownloadButton,GWL_STYLE)&WS_VISIBLE) &&
               IsWindowEnabled(c.vfgDownloadButton) &&
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
@@ -1449,8 +1440,12 @@ void ShortcutSnapshots(const wchar_t* directory) {
         !keys::Match(settings.shortcuts,keys::Action::HudCorrection,VK_F4,0),"fresh HUD key is unassigned");
     for (unsigned binding:{unsigned(VK_F4),keys::Ctrl|'H',0u}) {
         settings.shortcuts[hud]=binding;
-        Check(llcv::settings::SaveToIni(ini,settings) &&
-            llcv::settings::LoadFromIni(ini).settings.shortcuts==settings.shortcuts,"legacy, custom and cleared bindings round-trip");
+        Check(llcv::settings::SaveToIni(ini,settings),"write legacy bindings");
+#ifdef LLCV_INTERPOLATION_RELEASE
+        settings.shortcuts[hud]=0;
+#endif
+        Check(llcv::settings::LoadFromIni(ini).settings.shortcuts==settings.shortcuts,
+              "only visible actions retain their bindings");
     }
     DeleteFileW(ini.c_str());
     for (bool english : {false,true}) for (bool compact : {false,true}) {

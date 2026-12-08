@@ -34,8 +34,7 @@ struct Publication {
 Publication publication;
 
 bool Terminal(const Snapshot& snapshot) {
-    return !snapshot.busy && (snapshot.phase == Phase::Saved ||
-                              snapshot.phase == Phase::Failed);
+    return !snapshot.busy && IsTerminal(snapshot.phase);
 }
 
 bool SameFrame(const Frame& a, const Frame& b) {
@@ -76,7 +75,9 @@ RECT Quad(UINT dpi, UINT width, UINT height) {
 D2D1_RECT_F Card(const Frame& frame) {
     float width = 120.0f;
     float height = 28.0f;
-    if (frame.terminal) {
+    if (frame.phase == Phase::Cancelled) {
+        width = frame.english ? 156.0f : 88.0f;
+    } else if (frame.terminal) {
         width = frame.problem ? 380.0f : (frame.english ? 168.0f : 144.0f);
         height = frame.problem ? 128.0f : 2 * kSavedRowHeight;
     } else if (frame.phase == Phase::Starting) {
@@ -110,7 +111,8 @@ void PublishGpuIndicator(const Snapshot& snapshot, bool english, bool light, UIN
         publication.previous.failure != snapshot.failure ||
         publication.previous.busy != snapshot.busy;
     const uint64_t now = GetTickCount64();
-    if (transition && Terminal(snapshot)) publication.terminalUntil = now + 10000;
+    if (transition && Terminal(snapshot))
+        publication.terminalUntil = now + (snapshot.phase == Phase::Cancelled ? 2000 : 10000);
     publication.previous = snapshot;
 
     Frame frame{};

@@ -22,7 +22,7 @@ struct Indicator {
     std::wstring text;
 };
 int Px(int value,UINT dpi){return MulDiv(value,static_cast<int>(dpi),96);}
-bool Terminal(const Snapshot& s){return !s.busy && (s.phase==Phase::Saved || s.phase==Phase::Failed);}
+bool Terminal(const Snapshot& s){return !s.busy && IsTerminal(s.phase);}
 void Position(HWND hwnd,Indicator& s) {
     RECT area{};GetClientRect(GetParent(hwnd),&area);
     const UINT dpi=GetDpiForWindow(hwnd);
@@ -32,7 +32,7 @@ void Position(HWND hwnd,Indicator& s) {
             settings_ui::SettingsFontFamily(FW_MEDIUM,s.english));
         if(font){if(s.font)DeleteObject(s.font);s.font=font;s.dpi=dpi;}
     }
-    const bool terminal=Terminal(s.snapshot);
+    const bool terminal=Terminal(s.snapshot) && s.snapshot.phase!=Phase::Cancelled;
     const int width=(std::min)(Px(terminal?380:200,s.dpi),static_cast<int>((std::max)(1L,area.right-Px(24,s.dpi))));
     const bool problem=s.snapshot.failure!=Failure::None || s.snapshot.phase==Phase::Failed;
     const int height=(std::min)(Px(terminal?(problem?128:68):36,s.dpi),static_cast<int>((std::max)(1L,area.bottom)));
@@ -49,7 +49,7 @@ void Paint(HWND hwnd,HDC dc,Indicator& s){
     SetBkMode(dc,TRANSPARENT);SetTextColor(dc,s.snapshot.phase==Phase::Recording ||
         s.snapshot.failure!=Failure::None || s.snapshot.phase==Phase::Failed?p.kDanger:p.kText);
     RECT text=area;InflateRect(&text,-Px(12,s.dpi),-Px(8,s.dpi));
-    if(Terminal(s.snapshot))text.bottom=area.bottom-Px(36,s.dpi);
+    if(Terminal(s.snapshot) && s.snapshot.phase!=Phase::Cancelled)text.bottom=area.bottom-Px(36,s.dpi);
     DrawTextW(dc,s.text.c_str(),-1,&text,DT_LEFT|DT_WORDBREAK|DT_NOPREFIX);
     if(Terminal(s.snapshot) && presentation::Build(s.snapshot,s.english).canOpenVideo){
         RECT actions{Px(12,s.dpi),area.bottom-Px(28,s.dpi),area.right-Px(12,s.dpi),area.bottom};
@@ -137,7 +137,7 @@ void UpdateRecordingIndicator(HWND host,const Snapshot& snapshot){
     if(!s)return;
     const bool transition=s->snapshot.phase!=snapshot.phase || s->snapshot.path!=snapshot.path ||
         s->snapshot.failure!=snapshot.failure || s->snapshot.busy!=snapshot.busy;
-    if(transition && Terminal(snapshot))s->terminalUntil=GetTickCount64()+10000;
+    if(transition && Terminal(snapshot))s->terminalUntil=GetTickCount64()+(snapshot.phase==Phase::Cancelled?2000:10000);
     s->snapshot=snapshot;
     const bool visible=snapshot.busy || (Terminal(snapshot)&&GetTickCount64()<s->terminalUntil);
     const bool shown=(GetWindowLongPtrW(child,GWL_STYLE)&WS_VISIBLE)!=0;

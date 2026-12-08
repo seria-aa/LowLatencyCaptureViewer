@@ -20,7 +20,7 @@ int main() {
     BeginFinalizing(phase);
     Expect(!TryPublishRecording(phase) && phase==Phase::Finalizing,
         "stop after publication closes admission permanently");
-    for(auto terminal:{Phase::Idle,Phase::Saved,Phase::Failed}){
+    for(auto terminal:{Phase::Idle,Phase::Saved,Phase::Failed,Phase::Cancelled}){
         phase=terminal;BeginFinalizing(phase);
         Expect(!TryPublishRecording(phase) && phase==terminal,
             "stop and late publication preserve idle and terminal states");

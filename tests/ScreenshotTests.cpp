@@ -343,6 +343,38 @@ void Native(const std::wstring& dir) {
     for (auto& item : std::filesystem::directory_iterator(dir))
         Check(item.path().extension()!=L".partial","no abandoned partials");
 }
+void Reconnect(const std::wstring& dir) {
+    Service service;
+    Description nv12{320,180,Format::Nv12};
+    auto raw=Neutral(nv12,100);
+    const auto expected=Convert(nv12,raw);
+    Check(service.Start(nv12.width,nv12.height,nv12.format,dir) && service.Request(false),
+        "screenshot queued before rate change");
+    Check(service.Start(nv12.width,nv12.height,nv12.format,dir) && !service.Request(false),
+        "rate-only restart preserves a pending request");
+    service.Submit(nv12,raw.data(),raw.size(),nv12.width);
+    Check(service.Start(nv12.width,nv12.height,nv12.format,dir) && !service.Request(false),
+        "rate-only restart preserves an active save");
+    Description rgb{nv12.width,nv12.height,Format::Rgb32};
+    rgb.topDown=false;
+    Check(service.Start(rgb.width,rgb.height,rgb.format,dir,rgb.topDown) && !service.Request(false),
+        "negotiating a larger format keeps the previous save in flight");
+    const auto first=Await(service);
+    Check(first.fileResult==S_OK && ReadPng(first.path,nv12.width,nv12.height)==expected,
+        "the old graph's pixels survive a change in format and orientation");
+    Check(service.Request(false),"next request accepted after previous save");
+    service.Submit(nv12,raw.data(),raw.size(),nv12.width);
+    std::vector<std::uint8_t> pixels(PackedSize(rgb),80);
+    std::fill_n(pixels.begin(),rgb.width*4,160);
+    service.Submit(rgb,pixels.data(),pixels.size(),rgb.width*4);
+    const auto second=Await(service);
+    Check(second.fileResult==S_OK && ReadPng(second.path,rgb.width,rgb.height)==Convert(rgb,pixels),
+        "new graph rejects stale input and uses its own layout");
+    service.CancelPending();
+    Check(!service.Start(rgb.width,rgb.height,rgb.format,dir,rgb.topDown) && !service.Request(false),
+        "a reconnect cannot undo viewer shutdown");
+    service.Stop();
+}
 void Clipboard() {
     std::atomic<bool> cancel{false};
     Description desc{32,18,Format::P010}; auto bgra=Convert(desc,HdrScreenshotPattern(desc));
@@ -428,7 +460,7 @@ int wmain(int argc, wchar_t** argv) {
     wchar_t id[40]{}; StringFromGUID2(guid,id,40);
     const auto dir=std::wstring(temp)+L"llcv-screenshot-test-"+id;
     Check(std::filesystem::create_directory(dir),"isolated test folder");
-    Pixels(); GuardPages(); RgbPixels(); UyvyPixels(); HdrScreenshotReferenceTests(); Native(dir); ConcurrentLifecycle(dir);
+    Pixels(); GuardPages(); RgbPixels(); UyvyPixels(); HdrScreenshotReferenceTests(); Native(dir); Reconnect(dir); ConcurrentLifecycle(dir);
     if (argc>1 && std::wcscmp(argv[1],L"--clipboard")==0) Clipboard();
     if (argc>1 && std::wcscmp(argv[1],L"--benchmark")==0) Benchmark(dir);
     // Only exact files produced in this unique test folder are removed.

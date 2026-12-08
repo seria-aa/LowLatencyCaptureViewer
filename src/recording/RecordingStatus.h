@@ -15,7 +15,14 @@ inline constexpr HRESULT RgbRecordingTooSlow =
 // A recording always carries the capture audio track.
 inline constexpr HRESULT NoCaptureAudioRecording =
     MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x404);
-enum class Phase { Idle, Starting, Recording, Finalizing, Saved, Failed };
+inline constexpr HRESULT UnsupportedAudioRecording =
+    MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x405);
+inline constexpr HRESULT UnsupportedVideoRecording =
+    MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x406);
+enum class Phase { Idle, Starting, Recording, Finalizing, Saved, Failed, Cancelled };
+inline bool IsTerminal(Phase phase) noexcept {
+    return phase==Phase::Saved || phase==Phase::Failed || phase==Phase::Cancelled;
+}
 enum class Failure {
     None, DiskFull, WriteFailed, EncoderOverload, EncoderFailed,
     InvalidInput, StorageUnavailable, FinalizeFailed

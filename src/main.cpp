@@ -59,14 +59,15 @@
 #include "capture/DirectShowGraphResources.h"
 #include "capture/VideoOnlyStart.h"
 #include "capture/LatestVideoSample.h"
-#include "diagnostics/CaptureFrameRateMonitor.h"
+#include "diagnostics/PlaybackDiagnostics.h"
+#include "capture/AdaptiveCaptureSession.h"
 #include "diagnostics/ContentFrameRateMonitor.h"
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
 #include "diagnostics/HdmiTransitionTrace.h"
 #endif
-#include "video/AutoFpsCapturePolicy.h"
+#include "video/CaptureRatePolicy.h"
 #include "capture/HdmiAutoInputObserver.h"
-#include "video/Vfg120Cadence.h"
+#include "video/InterpolationPresenter.h"
 #ifdef LLCV_RECORDING
 #include "recording/Recorder.h"
 #include "recording/RecordingGpuIndicator.h"
@@ -131,6 +132,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -161,6 +163,8 @@ static bool g_useScrgbPrototype = false;
 #include "video/RifeHalfTest.h"
 #ifdef LLCV_RIFE_VULKAN
 #include "video/RifeVulkanFast.h"
+#include "ui/RifeShutdownResources.h"
+#include "ui/RifeShutdownWait.h"
 #endif
 #ifdef LLCV_INTERPOLATION_RELEASE
 #include "video/VfgRuntimeInstall.h"
@@ -224,11 +228,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.2-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.3-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.2-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.3-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.2";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.3";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -325,13 +329,17 @@ static std::atomic<bool> g_presentationBlocked{false};
 static std::atomic<bool> g_presentationClosing{false};
 static std::atomic<bool> g_videoOutputThreadActive{false};
 static std::atomic<bool> g_running{true};
-enum class DeferredPresentationUi { None, Help, RecordingSettings, ClosePrompt };
+enum class DeferredPresentationUi { None, Help, RecordingSettings, ClosePrompt, OneToOne, ExitFullscreen };
+static bool IsWindowPlacementRequest(DeferredPresentationUi action) {
+    return action == DeferredPresentationUi::OneToOne || action == DeferredPresentationUi::ExitFullscreen;
+}
 static constexpr UINT WM_PRESENTATION_UI_READY = WM_APP + 97;
 static std::atomic<DeferredPresentationUi> g_deferredPresentationUi{DeferredPresentationUi::None};
 static std::atomic<UINT_PTR> g_deferredPresentationSerial{0};
 static std::mutex g_deferredPresentationMutex;
 static UINT_PTR g_presentationUiSerial = 0;
-static bool g_presentationUiPending = false; // UI owner only
+// Remains set on the UI thread even after the renderer takes the ticket.
+static std::optional<DeferredPresentationUi> g_presentationUiPending;
 static MSG g_deferredHelpMessage{};
 static unsigned g_deferredHelpModifiers = 0;
 #ifdef LLCV_RECORDING
@@ -355,8 +363,10 @@ static bool DeferPresentationUi(DeferredPresentationUi action, const MSG* help =
         return false;
     if (!g_running.load(std::memory_order_acquire) || g_presentationClosing.load(std::memory_order_acquire))
         return true;
-    if (g_presentationUiPending && action != DeferredPresentationUi::ClosePrompt) return true;
-    g_presentationUiPending = true;
+    if (g_presentationUiPending && action != DeferredPresentationUi::ClosePrompt &&
+        !(IsWindowPlacementRequest(*g_presentationUiPending) && IsWindowPlacementRequest(action) &&
+          *g_presentationUiPending != action)) return true;
+    g_presentationUiPending = action;
     if (help) { g_deferredHelpMessage = *help; g_deferredHelpModifiers = modifiers; }
     g_presentationBlocked.store(true, std::memory_order_release);
     {
@@ -385,6 +395,16 @@ static void RefreshPresentationUiBlock() {
         ;
     if (g_presentationBlocked.exchange(blocked, std::memory_order_acq_rel) != blocked)
         NotifyPresentationChange();
+}
+
+static void CancelPendingWindowPlacement() {
+    if (!g_presentationUiPending || !IsWindowPlacementRequest(*g_presentationUiPending)) return;
+    {
+        std::lock_guard<std::mutex> lock(g_deferredPresentationMutex);
+        g_deferredPresentationUi.store(DeferredPresentationUi::None, std::memory_order_release);
+        g_presentationUiPending.reset();
+    }
+    RefreshPresentationUiBlock();
 }
 
 static bool IsEnglishUi() {
@@ -435,8 +455,7 @@ static std::atomic<uint64_t> g_videoPresentedFrames{0};
 static std::atomic<uint64_t> g_videoReplacedFrames{0};
 static std::atomic<int64_t> g_videoAppLatencyUs{-1};
 static std::atomic<int> g_videoConfiguredFps{0};
-static std::atomic<bool> g_videoTearing{false};
-static std::atomic<bool> g_videoExclusiveActive{false};
+static std::atomic<llcv::presentation_ui::PlaybackOutput> g_videoOutputState{};
 static std::atomic<bool> g_directVideoActive{false};
 static std::atomic<HRESULT> g_captureFailureHr{S_OK};
 static constexpr HRESULT kSettingsProbeTimeout = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x631);
@@ -495,7 +514,7 @@ enum class TransientHudContent { Volume, OneToOne, OneToOneUnavailable,
 #ifdef LLCV_RIFE_TEST
     , RifePending, RifeOn, RifeOff, RifeUnavailable, RifeFailed
 #ifdef LLCV_INTERPOLATION_RELEASE
-    , PlaybackGpuFallback
+    , PlaybackGpuFallback, AutomaticPlaybackGpuFallback
 #endif
 #ifdef LLCV_RIFE_AUTO_UI_TEST
     , RifeAutoUi
@@ -599,9 +618,6 @@ static std::atomic<uint64_t> g_overlayGeneration{1};
 static std::atomic<uint64_t> g_overlayRenderedFrames{0};
 static std::atomic<double> g_osdInputFps{0.0};
 static std::atomic<double> g_osdPresentFps{0.0};
-#ifdef LLCV_RIFE_TEST
-static std::atomic<bool> g_osdGeneratedPresent{false};
-#endif
 static std::atomic<bool> g_captureFrameRateOverdelivery{false};
 static std::atomic<bool> g_osdVisible{false};
 static std::atomic<bool> g_fpsOsdVisible{false};
@@ -666,13 +682,9 @@ static int ContentRateTenths(uint64_t nowMs) {
         return -1;
     return int(value) - 1;
 }
-static llcv::overlay_ui::FpsBadge::Rates FpsBadgeRates(uint64_t nowMs) {
+static int FpsBadgeContentRateTenths(uint64_t nowMs) {
     int detected = ContentRateTenths(nowMs);
-    bool generated = false;
-#ifdef LLCV_RIFE_TEST
-    generated = llcv::rife_test::requested.load(std::memory_order_relaxed) &&
-        g_osdGeneratedPresent.load(std::memory_order_relaxed);
-#ifdef LLCV_RIFE_OPTIONAL
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
     // Use the locked original rate when the playback detector already has it.
     // Otherwise the shared overlay sampler works even with interpolation off.
     const auto sample = g_vfgAutoObservation.load(std::memory_order_relaxed);
@@ -680,9 +692,11 @@ static llcv::overlay_ui::FpsBadge::Rates FpsBadgeRates(uint64_t nowMs) {
         nowMs - (sample >> 8) <= 250 && llcv::rife_test::requested.load(std::memory_order_relaxed))
         detected = fps * 10;
 #endif
-#endif
-    return llcv::overlay_ui::FpsBadge::DisplayRates(detected,
-        g_osdPresentFps.load(std::memory_order_relaxed), generated);
+    return detected;
+}
+static uint64_t FpsBadgeClockUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 static std::atomic<bool> g_audioOsdVisible{false};
 static std::atomic<int> g_audioOsdHoverTarget{0}; // 0 = none, 1 = left, 2 = right
@@ -1203,32 +1217,20 @@ static bool g_vsrDiagnosticLegacyVfgAdmission = false;
 static bool g_vsrDiagnosticNoVfgOriginalPriority = false;
 #endif
 
-static int RequestedVideoFrameRate() {
+static llcv::video::CaptureRatePlan CurrentCaptureRatePlan() {
+    llcv::video::CaptureRateSession session;
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-    if (g_rifeCaptureOverride.load(std::memory_order_acquire)) {
-        if (g_settings.rifeCaptureFrameRate==llcv::interpolation::kRifeAutoContentRate) {
-            if (const int adaptive=g_autoFpsCaptureRateOverride.load(std::memory_order_acquire)) return adaptive;
-        }
-        const int rate = llcv::interpolation::RifeCaptureRate(g_settings);
-        return rate > 0 ? rate : llcv::interpolation::kRifeMaxCaptureRate;
-    }
+    session.rife=g_rifeCaptureOverride.load(std::memory_order_acquire);
 #endif
-    if (g_settings.capture40Fps) return 40;
-    if (VsrCaptureLimited()) {
-        const int sessionRate=g_vsrCaptureFrameRateOverride.load(std::memory_order_relaxed);
-        if (llcv::settings::VsrCaptureRateSupported(sessionRate)) return sessionRate;
-        if (llcv::settings::VsrCaptureRateSupported(g_settings.vsrCaptureFrameRate))
-            return g_settings.vsrCaptureFrameRate;
-        return llcv::settings::VsrCaptureRateSupported(g_settings.videoFrameRate)
-            ? g_settings.videoFrameRate : llcv::settings::kVsrMaxCaptureRate;
-    }
-    if (const int autoRate = g_autoFpsCaptureRateOverride.load(std::memory_order_acquire))
-        return autoRate;
-    return g_settings.videoFrameRate > 0
-               ? g_settings.videoFrameRate
-               : CurrentCapturePreset().framerate;
+    session.vsr=VsrCaptureLimited();
+    session.hdmiRate=g_autoFpsCaptureRateOverride.load(std::memory_order_acquire);
+    session.vsrFallback=g_vsrCaptureFrameRateOverride.load(std::memory_order_relaxed);
+    const auto& preset=CurrentCapturePreset();
+    return llcv::video::PlanCaptureRate(g_settings,preset.width,preset.height,preset.framerate,session);
 }
-static bool RequestsExactCaptureRate();
+static int RequestedVideoFrameRate() { return CurrentCaptureRatePlan().fps; }
+static bool RequestsExactCaptureRate() { return CurrentCaptureRatePlan().exact; }
+static bool AllowsUnlistedCaptureRate() { return CurrentCaptureRatePlan().unlisted; }
 static void BeginCaptureReport() {
     g_captureFailureStage.store(L"initialize capture COM / validate output path");
     std::lock_guard lock(g_captureReportMutex);
@@ -1255,23 +1257,12 @@ static std::wstring CaptureReportDetails(bool english) {
         L"\r\n" + g_captureRequestedDetail + L"\r\n" + g_captureConnectedDetail;
 }
 
-static bool RequestsExactCaptureRate() {
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-    if (g_rifeCaptureOverride.load(std::memory_order_acquire))
-        return llcv::interpolation::RifeCaptureRate(g_settings) > 0;
-#endif
-    return g_settings.capture40Fps || (VsrCaptureLimited()
-        ? llcv::settings::VsrCaptureRateSupported(g_vsrCaptureFrameRateOverride.load(std::memory_order_relaxed)) ||
-          llcv::settings::VsrCaptureRateSupported(g_settings.vsrCaptureFrameRate)
-        : g_settings.videoFrameRate > 0);
-}
-
 static const wchar_t* CaptureRateRetryHint(bool english) {
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
     if (g_rifeCaptureOverride.load(std::memory_order_acquire))
         return english
-            ? L" Choose another supported capture rate in Frame interpolation, or turn off RIFE and retry. See the diagnostic log for the failed startup stage."
-            : L" 프레임 보간 설정에서 지원되는 다른 캡처 FPS를 선택하거나 RIFE를 끈 뒤 다시 시도하세요. 실패 단계는 진단 로그에서 확인할 수 있습니다.";
+            ? L" Choose another supported rate under Video → Frame rate, or turn off RIFE and retry. See the diagnostic log for the failed startup stage."
+            : L" 영상 → 프레임에서 지원되는 다른 FPS를 선택하거나 RIFE를 끈 뒤 다시 시도하세요. 실패 단계는 진단 로그에서 확인할 수 있습니다.";
 #endif
     if (VsrCaptureLimited())
         return english
@@ -1280,18 +1271,6 @@ static const wchar_t* CaptureRateRetryHint(bool english) {
     return english
         ? L" A different rate is not used automatically. Select Auto or another supported rate to retry. See the diagnostic log for the failed startup stage."
         : L" 다른 FPS로 자동 변경하지 않습니다. 자동 또는 지원되는 다른 FPS로 다시 시도하세요. 실패 단계는 진단 로그에서 확인할 수 있습니다.";
-}
-
-static bool AllowsUnlistedCaptureRate() {
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-    if (g_rifeCaptureOverride.load(std::memory_order_acquire)) {
-        const int rate = llcv::interpolation::RifeCaptureRate(g_settings);
-        return (rate == 40 && g_settings.capture40Fps) ||
-            (rate == 30 && g_settings.allowUnlistedFps);
-    }
-#endif
-    return g_settings.capture40Fps ||
-        (g_settings.allowUnlistedFps && RequestsExactCaptureRate() && RequestedVideoFrameRate() == 30);
 }
 
 static unsigned VideoOutputRefreshHz(HWND window) {
@@ -2565,25 +2544,13 @@ static HRESULT ConfigureVideoPin(
     DirectShowColorMetadata& acceptedCandidateColor, GUID* acceptedCandidateSubtype = nullptr,
     bool* driverRejectedFormat = nullptr) {
     acceptedCandidateColor = {};
-    llcv::video::CaptureRateRange range;
-    const bool vsrLimited=VsrCaptureLimited();
-    if (vsrLimited) range.maximum=llcv::settings::kVsrMaxCaptureRate;
-    const bool exact=RequestsExactCaptureRate();
-    const bool unlisted=AllowsUnlistedCaptureRate();
-    bool allowVsrFallback=vsrLimited && exact && !g_settings.capture40Fps && !unlisted &&
-        !g_vsrCaptureFrameRateOverride.load(std::memory_order_relaxed);
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-    if (g_rifeCaptureOverride.load(std::memory_order_acquire)) {
-        range = {llcv::interpolation::kRifeMinCaptureRate, llcv::interpolation::kRifeMaxCaptureRate};
-        allowVsrFallback = false;
-    }
-#endif
+    const auto plan=CurrentCaptureRatePlan();
     const HRESULT result=llcv::video::ConfigureVideoPin(
         videoPin, wantedWidth, wantedHeight, wantedFps, wantedFormat,
         imageBytes, stride, configuredFps, configuredFormat,
-        LogModuleMessage, exact, exact ? &acceptedCandidateColor : nullptr,
-        unlisted, acceptedCandidateSubtype, range, driverRejectedFormat, allowVsrFallback);
-    if (SUCCEEDED(result) && allowVsrFallback && configuredFps!=wantedFps) {
+        LogModuleMessage, plan.exact, plan.exact ? &acceptedCandidateColor : nullptr,
+        plan.unlisted, acceptedCandidateSubtype, plan.range, driverRejectedFormat, plan.allowVsrFallback);
+    if (SUCCEEDED(result) && plan.allowVsrFallback && configuredFps!=wantedFps) {
         g_vsrCaptureFrameRateOverride.store(configuredFps,std::memory_order_relaxed);
         fwprintf(stderr,L"[capture] Saved VSR rate %d fps unavailable; using %d fps for this session.\n",
                  wantedFps,configuredFps);
@@ -2849,6 +2816,9 @@ struct DirectD3D11Renderer {
     IDWriteFactory* dwriteFactory = nullptr;
     llcv::overlay_ui::Fonts overlayFonts;
     llcv::overlay_ui::FpsBadge fpsBadge;
+    llcv::overlay_ui::FpsBadgeCadence fpsBadgeCadence;
+    int fpsBadgeSourceFps=0;
+    bool fpsBadgeSampling=false;
 #ifdef LLCV_RECORDING
     llcv::recording::GpuIndicator recordingIndicator;
 #endif
@@ -2877,21 +2847,12 @@ struct DirectD3D11Renderer {
     bool allowTearing = false;
     llcv::presentation::Readiness presentationReadiness;
 #ifdef LLCV_RIFE_TEST
-    llcv::presentation::VfgSecondSlotRecovery vfgSecondSlotRecovery;
+    llcv::video::InterpolationPresenter interpolationPresenter;
 #ifdef LLCV_RIFE_OPTIONAL
-    llcv::video::Vfg120Cadence vfg120Cadence;
-    llcv::video::Vfg120ImmediatePacing vfg120Immediate;
-    llcv::video::Vfg120FrameMatch vfg120Frames;
-    llcv::video::Vfg120Cadence::Plan vfg120Plan{};
     int autoFpsCaptureRate=0;
-    bool vfg120Eligible=false;
-    bool auto60AdmissionFallback=false;
-    llcv::presentation::VfgAuto60OriginalBudget auto60OriginalBudget;
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
     unsigned cadenceSamples=0, cadence30=0, cadence60=0, cadence120=0, cadenceStarts=0;
 #endif
-    uint64_t vfg120Intent=0;
-    uint64_t vfg120OutputGeneration=0;
 #endif
     unsigned vfgRefreshHz=0;
     uint64_t vfgNextRefreshCheckMs=0;
@@ -3208,6 +3169,8 @@ struct DirectD3D11Renderer {
 #endif
 
     void resetInterpolationForCapture(bool releaseBackend) {
+        fpsBadgeCadence.Reset();
+        fpsBadgeSourceFps=0;
 #ifdef LLCV_RIFE_TEST
         if (releaseBackend) rifeHalf.Reset();
         else {
@@ -3215,16 +3178,8 @@ struct DirectD3D11Renderer {
             llcv::rife_test::status.store(llcv::rife_test::requested.load()
                 ? llcv::rife_test::Status::Pending : llcv::rife_test::Status::Off);
         }
-        vfgSecondSlotRecovery={};
+        interpolationPresenter.ResetDevice();
 #ifdef LLCV_RIFE_OPTIONAL
-        vfg120Cadence.Reset();
-        vfg120Frames.Reset();
-        vfg120Plan={};
-        autoFpsCaptureRate=0;
-        vfg120Eligible=false;
-        auto60AdmissionFallback=false;
-        auto60OriginalBudget={};
-        vfg120Immediate.Reset();
         g_vfgAutoObservation.store(0,std::memory_order_relaxed);
 #endif
         vfgRefreshHz=0;
@@ -3242,7 +3197,7 @@ struct DirectD3D11Renderer {
             if (FAILED(leave)) LogHr(L"Leave exclusive output during renderer reset",leave);
         }
         exclusiveActive=false;presentationRevision=0;exclusiveAttempts.Reset();
-        g_videoExclusiveActive.store(false, std::memory_order_release);
+        g_videoOutputState.store({}, std::memory_order_release);
         skipRedundantBorderClear=false;
         volumePanelHeight = 82.0f;
         volumePanelTop = 0.0f;
@@ -3480,7 +3435,10 @@ struct DirectD3D11Renderer {
         }
         const HRESULT fallback = initializeOnAdapter(hwnd, width, height, fps, pixelFormat,
             hdrInputMetadataAvailable, color, hdrColorSpace, topDown, rgbMetadata, nullptr);
-        if (SUCCEEDED(fallback) && (manual || choice)) ShowTransientHud(TransientHudContent::PlaybackGpuFallback);
+        if (SUCCEEDED(fallback) && (manual || choice)) {
+            ShowTransientHud(manual ? TransientHudContent::PlaybackGpuFallback
+                                   : TransientHudContent::AutomaticPlaybackGpuFallback);
+        }
         return fallback;
 #else
         return initializeOnAdapter(hwnd, width, height, fps, pixelFormat,
@@ -4057,6 +4015,7 @@ struct DirectD3D11Renderer {
     HRESULT resizeOutput(HWND hwnd) {
         if (!device || !context || !swapChain || captureWidth <= 0 || captureHeight <= 0)
             return E_UNEXPECTED;
+        fpsBadgeCadence.Reset();
         const uint64_t generation = g_outputConfigurationGeneration.load(std::memory_order_acquire);
         const uint64_t revision = g_presentationRevision.load(std::memory_order_acquire);
         const HWND outputWindow=PresentationWindow(hwnd);
@@ -4114,10 +4073,8 @@ struct DirectD3D11Renderer {
                 // output. Retry only after new user/focus/display intent.
             }
             exclusiveActive=actual!=FALSE;
-            g_videoExclusiveActive.store(exclusiveActive, std::memory_order_release);
-            g_videoTearing.store(llcv::presentation::PresentFlags(
-                g_settings.presentationMode, exclusiveActive, allowTearing) != 0,
-                std::memory_order_release);
+            // Never pair a new output mode with the last Present of the old mode.
+            if (transitioned) g_videoOutputState.store({exclusiveActive}, std::memory_order_release);
         }
         if (transitioned || width != outputWidth || height != outputHeight) {
             hr = swapChain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, description.Flags);
@@ -4126,7 +4083,10 @@ struct DirectD3D11Renderer {
         }
 #ifdef LLCV_RIFE_TEST
         vfgNextRefreshCheckMs=0;
-        if(transitioned) rifeHalf.Invalidate();
+        if (transitioned) {
+            rifeHalf.Invalidate();
+            interpolationPresenter.ResetOutput();
+        }
 #endif
         outputWidth = width; outputHeight = height;
         fullscreenDisplaySize = g_fullscreen.load(std::memory_order_acquire);
@@ -4707,6 +4667,7 @@ struct DirectD3D11Renderer {
                     swprintf_s(rifeKo,L"RIFE %s OFF\nF7: 켜기 · F8: 크기",selectedRife);swprintf_s(rifeEn,L"RIFE %s OFF\nF7: ON · F8: scale",selectedRife);ko=rifeKo;en=rifeEn;break;
 #ifdef LLCV_INTERPOLATION_RELEASE
                 case TransientHudContent::PlaybackGpuFallback: ko=L"지정한 GPU로 재생할 수 없어 다른 GPU를 사용합니다."; en=L"Preferred playback GPU unavailable. Using another GPU."; break;
+                case TransientHudContent::AutomaticPlaybackGpuFallback: ko=L"자동 선택한 GPU로 재생할 수 없음\n다른 GPU로 재생합니다."; en=L"Automatically selected GPU unavailable\nUsing another GPU."; break;
 #endif
                 case TransientHudContent::RifeUnavailable: ko=L"RIFE 적용 불가\nFHD/QHD SDR NV12 필요"; en=L"RIFE unavailable\nNeeds FHD/QHD SDR NV12"; break;
                 case TransientHudContent::RifeFailed: ko=L"RIFE 실패·원본 유지\n진단 로그 확인"; en=L"RIFE failed / original output\nSee diagnostic log"; break;
@@ -5084,10 +5045,22 @@ struct DirectD3D11Renderer {
 #endif
         const bool osdVisible =
             g_osdVisible.load(std::memory_order_acquire);
-        auto* fpsView = !osdVisible && g_fpsOsdVisible.load(std::memory_order_acquire)
-            ? fpsBadge.Refresh(device, d2dFactory, dwriteFactory, overlayFonts,
-                hdrOutput, IsEnglishUi(), FpsBadgeRates(GetTickCount64()))
-            : nullptr;
+        const bool wasSampling=fpsBadgeSampling;
+        fpsBadgeSampling=!osdVisible && g_fpsOsdVisible.load(std::memory_order_acquire);
+        ID3D11ShaderResourceView* fpsView=nullptr;
+        if (fpsBadgeSampling) {
+            int source=0;
+            uint64_t intent=0;
+#ifdef LLCV_RIFE_TEST
+            if (llcv::rife_test::requested.load(std::memory_order_acquire)) source=fpsBadgeSourceFps;
+            intent=llcv::rife_test::intentChanges.load(std::memory_order_acquire);
+#endif
+            fpsView=fpsBadge.Refresh(device,d2dFactory,dwriteFactory,overlayFonts,hdrOutput,IsEnglishUi(),
+                fpsBadgeCadence.Prepare(FpsBadgeClockUs(),FpsBadgeContentRateTenths(GetTickCount64()),
+                    source,g_contentSession.load(std::memory_order_acquire),intent));
+        } else if (wasSampling) {
+            fpsBadgeCadence.Reset();
+        }
         const bool volumeVisible = GetTickCount64() <
             g_volumeHudUntilMs.load(std::memory_order_acquire);
         const bool audioVisible =
@@ -5343,15 +5316,13 @@ struct DirectD3D11Renderer {
         if (g_vsrDiagnosticLegacyVfgAdmission) return false;
 #endif
         return g_settings.presentationMode == PresentationMode::VSync &&
-            presentationReadiness.Enabled() && !occluded && !auto60AdmissionFallback &&
+            presentationReadiness.Enabled() && !occluded && !interpolationPresenter.admissionFallback &&
             !g_presentationMinimized.load(std::memory_order_acquire) &&
             autoFpsCaptureRate == 60 && Near60(captureFps) &&
-            vfg120Eligible && vfg120Plan.SourceFps() == 60 &&
-            vfg120Plan.slot == Vfg120Cadence::Slot::Native &&
-            vfg120Intent == intentChanges.load(std::memory_order_acquire) &&
-            vfg120OutputGeneration == outputConfigurationGeneration &&
+            interpolationPresenter.Native60(intentChanges.load(std::memory_order_acquire)) &&
+            interpolationPresenter.outputGeneration == outputConfigurationGeneration &&
             requested.load(std::memory_order_acquire) && IsVfg(selectedScale.load()) &&
-            !vfgSecondSlotRecovery.OriginalOnly() &&
+            !interpolationPresenter.recovery.OriginalOnly() &&
             llcv::presentation::VfgPresentationBlock(PresentationMode::VSync, 60,
                 VfgRefreshHz(), true, true) == llcv::presentation::VfgBlock::None;
     }
@@ -5367,7 +5338,7 @@ struct DirectD3D11Renderer {
         const auto slot = llcv::video::VfgAutoMidpointSlotUs(captureFps, 60);
         return ProtectAuto60OriginalSlot()
             ? llcv::presentation::VfgOriginalPriorityMidpointUs(slot, VfgRefreshHz(),
-                auto60OriginalBudget.RenderReserveUs()) : slot;
+                interpolationPresenter.budget.RenderReserveUs()) : slot;
     }
 
     // This wait admits drawing to the swap chain, not GPU preparation. A
@@ -5386,7 +5357,7 @@ struct DirectD3D11Renderer {
         // If the original could not acquire a credit, give the normal wait
         // loop (including its broken-signal watchdog) the next capture.
         if (!midpoint && ready == S_FALSE && !presentationReadiness.Ready())
-            auto60AdmissionFallback = true;
+            interpolationPresenter.admissionFallback = true;
         return ready == S_OK && deadline.Expired(nowUs()) ? S_FALSE : ready;
     }
 
@@ -5394,8 +5365,8 @@ struct DirectD3D11Renderer {
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
         if (g_vsrDiagnosticLegacyVfgAdmission) return;
 #endif
-        if (ProtectAuto60OriginalSlot()) auto60OriginalBudget.OriginalMissed();
-        vfgSecondSlotRecovery.MissedAutoOriginal();
+        if (ProtectAuto60OriginalSlot()) interpolationPresenter.budget.OriginalMissed();
+        interpolationPresenter.recovery.MissedAutoOriginal();
         g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::SyncRecovering);
         llcv::rife_test::status = llcv::rife_test::Status::Unsupported;
         rifeHalf.Invalidate();
@@ -5423,45 +5394,19 @@ struct DirectD3D11Renderer {
         observe|=g_vfgCadenceSmoke && !decoded && !hdrOutput &&
             SupportsVfg120Size(captureWidth,captureHeight) && VfgAutoCaptureRate(captureFps);
 #endif
-        if(!observe&&!vfg120Eligible)return;
-        if(eligible!=vfg120Eligible||vfg120Intent!=revision||
-           vfg120OutputGeneration!=outputConfigurationGeneration){
-            vfg120Cadence.Reset();
-            vfg120Frames.Reset();
-            vfg120Immediate.Reset();
-        }
-        vfg120Intent=revision;
-        vfg120OutputGeneration=outputConfigurationGeneration;
-        vfg120Eligible=eligible;
-        vfg120Plan={};
-        if(!observe)return;
-        size_t rows=static_cast<size_t>(captureHeight),rowBytes=static_cast<size_t>(captureWidth);
-        using Layout=Vfg120FrameMatch::Layout;
-        auto layout=Layout::Rgb;
-        switch(sourceFormat){
-        case VideoPixelFormat::Nv12: rows+=rows/2;layout=Layout::Nv12;break;
-        case VideoPixelFormat::Yuy2: rowBytes*=2;layout=Layout::Yuy2;break;
-        case VideoPixelFormat::Uyvy: rowBytes*=2;layout=Layout::Uyvy;break;
-        case VideoPixelFormat::Rgb24: rowBytes*=3;break;
-        case VideoPixelFormat::Rgb32: rowBytes*=4;layout=Layout::Bgrx;break;
-        default: vfg120Eligible=false;return;
-        }
-        bool same=false;
-        if(!vfg120Frames.Observe(data,size,pitch,rowBytes,rows,same,layout)){
-            vfg120Cadence.Reset();
-            vfg120Frames.Reset();
-            return;
-        }
-        vfg120Plan=vfg120Cadence.Observe(same,arrival,sequence,captureFps);
+        bool same = false;
+        if (!interpolationPresenter.Observe(eligible, observe, revision, outputConfigurationGeneration,
+                data, size, pitch, captureWidth, captureHeight, sourceFormat, captureFps,
+                arrival, sequence, same)) return;
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
         if (afterDiagnosticCadence)
-            afterDiagnosticCadence(same, sequence, arrival, vfg120Plan.SourceFps(), unsigned(vfg120Plan.slot));
+            afterDiagnosticCadence(same, sequence, arrival, interpolationPresenter.plan.SourceFps(), unsigned(interpolationPresenter.plan.slot));
 #endif
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
         if(g_vfgCadenceSmoke){
-            const auto fps=vfg120Plan.SourceFps();
+            const auto fps=interpolationPresenter.plan.SourceFps();
             cadence30+=fps==30; cadence60+=fps==60; cadence120+=fps==120;
-            cadenceStarts+=vfg120Plan.slot==Vfg120Cadence::Slot::Start;
+            cadenceStarts+=interpolationPresenter.plan.slot==Vfg120Cadence::Slot::Start;
             if(++cadenceSamples%120==0)
                 fwprintf(stderr,L"[cadence-smoke] display=%u eligible=%d samples=%u rate30=%u rate60=%u rate120=%u undecided=%u predicted_starts=%u\n",
                     VfgRefreshHz(),int(eligible),cadenceSamples,cadence30,cadence60,cadence120,
@@ -5614,6 +5559,7 @@ struct DirectD3D11Renderer {
             if(toggleEvery){static unsigned frames=0;if(++frames%toggleEvery==0)Request(!requested.load());}
             if(cycleScales){static unsigned frames=0;if(++frames%180==0)NextScale();}
             const bool wantsInterpolation=requested.load(std::memory_order_acquire);
+            fpsBadgeSourceFps=0;
             const auto scale=selectedScale.load(std::memory_order_acquire);
             const auto mode=g_settings.presentationMode;
             const bool syncVfg=wantsInterpolation&&IsVfg(scale)&&mode==PresentationMode::VSync;
@@ -5623,9 +5569,8 @@ struct DirectD3D11Renderer {
             [[maybe_unused]] bool nativeAutoPaced=false;
 #ifdef LLCV_RIFE_OPTIONAL
             const bool autoInput60=llcv::video::UseAutoContentPairing(autoFpsCaptureRate,captureFps);
-            const bool nativeContent60=autoInput60&&vfg120Eligible&&vfg120Plan.SourceFps()==60&&
-                vfg120Plan.slot==llcv::video::Vfg120Cadence::Slot::Native&&
-                vfg120Intent==intentChanges.load(std::memory_order_acquire);
+            const bool nativeContent60 = autoInput60 &&
+                interpolationPresenter.Native60(intentChanges.load(std::memory_order_acquire));
             autoNative60=nativeContent60&&IsVfg(scale);
             nativeAutoPaced=nativeContent60;
             trackAuto60Original=syncVfg && autoNative60 && ProtectAuto60OriginalSlot();
@@ -5639,9 +5584,9 @@ struct DirectD3D11Renderer {
                     false)
 #endif
                 : llcv::presentation::VfgBlock::None;
-            vfgSecondSlotRecovery.ObserveRequest(syncVfg&&modeBlock==llcv::presentation::VfgBlock::None,
+            interpolationPresenter.recovery.ObserveRequest(syncVfg&&modeBlock==llcv::presentation::VfgBlock::None,
                 syncVfg?intentChanges.load(std::memory_order_acquire):0);
-            if(vfgSecondSlotRecovery.OriginalOnly())
+            if(interpolationPresenter.recovery.OriginalOnly())
                 modeBlock=llcv::presentation::VfgBlock::SyncRecovering;
             g_vfgPresentationBlock.store(modeBlock,std::memory_order_relaxed);
 #ifdef LLCV_RIFE_OPTIONAL
@@ -5653,27 +5598,28 @@ struct DirectD3D11Renderer {
                 if (ready != S_OK) return ready;
                 deferFirstAdmission = false;
             }
-            const bool autoPairing=wantsInterpolation&&autoInput60&&vfg120Eligible&&
+            const bool autoPairing=wantsInterpolation&&autoInput60&&interpolationPresenter.eligible&&
                modeBlock==llcv::presentation::VfgBlock::None&&
-               vfg120Intent==intentChanges.load(std::memory_order_acquire);
-            if(autoPairing&&!syncVfg)autoOriginalAt=vfg120Immediate.Take(vfg120Plan,arrivalUs);
-            else vfg120Immediate.Reset();
+               interpolationPresenter.intent==intentChanges.load(std::memory_order_acquire);
+            if(autoPairing&&!syncVfg)autoOriginalAt=interpolationPresenter.immediate.Take(interpolationPresenter.plan,arrivalUs);
+            else interpolationPresenter.immediate.Reset();
             g_vfgAutoObservation.store(autoPairing ? (GetTickCount64()<<8) |
-                unsigned(vfg120Plan.SourceFps()) : 0,std::memory_order_relaxed);
+                unsigned(interpolationPresenter.plan.SourceFps()) : 0,std::memory_order_relaxed);
             if(autoPairing&&!nativeContent60){
+                fpsBadgeSourceFps=interpolationPresenter.plan.SourceFps();
                 using Slot=llcv::video::Vfg120Cadence::Slot;
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
                 const bool traceAuto=IsVfg(scale)&&!vfgPacingTraceFile.empty();
-                if(traceAuto)rifeHalf.BeginVfgPacingSample(arrivalUs,captureWidth,captureHeight,vfg120Plan.SourceFps());
+                if(traceAuto)rifeHalf.BeginVfgPacingSample(arrivalUs,captureWidth,captureHeight,interpolationPresenter.plan.SourceFps());
 #endif
                 g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::None,std::memory_order_relaxed);
-                switch(vfg120Plan.slot){
+                switch(interpolationPresenter.plan.slot){
                 case Slot::Unlocked:
                 case Slot::UnstableInput:
                 case Slot::Native:
                 case Slot::Hold: // No hold is valid on the 60 Hz auto path.
                     rifeHalf.DiscardAutoPair();
-                    g_vfgPresentationBlock.store(vfg120Plan.slot==Slot::UnstableInput
+                    g_vfgPresentationBlock.store(interpolationPresenter.plan.slot==Slot::UnstableInput
                         ?llcv::presentation::VfgBlock::UnstableInput:llcv::presentation::VfgBlock::AwaitingCadence,
                         std::memory_order_relaxed);
                     status=Status::Unsupported;
@@ -5685,8 +5631,8 @@ struct DirectD3D11Renderer {
                 case Slot::Start:
                     generatedInput=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,
                         enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,
-                        vfg120Plan.SourceFps(),arrivalUs,2,
-                        llcv::video::VfgAutoMidpointSlotUs(captureFps,vfg120Plan.SourceFps()));
+                        interpolationPresenter.plan.SourceFps(),arrivalUs,2,
+                        llcv::video::VfgAutoMidpointSlotUs(captureFps,interpolationPresenter.plan.SourceFps()));
                     break;
                 case Slot::Original:
                     break;
@@ -5735,6 +5681,7 @@ struct DirectD3D11Renderer {
                 if(measureVfg)rifeHalf.BeginVfgPacingSample(arrivalUs,captureWidth,captureHeight,captureFps);
 #endif
                 const int sourceFps=nativeAutoPaced?60:captureFps;
+                fpsBadgeSourceFps=sourceFps;
                 const int64_t slotUs=nativeAutoPaced?llcv::video::VfgAutoMidpointSlotUs(captureFps,sourceFps):0;
                 auto* view=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,sourceFps,arrivalUs,0,slotUs);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
@@ -5757,7 +5704,7 @@ struct DirectD3D11Renderer {
                                 waitForOriginalSlot=false;
                                 const auto now=std::chrono::duration_cast<std::chrono::microseconds>(
                                     std::chrono::steady_clock::now().time_since_epoch()).count();
-                                autoOriginalAt=(std::min)(now+slotUs,arrivalUs+2*slotUs-1'000);
+                                autoOriginalAt=llcv::video::AutoOriginalTargetUs(arrivalUs,now,slotUs);
                             } else
 #endif
                             rifeHalf.ScheduleOriginalSlot(captureFps,arrivalUs);
@@ -5801,7 +5748,7 @@ struct DirectD3D11Renderer {
                                     // without a DXGI credit. Leave the handle armed so the
                                     // next available slot presents the latest capture sample.
                                     fwprintf(stderr,L"[video] VSync second-slot readiness timed out; retrying after original playback.\n");
-                                    vfgSecondSlotRecovery.TimedOut(captureFps);
+                                    interpolationPresenter.recovery.TimedOut(captureFps);
                                     g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::SyncRecovering);
                                     status=Status::Unsupported;
                                     rifeHalf.Invalidate();
@@ -5899,9 +5846,9 @@ struct DirectD3D11Renderer {
 #endif
             midpointSubmit=std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
-            const int sourceFps=autoNativeMidpoint?60:vfg120Plan.SourceFps();
+            const int sourceFps=autoNativeMidpoint?60:interpolationPresenter.plan.SourceFps();
             const auto admission=llcv::video::AdmitVfg120Midpoint(arrivalUs,midpointSubmit,
-                requested.load(std::memory_order_acquire) && vfg120Intent==intentChanges.load(std::memory_order_acquire) &&
+                requested.load(std::memory_order_acquire) && interpolationPresenter.intent==intentChanges.load(std::memory_order_acquire) &&
                 selectedScale.load(std::memory_order_acquire)==activeScale.load(std::memory_order_acquire),
                 autoNativeMidpoint ? Auto60MidpointWindowUs() :
                     llcv::video::VfgAutoMidpointSlotUs(captureFps,sourceFps));
@@ -5912,14 +5859,14 @@ struct DirectD3D11Renderer {
                 // The swap chain still owns this unpresented buffer. Redraw the
                 // current original in it; do not run detection/inference again
                 // or consume a second VSync credit. Keep the next pair intact.
-                vfg120Immediate.Reset();
+                interpolationPresenter.immediate.Reset();
                 auto30Generated=false;
                 generatedInput=nullptr;
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
                 // Preserve the earlier ready/decision timestamp in the trace;
                 // the original Present and this marker identify the late redraw.
                 if(g_vfgCadenceSmoke)fwprintf(stderr,L"[cadence-fallback] arrival=%lld fps=%d age=%lld injected=%d\n",
-                    arrivalUs,vfg120Plan.SourceFps(),midpointSubmit-arrivalUs,int(inject));
+                    arrivalUs,interpolationPresenter.plan.SourceFps(),midpointSubmit-arrivalUs,int(inject));
 #endif
                 if(autoNativeMidpoint)return S_FALSE;
                 hr=drawUploadedFrame(nullptr);
@@ -5945,11 +5892,22 @@ struct DirectD3D11Renderer {
             ? arrivalUs + 2*llcv::video::VfgAutoMidpointSlotUs(captureFps,60) - presentClock() : 0;
 #endif
         hr = swapChain->Present(syncInterval, flags);
+        if (hr==S_OK && fpsBadgeSampling)
+            fpsBadgeCadence.Presented(FpsBadgeClockUs(),generatedInput!=nullptr);
+        if (hr == S_OK) {
+            using llcv::presentation_ui::PresentTearing;
+            const auto tearing = (flags & DXGI_PRESENT_ALLOW_TEARING) != 0
+                ? PresentTearing::On : PresentTearing::Off;
+            if (g_videoOutputState.load(std::memory_order_relaxed).tearing != tearing) {
+                g_videoOutputState.store({exclusiveActive,tearing}, std::memory_order_release);
+                g_overlayGeneration.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
         if (afterDiagnosticPresent) afterDiagnosticPresent(hr);
 #ifdef LLCV_RIFE_TEST
         if (afterDiagnosticVfgPresent && hr == S_OK)
-            afterDiagnosticVfgPresent(arrivalUs, generatedInput != nullptr, vfgSecondSlotRecovery.OriginalOnly());
+            afterDiagnosticVfgPresent(arrivalUs, generatedInput != nullptr, interpolationPresenter.recovery.OriginalOnly());
 #endif
 #endif
 #ifdef LLCV_VSR_FEATURE
@@ -5970,17 +5928,17 @@ struct DirectD3D11Renderer {
 #ifdef LLCV_RIFE_TEST
 #ifdef LLCV_RIFE_OPTIONAL
         if(auto30Generated&&hr==S_OK){
-            if(!vsync)vfg120Immediate.Generated(arrivalUs,midpointSubmit,vfg120Plan.SourceFps(),captureFps);
+            if(!vsync)interpolationPresenter.immediate.Generated(arrivalUs,midpointSubmit,interpolationPresenter.plan.SourceFps(),captureFps);
             ++llcv::rife_test::generated;
             ++llcv::rife_test::modeGenerated[llcv::rife_test::ScaleIndex(llcv::rife_test::activeScale.load())];
         }
 #endif
         if(!generatedInput && hr==S_OK){
 #ifdef LLCV_RIFE_OPTIONAL
-            auto60AdmissionFallback=false;
-            if(trackAuto60Original)auto60OriginalBudget.OriginalPresented(auto60OriginalSlack);
+            interpolationPresenter.OriginalPresented(trackAuto60Original,auto60OriginalSlack);
+#else
+            interpolationPresenter.recovery.OriginalPresented();
 #endif
-            vfgSecondSlotRecovery.OriginalPresented();
         }
 #endif
 #ifdef LLCV_VSR_EXPERIMENT
@@ -5999,7 +5957,7 @@ struct DirectD3D11Renderer {
                          L"present-mode=%s\n",
                          static_cast<unsigned long long>(GetTickCount64()),
                          vsync ? L"VSync" :
-                             (allowTearing ? L"Tearing" : L"Immediate"));
+                            ((flags & DXGI_PRESENT_ALLOW_TEARING) ? L"Tearing" : L"Immediate"));
                 occlusionLogged = true;
             }
             nextOcclusionTestMs = GetTickCount64() + 50;
@@ -6007,6 +5965,18 @@ struct DirectD3D11Renderer {
         return hr;
     }
 };
+
+static void BeginCaptureAttempt() {
+    // A retry can fail before opening the graph (e.g. while acquiring the
+    // device). Don't report a previous attempt's rejection or disconnect.
+    g_captureFailureHr.store(S_OK, std::memory_order_release);
+    g_captureGraphStopped.store(false, std::memory_order_release);
+    g_captureGraphCompleted.store(false, std::memory_order_release);
+    g_captureVideoRejected.store(false, std::memory_order_release);
+    g_captureAudioRejected.store(false, std::memory_order_release);
+    g_captureAudioAvailable.store(false, std::memory_order_release);
+    BeginCaptureReport();
+}
 
 // Audio-only mode deliberately builds a graph with no video pin, renderer,
 // swapchain, or Media Foundation decoder. It reuses the same exact PCM/float
@@ -6017,7 +5987,7 @@ static llcv::capture::AudioInputAttempt AudioOnlyCaptureAttempt() {
 static bool AudioOnlyCaptureLoop() {
 #endif
     g_autoFpsCaptureRateOverride.store(0,std::memory_order_release);
-    BeginCaptureReport();
+    BeginCaptureAttempt();
     CaptureInitializationLease captureLease;
     if (!captureLease.lock.owns_lock()) {
         if (captureLease.TimedOut()) {
@@ -6031,13 +6001,6 @@ static bool AudioOnlyCaptureLoop() {
         return false;
 #endif
     }
-    g_captureFailureHr.store(S_OK, std::memory_order_release);
-#ifdef LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC
-    g_captureAudioRejected.store(false, std::memory_order_release);
-#endif
-    g_captureGraphStopped.store(false, std::memory_order_release);
-    g_captureGraphCompleted.store(false, std::memory_order_release);
-    g_captureAudioAvailable.store(false, std::memory_order_release);
     g_directVideoActive.store(false, std::memory_order_release);
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(hr)) {
@@ -6380,34 +6343,9 @@ static HRESULT ValidateCaptureLayout(const wchar_t* stage, const AM_MEDIA_TYPE* 
     return llcv::video::ValidateVideoLayout(media, width, height, format, bytes, stride, fps, LogModuleMessage);
 }
 
-static bool AutoContentFpsRequested(VideoPixelFormat format) {
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-    if (g_rifeCaptureOverride.load(std::memory_order_acquire)) return false;
-#endif
-    const auto preset=CurrentCapturePreset();
-    return g_settings.detectGameFrameRate && !g_settings.capture40Fps &&
-        llcv::video::SupportsVfg120Size(preset.width,preset.height) &&
-        format!=VideoPixelFormat::P010 && format!=VideoPixelFormat::Mjpeg &&
-        llcv::video::VfgAutoCaptureRate(g_settings.videoFrameRate)!=0;
-}
-static bool AutoFpsCaptureRequested() {
-    return !VsrCaptureLimited() && AutoContentFpsRequested(g_settings.pixelFormat);
-}
-static int VfgContentCaptureRate(VideoPixelFormat connectedFormat, int connectedFps) {
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-    const bool rifeOverride=g_rifeCaptureOverride.load(std::memory_order_acquire);
-    if (g_settings.rifeCaptureFrameRate == llcv::interpolation::kRifeAutoContentRate &&
-        (rifeOverride || (g_settings.vfgEnabled &&
-            g_settings.interpolationMethod==llcv::settings::InterpolationMethod::RifeVulkan))) {
-        if (llcv::video::Near120(connectedFps)) return 120;
-        return llcv::video::Near60(connectedFps) && connectedFormat != VideoPixelFormat::P010 &&
-            connectedFormat != VideoPixelFormat::Mjpeg ? 60 : -1;
-    }
-    if (rifeOverride) return 0;
-#endif
-    if (VsrCaptureLimited())
-        return AutoContentFpsRequested(connectedFormat) && llcv::video::Near60(connectedFps) ? 60 : 0;
-    return AutoFpsCaptureRequested() ? RequestedVideoFrameRate() : 0;
+static bool AutoFpsCaptureRequested() { return CurrentCaptureRatePlan().probeHdmi; }
+static int ConnectedContentRate(VideoPixelFormat connectedFormat, int connectedFps) {
+    return CurrentCaptureRatePlan().ContentRate(connectedFormat,connectedFps);
 }
 
 struct AutoFpsCaptureRetry {
@@ -6448,15 +6386,23 @@ static bool RequestHdmiCaptureRate(AutoFpsCaptureRetry& retry,
     return true;
 }
 
-static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelFormat wantedFormat,
+// The user starts one playback session even when HDMI rate changes rebuild
+// the DirectShow graph. Only accepting the video-only prompt opts out of audio.
+struct CapturePlaybackSession {
+    bool videoOnlyAccepted = false;
+    template<class Connect> HRESULT ConnectAudio(Connect&& connect) const {
+        return videoOnlyAccepted ? S_FALSE : connect();
+    }
+    ~CapturePlaybackSession() { g_screenshots.Stop(); }
+};
+
+static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
+                                 HWND host, bool smokeVideoOverride, VideoPixelFormat wantedFormat,
                                  AutoFpsCaptureRetry* retry, DirectD3D11Renderer* retained=nullptr) {
     g_contentSample.store(0, std::memory_order_relaxed);
-#ifdef LLCV_RIFE_TEST
-    g_osdGeneratedPresent.store(false, std::memory_order_relaxed);
-#endif
     auto preset = CurrentCapturePreset();
     g_hdrFailureDetail.store(nullptr, std::memory_order_release);
-    BeginCaptureReport();
+    BeginCaptureAttempt();
     CaptureInitializationLease captureLease;
     if (!captureLease.lock.owns_lock()) {
         if (captureLease.TimedOut()) {
@@ -6466,11 +6412,6 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
         }
         return false;
     }
-    g_captureFailureHr.store(S_OK, std::memory_order_release);
-    g_captureGraphStopped.store(false, std::memory_order_release);
-    g_captureGraphCompleted.store(false, std::memory_order_release);
-    g_captureVideoRejected.store(false, std::memory_order_release);
-    g_captureAudioAvailable.store(false, std::memory_order_release);
     if (!llcv::presentation::SupportsCapture(g_settings.presentationMode, g_settings.pixelFormat)) {
         g_hdrFailureDetail.store(L"P010 HDR10 requires Immediate or VSync (Flip), not compatibility output",
                                  std::memory_order_release);
@@ -6851,7 +6792,7 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
                  PixelFormatName(configuredFormat), preset.width, preset.height,
                  configuredFps, stride, imageBytes);
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-        const int autoContentCaptureRate=VfgContentCaptureRate(configuredFormat,configuredFps);
+        const int autoContentCaptureRate=ConnectedContentRate(configuredFormat,configuredFps);
         renderer.autoFpsCaptureRate=autoContentCaptureRate;
 #endif
         resources.latestVideoSample = std::make_unique<llcv::capture::LatestVideoSample>(
@@ -7044,7 +6985,7 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
             if (FAILED(hr = graph->Connect(audioGrabberOut, audioNullIn))) return hr;
             return S_OK;
         };
-        hr = connectCaptureAudio();
+        hr = playback.ConnectAudio(connectCaptureAudio);
         if (FAILED(hr)) {
             const HRESULT audioFailure = hr;
             fwprintf(stderr, L"[audio] capture audio unavailable at stage: %s\n", initializationStage);
@@ -7057,6 +6998,9 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
             initializationStage = L"remove failed capture audio branch";
             hr = resources.RemoveAudioBranch();
             if (FAILED(hr)) break;
+            playback.videoOnlyAccepted = true;
+        }
+        if (playback.videoOnlyAccepted) {
             selectedAudioFormat = {};
             // The output thread may already hold an Exclusive or ASIO device.
             g_audioOutputClosed.store(true, std::memory_order_release);
@@ -7103,9 +7047,8 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
         if (g_running.load(std::memory_order_acquire))
             g_playbackPowerEvents.StartRequest(powerRequest, powerRevision);
         if (powerRequest.Error()) LogHr(L"Playback power request", HRESULT_FROM_WIN32(powerRequest.Error()));
-        const bool tearingActive = renderer.allowTearing &&
-            g_settings.presentationMode == PresentationMode::AllowTearing;
-        g_videoTearing.store(tearingActive, std::memory_order_release);
+        const bool tearingActive = llcv::presentation::PresentFlags(g_settings.presentationMode,
+            renderer.exclusiveActive,renderer.allowTearing) != 0;
         fwprintf(stderr,
                  L"[capture] graph running: video %s · audio %s · %s %dx%d @ %d + "
                  L"%s, stride %u, frame bytes %lu, present %s\n",
@@ -7117,7 +7060,8 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
                      ? llcv::capture_audio::Describe(selectedAudioFormat).c_str() : L"no capture audio",
                  stride, imageBytes,
                  tearingActive ? L"Tearing"
-                     : llcv::presentation::ModeName(g_settings.presentationMode));
+                     : llcv::presentation::ModeName(ExclusiveOutputSelected() && !renderer.exclusiveActive
+                            ? PresentationMode::AllowTearing : g_settings.presentationMode));
         fwprintf(stderr,
                  L"[video] upload ring: %u %s GPU surfaces; update: %s\n",
                  DirectD3D11Renderer::kUploadSurfaceCount,
@@ -7152,11 +7096,6 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
                     rendererInputFormat, hdrInputMetadataAvailable, sdrColor, hdrColorSpace,
                     sampleFormat.topDown, directShowColorInfo);
                 if (SUCCEEDED(recoveryHr)) {
-                    const bool recoveredTearing = renderer.allowTearing &&
-                        g_settings.presentationMode ==
-                            PresentationMode::AllowTearing;
-                    g_videoTearing.store(recoveredTearing,
-                                         std::memory_order_release);
                     g_overlayGeneration.fetch_add(
                         1, std::memory_order_relaxed);
                     fwprintf(stderr,
@@ -7242,6 +7181,10 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
                 break;
             }
             auto& admission = renderer.presentationReadiness;
+            if (admission.TryResume()) {
+                admissionPendingSince = {};
+                fwprintf(stderr, L"[video] VSync readiness signal restored.\n");
+            }
             const bool paced = admission.Enabled();
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
             const bool prepareEarly = paced && renderer.CanPrepareAuto60BeforeVSync();
@@ -7606,7 +7549,8 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
             stopStart-closeStart,GetTickCount64()-stopStart,static_cast<unsigned>(stopResult));
     } while (false);
 
-    if (resources.latestVideoSample && FAILED(resources.latestVideoSample->FormatFailure())) {
+    if (resources.latestVideoSample && FAILED(resources.latestVideoSample->FormatFailure()) &&
+        !(g_captureGraphStopped.load(std::memory_order_acquire) && hr==HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED))) {
         g_captureVideoRejected.store(true, std::memory_order_release);
         hr = resources.latestVideoSample->FormatFailure();
         initialized = false;
@@ -7628,7 +7572,6 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
         }
     }
     const auto releaseStart=retry && retry->nextRate ? GetTickCount64() : 0;
-    g_screenshots.Stop();
     resources.Reset(graphStoppedForReconnect);
     if (releaseStart) fwprintf(stderr,L"[hdmi-auto] graph cleanup=%llu ms\n",GetTickCount64()-releaseStart);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
@@ -7660,16 +7603,11 @@ static bool CaptureRenderAttempt(HWND host, bool smokeVideoOverride, VideoPixelF
 }
 
 static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false) {
+    CapturePlaybackSession session;
     g_videoConfiguredFps.store(0,std::memory_order_release);
     g_autoFpsCaptureRateOverride.store(0,std::memory_order_release);
-    bool adaptive=AutoFpsCaptureRequested();
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-    const bool rifeAdaptive=g_rifeCaptureOverride.load(std::memory_order_acquire) &&
-        g_settings.rifeCaptureFrameRate==llcv::interpolation::kRifeAutoContentRate;
-    adaptive=adaptive || (rifeAdaptive && !VsrCaptureLimited() &&
-                         g_settings.pixelFormat!=VideoPixelFormat::Mjpeg && g_settings.pixelFormat!=VideoPixelFormat::P010);
-#endif
-    adaptive=adaptive && !smokeVideoOverride;
+    const auto plan=CurrentCaptureRatePlan();
+    bool adaptive=plan.probeHdmi && !smokeVideoOverride;
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
     adaptive=adaptive || g_hdmiAdaptiveSmoke;
 #endif
@@ -7690,63 +7628,47 @@ static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false)
             (void)value;
 #endif
         };
-        auto format=g_settings.pixelFormat;
-        int rate=120, fallback=60, rejectedRate=0;
+        llcv::capture::AdaptiveCaptureSession adaptiveSession;
         indicateReconnection(true);
         for (;;) {
+            const int rate = adaptiveSession.Rate();
             g_videoConfiguredFps.store(0,std::memory_order_release);
             g_autoFpsCaptureRateOverride.store(rate,std::memory_order_release);
             AutoFpsCaptureRetry attempt;
             attempt.adaptive=true;
-            attempt.rejectedRate=rejectedRate;
+            attempt.rejectedRate=adaptiveSession.RejectedRate();
             fwprintf(stderr,L"[hdmi-auto] opening capture at %d fps\n",rate);
-            const bool started=CaptureRenderAttempt(host,smokeVideoOverride,format,&attempt,
+            const bool started=CaptureRenderAttempt(session,host,smokeVideoOverride,g_settings.pixelFormat,&attempt,
                 output.renderer ? &*output.renderer : nullptr);
-            if (started && attempt.nextRate && CanReconnectHdmiCapture()) {
-                fallback=rate;
-                rate=attempt.nextRate;
-                format=g_settings.pixelFormat;
-                rejectedRate=0;
-                continue;
-            }
-            if (!started && attempt.requested && fallback && CanReconnectHdmiCapture()) {
-                rejectedRate=rate;
-                rate=std::exchange(fallback,0);
-                format=g_settings.pixelFormat;
-                fwprintf(stderr,L"[hdmi-auto] capture rejected; restoring %d fps\n",rate);
+            if (CanReconnectHdmiCapture() &&
+                adaptiveSession.Advance(started,attempt.nextRate,attempt.requested)) {
+                if (!started)
+                    fwprintf(stderr,L"[hdmi-auto] capture rejected; restoring %d fps\n",adaptiveSession.Rate());
                 continue;
             }
             indicateReconnection(false);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-            if (!started && attempt.requested && rifeAdaptive && CanReconnectHdmiCapture()) {
+            if (!started && attempt.requested && plan.detection==llcv::video::CaptureRatePlan::Detection::Rife &&
+                CanReconnectHdmiCapture()) {
                 // Preserve the existing RIFE fallback to the user's normal input
                 // if neither exact rate can be opened at the temporary FHD size.
                 g_autoFpsCaptureRateOverride.store(0,std::memory_order_release);
                 output.renderer.reset();
-                return CaptureRenderAttempt(host,smokeVideoOverride,g_settings.pixelFormat,nullptr);
+                return CaptureRenderAttempt(session,host,smokeVideoOverride,g_settings.pixelFormat,nullptr);
             }
 #endif
             return started;
         }
     }
-    const bool auto120=AutoFpsCaptureRequested()&&g_settings.videoFrameRate==120;
-    // A saved automatic 120 Hz choice predates 60 Hz-only pairing. Try 60 Hz
-    // first and fall back to the original 120 Hz capture when rejected.
-    const bool prefer60=auto120&&!smokeVideoOverride;
-    if(prefer60) {
-        g_autoFpsCaptureRateOverride.store(60,std::memory_order_release);
-        fwprintf(stderr,L"[capture] Auto FPS: trying 60 fps before 120 fps passthrough.\n");
-    }
     AutoFpsCaptureRetry retry;
-    const bool started=CaptureRenderAttempt(host,smokeVideoOverride,g_settings.pixelFormat,&retry);
+    const bool started=CaptureRenderAttempt(session,host,smokeVideoOverride,g_settings.pixelFormat,&retry);
     if(started||!retry.requested||!g_running.load(std::memory_order_acquire)||
        g_presentationClosing.load(std::memory_order_acquire))return started;
-    g_autoFpsCaptureRateOverride.store(prefer60?0:60,std::memory_order_release);
-    const auto wantedFormat=prefer60?g_settings.pixelFormat:
-        llcv::video::AutoFpsRetryFormat(g_settings.pixelFormat,retry.acceptedFormat);
+    g_autoFpsCaptureRateOverride.store(60,std::memory_order_release);
+    const auto wantedFormat=llcv::video::AutoFpsRetryFormat(g_settings.pixelFormat,retry.acceptedFormat);
     fwprintf(stderr,L"[capture] Auto FPS: video mode rejected; retrying %s at %d fps.\n",
         PixelFormatName(wantedFormat),RequestedVideoFrameRate());
-    return CaptureRenderAttempt(host,smokeVideoOverride,wantedFormat,nullptr);
+    return CaptureRenderAttempt(session,host,smokeVideoOverride,wantedFormat,nullptr);
 }
 
 // -----------------------------------------------------------------------------
@@ -7804,10 +7726,13 @@ struct SettingsDialogState : llcv::settings_ui::SettingsControls {
     // Separate draft choices while the same control edits two preferences.
     std::optional<int> frameRateBeforeVsrLimit;
     std::optional<int> vsrFrameRateDraft;
+    std::optional<int> frameRateBeforeDropdown;
+    std::optional<int> sdrRangeBeforeDropdown;
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+    std::optional<int> rifeFrameRateBeforeDropdown;
+#endif
 #ifdef LLCV_INTERPOLATION_RELEASE
     bool vfgCheckboxEdited = false;
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-#endif
     std::vector<llcv::video_gpu::Adapter> playbackGpus;
 #endif
     std::unique_ptr<llcv::settings_ui::SettingsModeCache<llcv::diagnostics::ReportResult>> reportQuery;
@@ -8383,12 +8308,43 @@ static bool HasExclusiveVerificationForSelection(
            state->selectedBufferMs >= verifiedBufferMs;
 }
 
+static int SelectedComboItemValue(HWND combo) {
+    const LRESULT row = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    return row >= 0 ? static_cast<int>(SendMessageW(combo, CB_GETITEMDATA, row, 0)) : CB_ERR;
+}
+
 static int SelectedCaptureFrameRate(const SettingsDialogState* state) {
     if (!state || !state->frameRateCombo) return 0;
-    const LRESULT index = SendMessageW(state->frameRateCombo, CB_GETCURSEL, 0, 0);
-    const LRESULT value = index >= 0
-        ? SendMessageW(state->frameRateCombo, CB_GETITEMDATA, index, 0) : CB_ERR;
-    return value == CB_ERR ? 0 : static_cast<int>(value);
+    if (state->frameRateBeforeDropdown) return *state->frameRateBeforeDropdown;
+    const int value = SelectedComboItemValue(state->frameRateCombo);
+    return value == CB_ERR ? 0 : value;
+}
+
+enum class ComboEdit { Ignore, Confirmed, Restored };
+
+static ComboEdit HandleDraftComboEdit(HWND combo, WORD notification, std::optional<int>& previous) {
+    switch (notification) {
+    case CBN_DROPDOWN:
+        previous = SelectedComboItemValue(combo);
+        break;
+    case CBN_SELENDOK:
+        previous.reset();
+        return ComboEdit::Confirmed;
+    case CBN_CLOSEUP:
+        // SELCHANGE can be only a preview, and Windows can overwrite a selection
+        // restored in SELENDCANCEL. Restore by value once the list is closed.
+        if (const auto original = std::exchange(previous, std::nullopt)) {
+            const auto count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
+            for (LRESULT row = 0; row < count; ++row) {
+                if (SendMessageW(combo, CB_GETITEMDATA, row, 0) != *original) continue;
+                SendMessageW(combo, CB_SETCURSEL, row, 0);
+                break;
+            }
+            return ComboEdit::Restored;
+        }
+        break;
+    }
+    return ComboEdit::Ignore;
 }
 
 static HMONITOR SettingsSelectedViewerMonitor(const SettingsDialogState& state) {
@@ -8433,34 +8389,44 @@ static bool SettingsVsrLimitsCaptureRate(const SettingsDialogState& state) {
         !SettingsVsrOutputDownscales(state);
 }
 
-static constexpr bool VsrSettingsFrameRateAllowed(int rate) {
-    return llcv::settings::VsrCaptureRateSupported(rate);
-}
+using llcv::settings::VsrCaptureRateSupported;
 
 // Distinct combo item data; the INI stores the selected capture rate and an auto-detect flag.
 using llcv::settings_ui::kDetectGameFpsChoice;
+static_assert(kDetectGameFpsChoice==llcv::settings::kVsrAutoContentRate);
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-static int AutoFpsCaptureRate(const SettingsDialogState& state) {
+static int AutoFpsCaptureRate(const SettingsDialogState& state, bool fixed60=false) {
     const auto resolution=SendMessageW(state.videoCombo, CB_GETCURSEL, 0, 0);
-    if(resolution<0||resolution>=static_cast<LRESULT>(ARRAYSIZE(kVideoPresets))||
-       !llcv::video::SupportsVfg120Size(kVideoPresets[resolution].width,kVideoPresets[resolution].height))return 0;
+    if(resolution<0||resolution>=static_cast<LRESULT>(ARRAYSIZE(kVideoPresets)))return 0;
+    const auto& preset=kVideoPresets[resolution];
     const auto format=SelectedPixelFormat(&state);
-    if(format==VideoPixelFormat::P010||format==VideoPixelFormat::Mjpeg)return 0;
+    if(!llcv::video::SupportsContentDetection(preset.width,preset.height,format))return 0;
     bool has120=false,has60=false;
     for(const auto& mode:state.pixelFormats){
         if(format==VideoPixelFormat::Auto?!IsAutoSelectableVideoFormat(mode.format):mode.format!=format)continue;
         has120|=mode.selectedFps==120;
         has60|=mode.selectedFps==60;
     }
-    return llcv::video::PreferredAutoContentCaptureRate(has120,has60);
+    return fixed60 ? (has60 ? 60 : 0) : llcv::video::PreferredAutoContentCaptureRate(has120,has60);
 }
 static bool CanSelectGameFpsDetection(const SettingsDialogState& state) {
-    return !SettingsVsrLimitsCaptureRate(state) && AutoFpsCaptureRate(state)!=0;
+    return AutoFpsCaptureRate(state,SettingsVsrLimitsCaptureRate(state))!=0;
 }
 #endif
 
-// Returns a session-only VSR rate when the displayed fallback differs from
-// the user's saved preference. A device/format change must not rewrite it.
+using llcv::settings_ui::OrdinaryCaptureRateChoice;
+
+static std::vector<int> RatesForFormat(const SettingsDialogState& state, VideoPixelFormat format) {
+    std::vector<int> rates;
+    for (const auto& mode : state.pixelFormats) {
+        if (mode.selectedFps > 0 && (format == VideoPixelFormat::Auto
+                ? IsAutoSelectableVideoFormat(mode.format) : mode.format == format))
+            rates.push_back(mode.selectedFps);
+    }
+    return rates;
+}
+
+// Return the temporary VSR rate separately from the saved preference.
 static int ApplyCaptureFrameRateSelection(const SettingsDialogState& state, AppSettings& settings) {
     // Neither an audio-only session nor the temporary RIFE controls are editing the base video rate.
     if(state.videoModesPending||SendMessageW(state.audioOnlyCheck,BM_GETCHECK,0,0)==BST_CHECKED)return 0;
@@ -8469,40 +8435,34 @@ static int ApplyCaptureFrameRateSelection(const SettingsDialogState& state, AppS
 #endif
     const auto row=SendMessageW(state.frameRateCombo,CB_GETCURSEL,0,0);
     if(row<0)return 0;
-    auto item=SendMessageW(state.frameRateCombo,CB_GETITEMDATA,row,0);
+    auto item=state.frameRateBeforeDropdown
+        ? static_cast<LRESULT>(*state.frameRateBeforeDropdown)
+        : SendMessageW(state.frameRateCombo,CB_GETITEMDATA,row,0);
     if(item==CB_ERR)return 0;
     int vsrSessionRate=0;
     if(SettingsVsrLimitsCaptureRate(state)) {
-        const int shownRate=static_cast<int>(item);
-        const bool capture40=SendMessageW(state.capture40Check,BM_GETCHECK,0,0)==BST_CHECKED;
-        if (!capture40 && VsrSettingsFrameRateAllowed(shownRate)) {
-            if (state.vsrFrameRateDraft) settings.vsrCaptureFrameRate=*state.vsrFrameRateDraft;
-            if (!VsrSettingsFrameRateAllowed(settings.vsrCaptureFrameRate))
-                settings.vsrCaptureFrameRate=shownRate;
-            else if (shownRate!=settings.vsrCaptureFrameRate)
-                vsrSessionRate=shownRate;
-        }
+        vsrSessionRate = llcv::settings_ui::ApplyVsrChoice(settings, static_cast<int>(item),
+                                                           state.vsrFrameRateDraft);
         if(!state.frameRateBeforeVsrLimit)return vsrSessionRate;
         item=*state.frameRateBeforeVsrLimit;
-        const int currentBase=settings.detectGameFrameRate ? kDetectGameFpsChoice : settings.videoFrameRate;
-        if(item==currentBase)return vsrSessionRate;
+        if(item==OrdinaryCaptureRateChoice(settings))return vsrSessionRate;
     }
-    if(item==kDetectGameFpsChoice) {
+    int detectionRate = 0;
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-        if(const int rate=AutoFpsCaptureRate(state)) {
-            settings.videoFrameRate=rate;
-            settings.detectGameFrameRate=true;
-        }
+    if (item == kDetectGameFpsChoice) detectionRate = AutoFpsCaptureRate(state);
 #endif
-        return vsrSessionRate;
-    }
-    settings.videoFrameRate=static_cast<int>(item);
-    settings.detectGameFrameRate=false;
+    llcv::settings_ui::ApplyOrdinaryChoice(settings, static_cast<int>(item), detectionRate);
     return vsrSessionRate;
 }
 
+static bool SettingsPresentationSupportsSelectedFormat(const SettingsDialogState& state) {
+    const auto mode=llcv::presentation_ui::ModeFromSelection(
+        static_cast<int>(SendMessageW(state.presentationCombo,CB_GETCURSEL,0,0)));
+    return llcv::presentation::SupportsCapture(mode,SelectedPixelFormat(&state));
+}
+
 static bool SettingsVideoSelectionAvailable(const SettingsDialogState* state) {
-    if (!state || state->videoModesPending) return false;
+    if (!state || state->videoModesPending || !SettingsPresentationSupportsSelectedFormat(*state)) return false;
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
     // Let the capture pin verify the temporary FHD input and fall back to the
     // original capture settings if the driver rejects it.
@@ -8510,21 +8470,21 @@ static bool SettingsVideoSelectionAvailable(const SettingsDialogState* state) {
 #endif
     const auto format = SelectedPixelFormat(state);
     const int fps = SelectedCaptureFrameRate(state);
-    const bool capture40 = SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    if (!capture40 && SettingsVsrLimitsCaptureRate(*state) && !VsrSettingsFrameRateAllowed(fps))
-        return false;
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-    if(fps==kDetectGameFpsChoice&&!capture40)return CanSelectGameFpsDetection(*state);
+    if(fps==kDetectGameFpsChoice)return CanSelectGameFpsDetection(*state);
 #endif
-    const bool directRequest =
-        capture40 ||
-        (fps == 30 && SendMessageW(state->unlistedFpsCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    const bool vsrLimited=SettingsVsrLimitsCaptureRate(*state);
+    const bool cappedAuto=vsrLimited && fps==llcv::settings::kVsrAutoCaptureRate;
+    const bool directRequest = llcv::settings::ForcedCaptureRate(fps)!=0;
+    if (!directRequest && vsrLimited && !cappedAuto && !VsrCaptureRateSupported(fps))
+        return false;
     return std::any_of(state->pixelFormats.begin(), state->pixelFormats.end(),
         [=](const PixelFormatSupport& mode) {
             const bool matchesFormat = format == VideoPixelFormat::Auto
                 ? IsAutoSelectableVideoFormat(mode.format) : mode.format == format;
             return matchesFormat && mode.selectedFps > 0 &&
-                (directRequest || fps == 0 || mode.selectedFps == fps);
+                (directRequest || (cappedAuto ? VsrCaptureRateSupported(mode.selectedFps)
+                                            : fps == 0 || mode.selectedFps == fps));
         });
 }
 
@@ -8544,13 +8504,30 @@ static void UpdateExclusiveVerificationUi(SettingsDialogState* state) {
         // Shared/ASIO must not be blocked by a diagnostic scan that is only
         // relevant to Exclusive. Its results can arrive after a mode change.
         EnableWindow(state->startButton, SettingsCanStart(state));
+        SetSettingsText(state->startAudioWarning, L"");
+        llcv::settings_ui::RefreshStartAudioWarningVisibility(state);
         return;
     }
     const bool verified = HasExclusiveVerificationForSelection(state);
     EnableWindow(state->startButton, SettingsCanStart(state));
+    const auto* selectedResult = FindExclusiveVerification(
+        state, EffectiveSelectedAudioEndpointId(state));
+    std::wstring warning;
+    if (!verified) {
+        const int minimum = ExclusiveVerifiedBufferForSelection(state);
+        if (running)
+            warning = state->english ? L"Checking exclusive audio…" : L"독점 오디오 검사 중…";
+        else if (IsExclusiveLowLatencyBuffer(minimum) && state->selectedBufferMs < minimum)
+            warning = (state->english ? L"Audio buffer: min. " : L"오디오 버퍼: 최소 ") +
+                std::to_wstring(minimum) + L" ms";
+        else if (selectedResult && selectedResult->state == ExclusiveEndpointState::Unsupported)
+            warning = state->english ? L"Exclusive audio unsupported" : L"독점 오디오 미지원";
+        else
+            warning = state->english ? L"Check exclusive audio" : L"독점 오디오 검사 필요";
+    }
+    SetSettingsText(state->startAudioWarning, warning.c_str());
+    llcv::settings_ui::RefreshStartAudioWarningVisibility(state);
     if (state->audioStatus) {
-        const auto* selectedResult = FindExclusiveVerification(
-            state, EffectiveSelectedAudioEndpointId(state));
         // Show the active all-device scan first. A provisional failure for
         // the selected endpoint must not look like the final UI state while
         // other endpoints are still being checked.
@@ -8852,44 +8829,42 @@ static void UpdateVideoCapabilityStatus(SettingsDialogState* state) {
     const bool supported = !state->videoModesPending && !state->pixelFormats.empty();
     const bool audioOnly = state->audioOnlyCheck &&
         SendMessageW(state->audioOnlyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool incompatibleOutput = !audioOnly && !SettingsPresentationSupportsSelectedFormat(*state);
+    state->captureSelectionBlocked = incompatibleOutput ||
+        (supported && !audioOnly && !SettingsVideoSelectionAvailable(state));
     if (state->pixelFormatCombo) {
         EnableWindow(state->pixelFormatCombo, supported ? TRUE : FALSE);
     }
-    if (state->frameRateCombo) {
-        EnableWindow(state->frameRateCombo, supported &&
-            SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) != BST_CHECKED);
-    }
-    if (state->capture40Check) EnableWindow(state->capture40Check, supported);
-    if (state->unlistedFpsCheck) EnableWindow(state->unlistedFpsCheck, supported &&
-        SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) != BST_CHECKED);
+    if (state->frameRateCombo) EnableWindow(state->frameRateCombo, supported);
     if (state->startButton) {
         EnableWindow(state->startButton, SettingsCanStart(state));
     }
     if (!state->videoCapabilityStatus) return;
     const auto selectedFormat = SelectedPixelFormat(state);
     bool hasSelectedMode = false;
-    bool hasListed30 = false;
     for (const auto& mode : state->pixelFormats) {
         if (selectedFormat == VideoPixelFormat::Auto
             ? !IsAutoSelectableVideoFormat(mode.format) : mode.format != selectedFormat)
             continue;
         hasSelectedMode = true;
-        hasListed30 |= mode.selectedFps == 30;
     }
-    const bool showDirectRequest = supported && !audioOnly && hasSelectedMode && !hasListed30 &&
-        SendMessageW(state->unlistedFpsCheck, BM_GETCHECK, 0, 0) == BST_CHECKED &&
-        SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) != BST_CHECKED;
-    llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, showDirectRequest
-        ? (IsEnglishUi() ? L"Direct request: 30 fps" : L"직접 요청: 30 fps") : L"");
-    if (supported && !audioOnly && SettingsVsrLimitsCaptureRate(*state) &&
+    llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus,L"");
+    const bool rifeInput=
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-        !llcv::settings_ui::SettingsRifeCaptureOverride(*state) &&
+        llcv::settings_ui::SettingsRifeCaptureOverride(*state);
+#else
+        false;
 #endif
-        SendMessageW(state->capture40Check,BM_GETCHECK,0,0)!=BST_CHECKED) {
+    if (supported && !audioOnly && !rifeInput && SettingsVsrLimitsCaptureRate(*state)) {
         const int storedRate=state->vsrFrameRateDraft.value_or(g_settings.vsrCaptureFrameRate);
         const int shownRate=SelectedCaptureFrameRate(state);
-        if (VsrSettingsFrameRateAllowed(storedRate) && VsrSettingsFrameRateAllowed(shownRate) &&
-            storedRate!=shownRate) {
+        if (storedRate==llcv::settings::kVsrAutoContentRate && VsrCaptureRateSupported(shownRate)) {
+            wchar_t info[128]{};
+            swprintf_s(info,IsEnglishUi() ? L"VSR: Auto-detect FPS unavailable · fixed %d fps"
+                                          : L"VSR: FPS 자동 인식 미지원 · 이번 재생 %dfps 고정",shownRate);
+            llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus,info);
+        } else if (VsrCaptureRateSupported(storedRate) && VsrCaptureRateSupported(shownRate) &&
+                   storedRate!=shownRate) {
             wchar_t info[128]{};
             swprintf_s(info,IsEnglishUi() ? L"VSR: %d fps unavailable · using %d fps"
                                           : L"VSR: %dfps 미지원 · 이번 재생 %dfps",storedRate,shownRate);
@@ -8897,29 +8872,28 @@ static void UpdateVideoCapabilityStatus(SettingsDialogState* state) {
         }
     }
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-    if(supported&&!audioOnly&&
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
-        !llcv::settings_ui::SettingsRifeCaptureOverride(*state)&&
-#endif
-        SelectedCaptureFrameRate(state)==kDetectGameFpsChoice&&
-        SendMessageW(state->capture40Check,BM_GETCHECK,0,0)!=BST_CHECKED) {
-        if(const int fps=AutoFpsCaptureRate(*state)) {
-            wchar_t info[96]{};
-            wcscpy_s(info,IsEnglishUi()?L"Checks 120 Hz, then uses 60 Hz for detected 30/60 fps"
-                                      :L"120Hz 확인 후 30·60fps 원본은 60Hz로 캡처");
-            llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus,info);
+    if(supported&&!audioOnly&&!rifeInput&&SelectedCaptureFrameRate(state)==kDetectGameFpsChoice) {
+        if(CanSelectGameFpsDetection(*state)) {
+            const bool vsr=SettingsVsrLimitsCaptureRate(*state);
+            llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus,vsr
+                ? (IsEnglishUi()?L"VSR: fixed 60 Hz capture · detects original 30/60 fps"
+                                :L"VSR: 60Hz 캡처 고정 · 원본 30·60fps 인식")
+                : (IsEnglishUi()?L"Checks 120 Hz, then uses 60 Hz for detected 30/60 fps"
+                                :L"120Hz 확인 후 30·60fps 원본은 60Hz로 캡처"));
         }
     }
 #endif
-    if (supported && !audioOnly && !SettingsVideoSelectionAvailable(state)) {
+    if (incompatibleOutput) {
+        llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, IsEnglishUi()
+            ? L"No P010 HDR10 in Compatibility"
+            : L"호환성 출력: P010 HDR10 불가");
+    } else if (state->captureSelectionBlocked) {
         llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, hasSelectedMode
-            ? (SettingsVsrLimitsCaptureRate(*state) && !VsrSettingsFrameRateAllowed(SelectedCaptureFrameRate(state))
-                ? (IsEnglishUi() ? L"VSR needs a capture rate of 60 fps or lower"
-                                 : L"VSR 사용 시 60fps 이하 캡처 모드 필요")
-                : (IsEnglishUi() ? L"Selected FPS unavailable: select another rate"
-                                 : L"선택한 FPS 미지원 · 다른 FPS 선택"))
-            : (IsEnglishUi() ? L"Selected format unavailable: select another format"
-                             : L"선택한 포맷 미지원 · 다른 포맷 선택"));
+            ? (SettingsVsrLimitsCaptureRate(*state) &&
+                !llcv::settings::VsrCaptureRatePreferenceValid(SelectedCaptureFrameRate(state))
+                ? (IsEnglishUi() ? L"VSR: 60 fps max" : L"VSR: 60fps 이하만 지원")
+                : (IsEnglishUi() ? L"Unsupported FPS" : L"선택한 FPS 미지원"))
+            : (IsEnglishUi() ? L"Unsupported format" : L"선택한 포맷 미지원"));
     }
 
     std::wstring message;
@@ -8986,56 +8960,48 @@ static void UpdateVideoCapabilityStatus(SettingsDialogState* state) {
 
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
 static void PopulateRifeCaptureFrameRates(SettingsDialogState* state) {
+    if (std::exchange(state->rifeFrameRateBeforeDropdown, std::nullopt))
+        SendMessageW(state->rifeCaptureFps, CB_SHOWDROPDOWN, FALSE, 0);
     if (!llcv::settings_ui::SettingsRifeCaptureOverride(*state)) return;
     const auto format = SelectedPixelFormat(state);
-    std::vector<int> rates;
-    for (const auto& mode : state->pixelFormats) {
-        if (format == VideoPixelFormat::Auto
-            ? IsAutoSelectableVideoFormat(mode.format) : mode.format == format)
-            rates.push_back(mode.selectedFps);
-    }
-    const bool capture40 = SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    if (!rates.empty()) {
-        if (capture40) rates.push_back(40);
-        if (SendMessageW(state->unlistedFpsCheck, BM_GETCHECK, 0, 0) == BST_CHECKED) rates.push_back(30);
-    }
-    const int rate = state->rifeCaptureFrameRate == llcv::interpolation::kRifeAutoContentRate
-        ? state->rifeCaptureFrameRate : llcv::interpolation::RifeCaptureRate(state->rifeCaptureFrameRate,
-            SelectedCaptureFrameRate(state), capture40);
+    const auto rates = RatesForFormat(*state,format);
+    // Temporary FHD capture does not save the hidden ordinary/VSR picker.
+    // Inherit the same original rate that RequestedVideoFrameRate will use.
+    const int rate = llcv::interpolation::RifeCaptureChoice(g_settings,state->rifeCaptureFrameRate);
     llcv::settings_ui::PopulateRifeCaptureRatePicker(state->rifeCaptureFps, state->english, rate, rates,
-        format!=VideoPixelFormat::P010 && format!=VideoPixelFormat::Mjpeg);
+        llcv::video::DetectableFormat(format));
 }
 #endif
 
 static void PopulateFrameRateCombo(SettingsDialogState* state) {
     if (!state || !state->frameRateCombo) return;
-    int desiredFrameRate = g_settings.videoFrameRate;
-#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-    if(g_settings.detectGameFrameRate)desiredFrameRate=kDetectGameFpsChoice;
-#endif
-    const LRESULT oldIndex = SendMessageW(
-        state->frameRateCombo, CB_GETCURSEL, 0, 0);
-    if (oldIndex >= 0) {
-        const LRESULT oldValue = SendMessageW(
-            state->frameRateCombo, CB_GETITEMDATA,
-            static_cast<WPARAM>(oldIndex), 0);
-        if (oldValue != CB_ERR) desiredFrameRate = static_cast<int>(oldValue);
+    int desiredFrameRate = OrdinaryCaptureRateChoice(g_settings);
+    if (const auto beforeDropdown=std::exchange(state->frameRateBeforeDropdown,std::nullopt)) {
+        // A device/format refresh can rebuild the list while it is open.
+        // Discard its preview without carrying a row index into the new list.
+        desiredFrameRate=*beforeDropdown;
+        SendMessageW(state->frameRateCombo,CB_SHOWDROPDOWN,FALSE,0);
+    } else {
+        const LRESULT oldIndex = SendMessageW(state->frameRateCombo,CB_GETCURSEL,0,0);
+        if (oldIndex >= 0) {
+            const LRESULT oldValue = SendMessageW(state->frameRateCombo,CB_GETITEMDATA,oldIndex,0);
+            if (oldValue != CB_ERR) desiredFrameRate = static_cast<int>(oldValue);
+        }
     }
     const bool vsrLimited = SettingsVsrLimitsCaptureRate(*state);
     if (vsrLimited) {
         if (!state->frameRateBeforeVsrLimit) state->frameRateBeforeVsrLimit=desiredFrameRate;
         desiredFrameRate=state->vsrFrameRateDraft.value_or(g_settings.vsrCaptureFrameRate);
-        if (!VsrSettingsFrameRateAllowed(desiredFrameRate) &&
-            VsrSettingsFrameRateAllowed(*state->frameRateBeforeVsrLimit))
-            desiredFrameRate=*state->frameRateBeforeVsrLimit;
+        if (!llcv::settings::VsrCaptureRatePreferenceValid(desiredFrameRate)) {
+            const int ordinaryRate=*state->frameRateBeforeVsrLimit;
+            if (ordinaryRate==0) desiredFrameRate=llcv::settings::kVsrAutoCaptureRate;
+            else if (VsrCaptureRateSupported(ordinaryRate) || llcv::settings::ForcedCaptureRate(ordinaryRate))
+                desiredFrameRate=ordinaryRate;
+        }
     } else if (state->frameRateBeforeVsrLimit) {
         desiredFrameRate=*state->frameRateBeforeVsrLimit;
         state->frameRateBeforeVsrLimit.reset();
     }
-#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-    state->vsrKeepsContentDetection=vsrLimited &&
-        state->frameRateBeforeVsrLimit==kDetectGameFpsChoice && AutoFpsCaptureRate(*state)!=0;
-#endif
     SendMessageW(state->frameRateCombo, CB_RESETCONTENT, 0, 0);
     if (state->pixelFormats.empty()) {
         const LRESULT noModeIndex = SendMessageW(
@@ -9051,76 +9017,14 @@ static void PopulateFrameRateCombo(SettingsDialogState* state) {
 #endif
         return;
     }
-    LRESULT selectedIndex = CB_ERR;
-    if (!vsrLimited) {
-        const LRESULT autoIndex = SendMessageW(
-            state->frameRateCombo, CB_ADDSTRING, 0,
-            reinterpret_cast<LPARAM>(IsEnglishUi() ? L"Auto (recommended)" : L"자동 (권장)"));
-        SendMessageW(state->frameRateCombo, CB_SETITEMDATA,
-                     static_cast<WPARAM>(autoIndex), 0);
-        if (desiredFrameRate == 0) selectedIndex=autoIndex;
-    }
+    using llcv::settings_ui::RateProfile;
+    bool detectAvailable = false;
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-    const bool detectAvailable=CanSelectGameFpsDetection(*state);
-    if(!vsrLimited && (detectAvailable||desiredFrameRate==kDetectGameFpsChoice)){
-        const auto* label=detectAvailable?(IsEnglishUi()?L"Auto-detect FPS":L"FPS 자동 인식"):
-            (IsEnglishUi()?L"Auto-detect FPS (unavailable)":L"FPS 자동 인식 (지원 안 됨)");
-        const auto index=SendMessageW(state->frameRateCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
-        if(index>=0){
-            SendMessageW(state->frameRateCombo,CB_SETITEMDATA,index,kDetectGameFpsChoice);
-            if(desiredFrameRate==kDetectGameFpsChoice)selectedIndex=index;
-        }
-    }
+    detectAvailable = CanSelectGameFpsDetection(*state);
 #endif
-    const VideoPixelFormat selectedFormat = SelectedPixelFormat(state);
-    std::vector<int> frameRates;
-    bool matchingMode = false;
-    for (const auto& support : state->pixelFormats) {
-        if (selectedFormat == VideoPixelFormat::Auto) {
-            if (!IsAutoSelectableVideoFormat(support.format)) continue;
-        } else if (support.format != selectedFormat) {
-            continue;
-        }
-        if (support.selectedFps <= 0) continue;
-        matchingMode=true;
-        if (!vsrLimited || VsrSettingsFrameRateAllowed(support.selectedFps))
-            frameRates.push_back(support.selectedFps);
-    }
-    // Explicit request only. Keep detected capabilities truthful and leave
-    // automatic selection untouched, even when the driver omits 30 fps.
-    if (matchingMode &&
-        SendMessageW(state->unlistedFpsCheck, BM_GETCHECK, 0, 0) == BST_CHECKED)
-        frameRates.push_back(30);
-    std::sort(frameRates.begin(), frameRates.end(), std::greater<int>());
-    frameRates.erase(std::unique(frameRates.begin(), frameRates.end()),
-                     frameRates.end());
-    if (vsrLimited &&
-        std::find(frameRates.begin(),frameRates.end(),desiredFrameRate)==frameRates.end())
-        desiredFrameRate=frameRates.empty() ? 0 : frameRates.front();
-    for (const int fps : frameRates) {
-        wchar_t label[64]{};
-        swprintf_s(label, L"%d fps", fps);
-        const LRESULT index = SendMessageW(
-            state->frameRateCombo, CB_ADDSTRING, 0,
-            reinterpret_cast<LPARAM>(label));
-        SendMessageW(state->frameRateCombo, CB_SETITEMDATA,
-                     static_cast<WPARAM>(index), fps);
-        if (fps == desiredFrameRate) selectedIndex = index;
-    }
-    // A refresh or mode change must never turn an explicit FPS into Auto.
-    // Preserve the choice visibly; Start stays disabled until it is available
-    // again or the user deliberately selects another rate.
-    if (selectedIndex == CB_ERR) {
-        wchar_t label[96]{};
-        if (vsrLimited && desiredFrameRate==0)
-            wcscpy_s(label,IsEnglishUi()?L"No mode at 60 fps or lower":L"60fps 이하 지원 모드 없음");
-        else
-            swprintf_s(label, IsEnglishUi() ? L"%d fps (unavailable)" : L"%d fps (지원 안 됨)", desiredFrameRate);
-        selectedIndex = SendMessageW(state->frameRateCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
-        SendMessageW(state->frameRateCombo, CB_SETITEMDATA, selectedIndex, desiredFrameRate);
-    }
-    SendMessageW(state->frameRateCombo, CB_SETCURSEL,
-                 static_cast<WPARAM>(selectedIndex), 0);
+    const auto rates = RatesForFormat(*state, SelectedPixelFormat(state));
+    llcv::settings_ui::PopulateCaptureRatePicker(state->frameRateCombo, IsEnglishUi(),
+        vsrLimited ? RateProfile::Vsr : RateProfile::Ordinary, desiredFrameRate, rates, detectAvailable);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
     PopulateRifeCaptureFrameRates(state);
 #endif
@@ -9350,18 +9254,6 @@ static void FinishSettingsDialog(HWND hwnd, SettingsDialogState* state, bool acc
             state->audioCombo, CB_GETCURSEL, 0, 0);
         const LRESULT presentationIndex = SendMessageW(
             state->presentationCombo, CB_GETCURSEL, 0, 0);
-        if (!llcv::presentation::SupportsCapture(
-                llcv::presentation_ui::ModeFromSelection(static_cast<int>(presentationIndex)),
-                SelectedPixelFormat(state),
-                SendMessageW(state->audioOnlyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED)) {
-            MessageBoxW(hwnd, IsEnglishUi()
-                ? L"HDR10 cannot use compatibility output. Select Immediate or VSync, "
-                  L"or use an SDR capture format for this comparison."
-                : L"HDR10은 호환성 출력과 함께 사용할 수 없습니다. 저지연 또는 VSync를 "
-                  L"선택하거나, SDR 캡처 포맷으로 비교해 주세요.",
-                L"LLCV", MB_OK | MB_ICONINFORMATION);
-            return;
-        }
         const LRESULT scalingIndex = SendMessageW(
             state->scalingCombo, CB_GETCURSEL, 0, 0);
         const LRESULT fullscreenCursorIndex = SendMessageW(
@@ -9499,10 +9391,6 @@ static void FinishSettingsDialog(HWND hwnd, SettingsDialogState* state, bool acc
             state->saveLogCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
         g_settings.screenshotClipboard = SendMessageW(
             state->screenshotClipboardCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        g_settings.capture40Fps = SendMessageW(
-            state->capture40Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        g_settings.allowUnlistedFps = SendMessageW(
-            state->unlistedFpsCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
         const LRESULT upscaler=SendMessageW(state->upscalerCombo,CB_GETCURSEL,0,0);
         g_settings.vsrEnabled = upscaler==2;
         g_settings.cmaaNisEnabled = upscaler==1;
@@ -9602,6 +9490,10 @@ static void FinishSettingsDialog(HWND hwnd, SettingsDialogState* state, bool acc
         g_settings.interpolationMethod=state->interpolationMethod;
         g_settings.rifeHudMode=state->rifeHudMode;
         g_settings.rifeCaptureFrameRate=state->rifeCaptureFrameRate;
+        if (const int forced=llcv::settings::ForcedCaptureRate(state->rifeCaptureFrameRate);
+            forced && llcv::settings_ui::SettingsRifeCaptureOverride(*state) &&
+            !state->rifeFrameRateBeforeDropdown && SelectedComboItemValue(state->rifeCaptureFps)==forced)
+            g_settings.rifeCaptureFrameRate=forced;
         g_settings.vfgEnabled=state->interpolationEnabled;
         if(state->vfgCheckboxEdited)g_settings.vfgPlaybackEnabled=state->interpolationEnabled;
         g_settings.vfgLowQuality=state->interpolationVfgLow;
@@ -9725,6 +9617,7 @@ static llcv::vsr::AdapterProbe ProbePlaybackChoice(IDXGIAdapter1* selected, HMON
 }
 
 static void RefreshPlaybackGpuChoice(SettingsDialogState* state) {
+    if (!state || !state->playbackGpuCombo) return;
     const auto row = SendMessageW(state->playbackGpuCombo, CB_GETCURSEL, 0, 0);
     if (row == CB_ERR) return;
     const auto data = SendMessageW(state->playbackGpuCombo, CB_GETITEMDATA, row, 0);
@@ -9747,6 +9640,12 @@ static void RefreshPlaybackGpuChoice(SettingsDialogState* state) {
 }
 #endif
 
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+static constexpr WORD kInterpolationSelection = CBN_SELENDOK;
+#else
+static constexpr WORD kInterpolationSelection = CBN_SELCHANGE;
+#endif
+
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
                                          WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<SettingsDialogState*>(
@@ -9758,16 +9657,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
     }
 
-    const bool frameOptionsWereOpen = state && state->frameOptionsOpen;
-    const bool frameOptionsHandled = llcv::settings_ui::HandleFrameOptionsMessage(state, hwnd, msg, wParam, lParam);
-    if (state && frameOptionsWereOpen != state->frameOptionsOpen) {
-        // The flyout reuses controls over the format/color rows. Hide the old
-        // fields and enable/show the new ones as one redraw transaction so a
-        // help button cannot briefly paint disabled or behind an old field.
-        llcv::settings_ui::SettingsVisualUpdate visualUpdate(hwnd);
-        UpdateAdvancedControlVisibility(state);
-    }
-    if (frameOptionsHandled) return 0;
     LRESULT themedResult = 0;
     if (state && state->theme.HandleMessage(msg, wParam, lParam, themedResult)) {
         return themedResult;
@@ -10117,36 +10006,55 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
         return 0;
 #endif
     case WM_COMMAND:
-#ifdef LLCV_INTERPOLATION_RELEASE
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+        // These three pickers keep their own drafts. Only an accepted row may
+        // change a draft or trigger a new capture-mode probe.
+        if (state && HIWORD(wParam)==CBN_CLOSEUP) {
+            const auto id=LOWORD(wParam);
+            if (id==llcv::rife_test::ProviderCommand || id==llcv::rife_test::AutoUiCommand ||
+                id==llcv::rife_test::ScaleCommand) {
+                llcv::settings_ui::UpdateInterpolationAvailability(state);
+                return 0;
+            }
+        }
+#endif
         if (state && HIWORD(wParam) == CBN_SELCHANGE &&
-            (LOWORD(wParam) == llcv::settings_ui::control_id::IDC_SETTINGS_PLAYBACK_GPU ||
-             LOWORD(wParam) == llcv::settings_ui::control_id::IDC_SETTINGS_DISPLAY_MONITOR ||
-             LOWORD(wParam) == llcv::settings_ui::control_id::IDC_SETTINGS_PRESENTATION)) {
+            (LOWORD(wParam) == IDC_SETTINGS_PRESENTATION
+#ifdef LLCV_INTERPOLATION_RELEASE
+             || LOWORD(wParam) == IDC_SETTINGS_PLAYBACK_GPU || LOWORD(wParam) == IDC_SETTINGS_DISPLAY_MONITOR
+#endif
+            )) {
             llcv::settings_ui::SettingsVisualUpdate visualUpdate(hwnd);
-            const bool hadVsrLimit=SettingsVsrLimitsCaptureRate(*state);
+#ifdef LLCV_INTERPOLATION_RELEASE
             RefreshPlaybackGpuChoice(state);
+#endif
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
             PopulatePixelFormatCombo(state);
 #endif
-            if (hadVsrLimit!=SettingsVsrLimitsCaptureRate(*state)) PopulateFrameRateCombo(state);
             UpdateVideoCapabilityStatus(state);
             UpdateAdvancedControlVisibility(state);
-            if (LOWORD(wParam) == llcv::settings_ui::control_id::IDC_SETTINGS_PLAYBACK_GPU) return 0;
+            if (LOWORD(wParam) == IDC_SETTINGS_PRESENTATION) return 0;
+#ifdef LLCV_INTERPOLATION_RELEASE
+            if (LOWORD(wParam) == IDC_SETTINGS_PLAYBACK_GPU) return 0;
+#endif
         }
+#ifdef LLCV_INTERPOLATION_RELEASE
         if (state && LOWORD(wParam) == llcv::settings_ui::control_id::IDC_SETTINGS_VFG_DOWNLOAD && HIWORD(wParam) == BN_CLICKED) {
             if (state->activeTab != SettingsTab::Interpolation) return 0;
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
             if(state->interpolationMethod==llcv::settings::InterpolationMethod::RifeVulkan)return 0;
 #endif
             if (state->ShowVfgGpuSwitch()) {
-                if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open",
-                        L"ms-settings:display-advancedgraphics", nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
-                    MessageBoxW(hwnd, state->english
-                        ? L"Open Windows Settings → System → Display → Graphics. Add LowLatencyCaptureViewer.exe, select the NVIDIA GPU, and restart LLCV."
-                        : L"Windows 설정 → 시스템 → 디스플레이 → 그래픽을 엽니다. LowLatencyCaptureViewer.exe를 추가해 NVIDIA GPU를 선택한 뒤 LLCV를 다시 실행합니다.",
-                        state->english ? L"Windows graphics settings" : L"Windows 그래픽 설정",
-                        MB_OK | MB_ICONINFORMATION);
-                }
+                const auto mode = llcv::presentation_ui::ModeFromSelection(
+                    static_cast<int>(SendMessageW(state->presentationCombo, CB_GETCURSEL, 0, 0)));
+                const HWND target = llcv::presentation::IsExclusive(mode)
+                    ? state->displayMonitorCombo : state->playbackGpuCombo;
+                if (llcv::settings_ui::SettingsCompactLayout(state)) state->compactReveal = target;
+                SendMessageW(state->tabControl, LB_SETCURSEL,
+                    llcv::settings_ui::SettingsNavigationIndex(SettingsTab::VideoWindow), 0);
+                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_TAB, LBN_SELCHANGE),
+                             reinterpret_cast<LPARAM>(state->tabControl));
+                if (target && IsWindowEnabled(target)) SetFocus(target);
                 return 0;
             }
             using namespace llcv::vfg_runtime;
@@ -10172,7 +10080,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
         }
 #endif
 #ifdef LLCV_RIFE_AUTO_UI_TEST
-        if(state&&LOWORD(wParam)==llcv::rife_test::AutoUiCommand&&HIWORD(wParam)==CBN_SELCHANGE){
+        if(state&&LOWORD(wParam)==llcv::rife_test::AutoUiCommand&&HIWORD(wParam)==kInterpolationSelection){
             const auto index=SendMessageW(state->rifeAutoUiCombo,CB_GETCURSEL,0,0);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
             if(index>=0&&index<=2)state->rifeHudMode=static_cast<int>(index);
@@ -10190,13 +10098,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
 #endif
 #ifdef LLCV_RIFE_TEST
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-        if(state&&LOWORD(wParam)==llcv::rife_test::ProviderCommand&&HIWORD(wParam)==CBN_SELCHANGE){
+        if(state&&LOWORD(wParam)==llcv::rife_test::ProviderCommand&&HIWORD(wParam)==kInterpolationSelection){
             using Method=llcv::settings::InterpolationMethod;
             const auto index=SendMessageW(state->interpolationProviderCombo,CB_GETCURSEL,0,0);
             if(index!=0 && index!=1) return 0;
             state->interpolationMethod=index==0?Method::RifeVulkan:Method::NvidiaVfg;
             llcv::settings_ui::SettingsVisualUpdate visualUpdate(hwnd);
             PopulatePixelFormatCombo(state);
+            UpdateVideoCapabilityStatus(state);
             UpdateAdvancedControlVisibility(state);
             return 0;
         }
@@ -10213,6 +10122,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
             state->interpolationEnabled=SendMessageW(state->rifeHalfCheck,BM_GETCHECK,0,0)==BST_CHECKED;
             PopulatePixelFormatCombo(state);
+            UpdateVideoCapabilityStatus(state);
             UpdateAdvancedControlVisibility(state);
             return 0;
 #else
@@ -10226,7 +10136,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
             return 0;
 #endif
         }
-        if(state&&LOWORD(wParam)==llcv::rife_test::ScaleCommand&&HIWORD(wParam)==CBN_SELCHANGE){
+        if(state&&LOWORD(wParam)==llcv::rife_test::ScaleCommand&&HIWORD(wParam)==kInterpolationSelection){
             const auto index=SendMessageW(state->rifeScaleCombo,CB_GETCURSEL,0,0);
             if(index==CB_ERR) return 0;
             const auto scale=static_cast<llcv::rife_test::Scale>(SendMessageW(state->rifeScaleCombo,CB_GETITEMDATA,index,0));
@@ -10581,8 +10491,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
-        if (LOWORD(wParam) == IDC_SETTINGS_SDR_RANGE && HIWORD(wParam) == CBN_SELCHANGE) {
-            llcv::settings_ui::ApplySdrRangeSelection(state);
+        if (state && LOWORD(wParam) == IDC_SETTINGS_SDR_RANGE) {
+            if (HandleDraftComboEdit(state->sdrRangeCombo, HIWORD(wParam),
+                                     state->sdrRangeBeforeDropdown) == ComboEdit::Confirmed)
+                llcv::settings_ui::ApplySdrRangeSelection(state);
             return 0;
         }
         if (LOWORD(wParam) == IDC_SETTINGS_PRESENTATION_HELP &&
@@ -10593,41 +10505,36 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
                 UI_TEXT(L"화면 표시 방식"), MB_OK | MB_ICONINFORMATION);
             return 0;
         }
-        if (LOWORD(wParam) == IDC_SETTINGS_UNLISTED_FPS && HIWORD(wParam) == BN_CLICKED) {
-            PopulateFrameRateCombo(state);
-            UpdateVideoCapabilityStatus(state);
-            UpdateAdvancedControlVisibility(state);
-            return 0;
-        }
-        if (LOWORD(wParam) == IDC_SETTINGS_FRAME_RATE && HIWORD(wParam) == CBN_SELCHANGE) {
-            if (state && SettingsVsrLimitsCaptureRate(*state) &&
-                VsrSettingsFrameRateAllowed(SelectedCaptureFrameRate(state)))
-                state->vsrFrameRateDraft=SelectedCaptureFrameRate(state);
+        if (state && LOWORD(wParam) == IDC_SETTINGS_FRAME_RATE) {
+            const auto edit = HandleDraftComboEdit(state->frameRateCombo, HIWORD(wParam),
+                                                   state->frameRateBeforeDropdown);
+            if (edit == ComboEdit::Ignore) return 0;
+            if (edit == ComboEdit::Confirmed) {
+                const int chosen=SelectedComboItemValue(state->frameRateCombo);
+                // Confirming the visible fallback is an explicit preference,
+                // even when the combo's selected row did not change.
+                if (SettingsVsrLimitsCaptureRate(*state) &&
+                    llcv::settings::VsrCaptureRatePreferenceValid(chosen))
+                    state->vsrFrameRateDraft=chosen;
+            }
             UpdateVideoCapabilityStatus(state);
             UpdateAdvancedControlVisibility(state);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-        if (state && LOWORD(wParam) == IDC_SETTINGS_RIFE_CAPTURE_FPS && HIWORD(wParam) == CBN_SELCHANGE) {
-            if (llcv::settings_ui::SettingsRifeCaptureOverride(*state)) {
-                const auto row = SendMessageW(state->rifeCaptureFps, CB_GETCURSEL, 0, 0);
-                if (row >= 0) {
-                    const auto rate = SendMessageW(state->rifeCaptureFps, CB_GETITEMDATA, row, 0);
-                    if (llcv::interpolation::RifeCaptureRatePreferenceValid(static_cast<int>(rate)))
-                        state->rifeCaptureFrameRate = static_cast<int>(rate);
-                }
+        if (state && LOWORD(wParam) == IDC_SETTINGS_RIFE_CAPTURE_FPS) {
+            const auto edit = HandleDraftComboEdit(state->rifeCaptureFps, HIWORD(wParam),
+                                                   state->rifeFrameRateBeforeDropdown);
+            if (edit == ComboEdit::Confirmed && llcv::settings_ui::SettingsRifeCaptureOverride(*state)) {
+                const int rate = SelectedComboItemValue(state->rifeCaptureFps);
+                if (llcv::interpolation::RifeCaptureRatePreferenceValid(rate))
+                    state->rifeCaptureFrameRate = rate;
             }
             return 0;
         }
 #endif
-        if (LOWORD(wParam) == IDC_SETTINGS_CAPTURE_40 && HIWORD(wParam) == BN_CLICKED) {
-            UpdateVideoCapabilityStatus(state);
-            UpdateAdvancedControlVisibility(state);
-            return 0;
-        }
-        if ((LOWORD(wParam) == IDC_SETTINGS_CAPTURE_40_HELP ||
-             LOWORD(wParam) == IDC_SETTINGS_LS_GUIDE) && HIWORD(wParam) == BN_CLICKED) {
+        if (LOWORD(wParam) == IDC_SETTINGS_LS_GUIDE && HIWORD(wParam) == BN_CLICKED) {
             MessageBoxW(hwnd, SettingsHelpText(SettingsHelpTopic::Capture40,state).c_str(),
                 IsEnglishUi() ? L"40 fps capture guide" : L"40fps 캡처 안내", MB_OK | MB_ICONINFORMATION);
             return 0;
@@ -11591,8 +11498,16 @@ static LRESULT CALLBACK VideoHostSubclassProc(
 }
 
 static void ToggleFullscreen(HWND hwnd, bool automaticStartup = false,
-                             bool updateOutput = true) {
+                             bool updateOutput = true, bool exclusiveReleased = false) {
     if (g_settings.audioOnly) return;
+    if (!exclusiveReleased && g_fullscreen.load(std::memory_order_acquire)) {
+        if (g_presentationUiPending == DeferredPresentationUi::ExitFullscreen) {
+            // Two toggles before DXGI releases the window leave it fullscreen.
+            CancelPendingWindowPlacement();
+            return;
+        }
+        if (DeferPresentationUi(DeferredPresentationUi::ExitFullscreen)) return;
+    }
     BeginOutputTransition();
     g_fullscreenSourceSize.store(false, std::memory_order_release);
     if (!g_fullscreen.load(std::memory_order_acquire)) {
@@ -11655,7 +11570,7 @@ static void ShowTransientHud(TransientHudContent content) {
     g_overlayGeneration.fetch_add(1, std::memory_order_relaxed);
 }
 
-static void RestoreOneToOneWindow(HWND hwnd) {
+static void RestoreOneToOneWindow(HWND hwnd, bool exclusiveReleased = false) {
     if (!hwnd) return;
     const auto& video = CurrentCapturePreset();
     const HMONITOR monitor =
@@ -11666,7 +11581,7 @@ static void RestoreOneToOneWindow(HWND hwnd) {
     const bool fullscreen =
         g_fullscreen.load(std::memory_order_acquire);
     const DWORD windowedStyle = static_cast<DWORD>(
-        fullscreen ? g_prevStyle : GetWindowLongPtrW(hwnd, GWL_STYLE));
+        fullscreen ? g_prevStyle : GetWindowLongPtrW(hwnd, GWL_STYLE)) & ~(WS_MAXIMIZE | WS_MINIMIZE);
     const DWORD exStyle =
         static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
     const UINT dpi = EffectiveMonitorDpi(monitor, hwnd);
@@ -11681,6 +11596,7 @@ static void RestoreOneToOneWindow(HWND hwnd) {
     // fullscreen case. Prefer true fullscreen even when a borderless window
     // would happen to fit an auto-hidden-taskbar work area.
     if (SelectedResolutionMatchesMonitor(monitor, true)) {
+        CancelPendingWindowPlacement();
         BeginOutputTransition();
         if (g_settings.relativeWindowSize) {
             g_settings.relativeWindowScalePpm =
@@ -11698,6 +11614,11 @@ static void RestoreOneToOneWindow(HWND hwnd) {
     }
 
     if (outer.cx <= workWidth && outer.cy <= workHeight) {
+        // On exclusive output, let the swap-chain owner go windowed before
+        // sizing the HWND; leaving exclusive can itself change its geometry.
+        if (!exclusiveReleased &&
+            (fullscreen || g_videoOutputState.load(std::memory_order_acquire).exclusive) &&
+            DeferPresentationUi(DeferredPresentationUi::OneToOne)) return;
         BeginOutputTransition();
         if (g_settings.relativeWindowSize) {
             // F5 establishes this monitor's 1:1 window as the new relative
@@ -11705,12 +11626,29 @@ static void RestoreOneToOneWindow(HWND hwnd) {
             g_settings.relativeWindowScalePpm =
                 RelativeScaleForMonitor(monitor, true);
         }
-        if (fullscreen) ToggleFullscreen(hwnd, false, false);
+        // Unlike F11, F5 does not restore the old placement (which may be
+        // maximized or on another monitor). Apply the target size directly.
+        if (IsZoomed(hwnd) || IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        if (fullscreen) {
+            EndFullscreenCursorTracking(hwnd);
+            g_fullscreen.store(false,std::memory_order_release);
+            g_fullscreenSourceSize.store(false,std::memory_order_release);
+            g_autoFullscreen=false;
+            SetWindowLongPtrW(hwnd,GWL_STYLE,windowedStyle);
+        }
         const int x = monitorInfo.rcWork.left + (workWidth - outer.cx) / 2;
         const int y = monitorInfo.rcWork.top + (workHeight - outer.cy) / 2;
-        SetWindowPos(hwnd, nullptr, x, y, outer.cx, outer.cy,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        const bool sized=SetWindowPos(hwnd,nullptr,x,y,outer.cx,outer.cy,
+            SWP_NOZORDER | SWP_NOACTIVATE | (fullscreen ? SWP_FRAMECHANGED : 0))!=FALSE;
+        if (fullscreen) {
+            ApplyViewerCorners(hwnd);
+            NotifyPresentationChange();
+        }
         EndOutputTransition(true);
+        if (!sized) {
+            ShowTransientHud(TransientHudContent::OneToOneUnavailable);
+            return;
+        }
         ShowTransientHud(TransientHudContent::OneToOne);
         fwprintf(stderr, L"[video] F5 restored 1:1 client: %d x %d.\n",
                  video.width, video.height);
@@ -11858,13 +11796,11 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
             ? queuedFrames : observedMinimumFrames;
     const UINT32 paddingFrames =
         g_audioWasapiPaddingFrames.load(std::memory_order_acquire);
-    const wchar_t* presentationText =
-        g_videoExclusiveActive.load(std::memory_order_acquire)
-            ? (IsEnglishUi() ? L"Exclusive fullscreen" : L"독점 전체화면")
-        : llcv::presentation::UsesVSync(g_settings.presentationMode)
-            ? L"VSync"
-            : g_videoTearing.load(std::memory_order_acquire)
-                  ? UI_TEXT(L"저지연") : L"Immediate";
+    const auto outputState = g_videoOutputState.load(std::memory_order_acquire);
+    const wchar_t* presentationText = llcv::presentation_ui::PlaybackModeLabel(
+        g_settings.presentationMode, outputState.exclusive, IsEnglishUi());
+    const wchar_t* tearingText = llcv::presentation_ui::PresentTearingSuffix(
+        outputState.tearing, IsEnglishUi());
     wchar_t latencyText[64]{};
     if (latencyUs >= 0) {
         swprintf_s(latencyText, L"%.2f ms", latencyUs / 1000.0);
@@ -12129,7 +12065,7 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
           L"Path          %s · %s\n"
           L"Input         %d x %d @ %d fps · %s %s %s\n"
           L"Video quality %s\n"
-          L"Display       %d x %d · %s · %s · %s\n"
+          L"Display       %d x %d · %s · %s · %s%s\n"
           L"Actual FPS    Input %.1f · Present %.1f%s%s\n"
           L"App latency   %s  (not total HDMI latency)\n"
           L"Frames        Input %llu · Output %llu · Replaced %llu\n"
@@ -12148,7 +12084,7 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
           L"경로          %s · %s\n"
           L"입력          %d x %d @ %d fps · %s %s %s\n"
           L"영상 품질     %s\n"
-          L"표시          %d x %d · %s · %s · %s\n"
+          L"표시          %d x %d · %s · %s · %s%s\n"
           L"실제 FPS      입력 %.1f · Present %.1f%s%s\n"
           L"앱 처리 지연  %s  (총 HDMI 지연 아님)\n"
           L"프레임        입력 %llu · 출력 %llu · 최신화 건너뜀 %llu\n"
@@ -12173,6 +12109,7 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
         scaleText,
         llcv::presentation::PathName(g_settings.presentationMode),
         presentationText,
+        tearingText,
         g_osdInputFps.load(std::memory_order_acquire),
         g_osdPresentFps.load(std::memory_order_acquire), changes, captureRateWarning, latencyText,
         static_cast<unsigned long long>(
@@ -12213,59 +12150,21 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
 }
 
 static void UpdateOsdRates() {
-    static llcv::diagnostics::CaptureFrameRateMonitor rateMonitor;
-    static uint64_t previousCaptured = 0;
-    static uint64_t previousPresented = 0;
-    static auto previousTime = std::chrono::steady_clock::now();
-    static bool trackingStarted = false;
-    const auto now = std::chrono::steady_clock::now();
-    const double seconds =
-        std::chrono::duration<double>(now - previousTime).count();
-    if (seconds <= 0.0) return;
-    const uint64_t captured =
-        g_videoCapturedFrames.load(std::memory_order_relaxed);
-    const uint64_t presented =
-        g_videoPresentedFrames.load(std::memory_order_relaxed);
-#ifdef LLCV_RIFE_TEST
-    static uint64_t previousGenerated = 0;
-    const auto generated = llcv::rife_test::generated.load(std::memory_order_relaxed);
-    g_osdGeneratedPresent.store(trackingStarted && OsdTrackingActive() && generated > previousGenerated,
-                                std::memory_order_relaxed);
-    previousGenerated = generated;
-#endif
-    if (!OsdTrackingActive()) {
-        rateMonitor.Reset();
-        g_captureFrameRateOverdelivery.store(false, std::memory_order_relaxed);
-        trackingStarted = false;
-        previousCaptured = captured;
-        previousPresented = presented;
-        previousTime = now;
-        g_osdInputFps.store(0.0, std::memory_order_release);
-        g_osdPresentFps.store(0.0, std::memory_order_release);
-        return;
-    }
-    const auto observed = rateMonitor.Observe(GetTickCount64(), captured,
-        !g_settings.audioOnly && RequestsExactCaptureRate() ? RequestedVideoFrameRate() : 0);
+    static llcv::diagnostics::PlaybackDiagnostics rates;
+    const auto plan = CurrentCaptureRatePlan();
+    const auto sample = rates.Observe(std::chrono::steady_clock::now(), GetTickCount64(),
+        g_videoCapturedFrames.load(std::memory_order_relaxed),
+        g_videoPresentedFrames.load(std::memory_order_relaxed),
+        !g_settings.audioOnly && plan.exact ? plan.fps : 0, OsdTrackingActive());
+    const auto& observed = sample.delivery;
     g_captureFrameRateOverdelivery.store(observed.overdelivery, std::memory_order_relaxed);
     if (observed.event != llcv::diagnostics::CaptureFrameRateMonitor::Event::None) {
         fwprintf(stderr, L"[video-rate] %s requested=%d measured-input=%.2f fps; input callbacks, not external frame generation.\n",
             observed.overdelivery ? L"sustained-overdelivery" : L"delivery-recovered",
-            RequestedVideoFrameRate(), observed.measuredFps);
+            plan.fps, observed.measuredFps);
     }
-    if (!trackingStarted) {
-        trackingStarted = true;
-        previousCaptured = captured;
-        previousPresented = presented;
-        previousTime = now;
-        return;
-    }
-    g_osdInputFps.store((captured - previousCaptured) / seconds,
-                        std::memory_order_release);
-    g_osdPresentFps.store((presented - previousPresented) / seconds,
-                          std::memory_order_release);
-    previousCaptured = captured;
-    previousPresented = presented;
-    previousTime = now;
+    g_osdInputFps.store(sample.inputFps, std::memory_order_release);
+    g_osdPresentFps.store(sample.presentFps, std::memory_order_release);
 }
 
 static void ToggleRuntimeOsd() {
@@ -12479,6 +12378,7 @@ static AudioOnlyPaintBuffer g_audioOnlyPaintBuffer;
 
 static void HandleViewerExit(HWND hwnd) {
     if (g_fullscreen && !g_autoFullscreen) {
+        if (g_presentationUiPending == DeferredPresentationUi::ExitFullscreen) return;
         ToggleFullscreen(hwnd);
     } else {
         if (g_fullscreen) EndFullscreenCursorTracking(hwnd);
@@ -12522,7 +12422,8 @@ static bool PollRecordingClose(HWND hwnd) {
         if (g_recordingClosePending && !g_recordingClosePrompt &&
             RecordingCloseInteractive()) {
             const auto saved=llcv::recording::recorder.GetSnapshot();
-            if (saved.failure!=llcv::recording::Failure::None || !saved.playable) {
+            if (saved.failure!=llcv::recording::Failure::None ||
+                (!saved.playable && saved.phase!=llcv::recording::Phase::Cancelled)) {
                 g_recordingClosePrompt=true;
                 std::wstring message=IsEnglishUi()
                     ? L"There was a problem saving the recording.\n"
@@ -12678,7 +12579,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_presentationMinimized.store(false, std::memory_order_release);
         g_presentationBlocked.store(false, std::memory_order_release);
         g_presentationClosing.store(false, std::memory_order_release);
-        g_presentationUiPending = false;
+        g_presentationUiPending.reset();
         g_deferredPresentationUi.store(DeferredPresentationUi::None, std::memory_order_release);
         g_presentationRevision.fetch_add(1, std::memory_order_release);
 #ifdef LLCV_RECORDING
@@ -13263,16 +13164,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_PRESENTATION_UI_READY: {
-        if (!g_presentationUiPending || static_cast<UINT_PTR>(lParam) !=
+        const auto action = static_cast<DeferredPresentationUi>(wParam);
+        if (g_presentationUiPending != action || static_cast<UINT_PTR>(lParam) !=
                 g_deferredPresentationSerial.load(std::memory_order_acquire)) return 0;
         if (!g_presentationClosing.load(std::memory_order_acquire) && g_running.load()) {
             // Some drivers minimize the old fullscreen HWND on focus changes.
             // The user explicitly asked to open UI, so restore its owner now.
-            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-            const auto action = static_cast<DeferredPresentationUi>(wParam);
+            if (!IsWindowPlacementRequest(action) && IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
             if (action == DeferredPresentationUi::Help)
                 g_viewerHelp.ProcessMessage(g_deferredHelpMessage, hwnd, IsEnglishUi(),
                     kAppVersionLabel, g_settings.settingsLightTheme, g_deferredHelpModifiers);
+            else if (action == DeferredPresentationUi::OneToOne)
+                RestoreOneToOneWindow(hwnd,true);
+            else if (action == DeferredPresentationUi::ExitFullscreen && g_fullscreen.load())
+                ToggleFullscreen(hwnd,false,true,true);
 #ifdef LLCV_RECORDING
             else if (action == DeferredPresentationUi::RecordingSettings)
                 ShowSettingsDialog(GetModuleHandleW(nullptr), true, hwnd);
@@ -13285,7 +13190,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // acknowledgement was on the stack. Only retire our own ticket.
         if (static_cast<UINT_PTR>(lParam) ==
                 g_deferredPresentationSerial.load(std::memory_order_acquire))
-            g_presentationUiPending = false;
+            g_presentationUiPending.reset();
         RefreshPresentationUiBlock();
         return 0;
     }
@@ -13359,7 +13264,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (!BeginRecordingClose(hwnd,g_running.load() && RecordingCloseInteractive())) return 0;
 #endif
         g_deferredPresentationUi.store(DeferredPresentationUi::None, std::memory_order_release);
-        g_presentationUiPending = false;
+        g_presentationUiPending.reset();
         // DXGI may send synchronous window messages while leaving fullscreen.
         // Keep this UI thread pumping until the output owner has released it.
         if (ExclusiveOutputSelected() && g_videoOutputThreadActive.load(std::memory_order_acquire)) {
@@ -13377,7 +13282,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_DESTROY:
         g_deferredPresentationUi.store(DeferredPresentationUi::None, std::memory_order_release);
-        g_presentationUiPending = false;
+        g_presentationUiPending.reset();
 #ifdef LLCV_RECORDING
         if (g_recordingShutdownBlocked) {
             ShutdownBlockReasonDestroy(hwnd);g_recordingShutdownBlocked=false;
@@ -13537,6 +13442,69 @@ static void RelaunchWithSettings() {
         CloseHandle(process.hProcess);
     }
 }
+
+#ifdef LLCV_RIFE_VULKAN
+static INT_PTR CALLBACK RifeShutdownDialog(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    if (message==WM_INITDIALOG) {
+        SetWindowLongPtrW(hwnd,DWLP_USER,lp);
+        const bool english=IsEnglishUi();
+        SetDlgItemTextW(hwnd,IDC_RIFE_SHUTDOWN_TEXT,english
+            ? L"RIFE is still waiting for the GPU. Recording and settings cleanup has finished.\r\n\r\nKeep waiting or force LLCV to close."
+            : L"RIFE가 GPU 응답을 기다리고 있습니다. 녹화와 설정 처리는 끝났습니다.\r\n\r\n계속 기다리거나 LLCV를 강제로 종료할 수 있습니다.");
+        SetDlgItemTextW(hwnd,IDC_RIFE_SHUTDOWN_WAIT,english?L"Keep waiting":L"계속 기다리기");
+        SetDlgItemTextW(hwnd,IDC_RIFE_SHUTDOWN_FORCE,english?L"Force close":L"강제 종료");
+        SetTimer(hwnd,1,150,nullptr);
+        return TRUE;
+    }
+    if (message==WM_TIMER && wp==1) {
+        const auto worker=reinterpret_cast<HANDLE>(GetWindowLongPtrW(hwnd,DWLP_USER));
+        if (WaitForSingleObject(worker,0)==WAIT_OBJECT_0) EndDialog(hwnd,IDC_RIFE_SHUTDOWN_WAIT);
+        return TRUE;
+    }
+    if (message==WM_CLOSE) {
+        EndDialog(hwnd,IDC_RIFE_SHUTDOWN_WAIT);
+        return TRUE;
+    }
+    if (message==WM_COMMAND) {
+        switch (LOWORD(wp)) {
+        case IDC_RIFE_SHUTDOWN_FORCE:
+            EndDialog(hwnd,IDC_RIFE_SHUTDOWN_FORCE);
+            return TRUE;
+        case IDC_RIFE_SHUTDOWN_WAIT:
+        case IDCANCEL:
+            EndDialog(hwnd,IDC_RIFE_SHUTDOWN_WAIT);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void FinishRifeShutdown(bool interactive) {
+    std::thread cleanup;
+    try {
+        cleanup=llcv::rife_vulkan::FastBackend::BeginShutdownCleanup();
+    } catch (const std::system_error&) {
+        // If a cleanup thread cannot be created, the static exit path still owns the resources.
+        return;
+    }
+    if (!cleanup.joinable()) return;
+    const auto worker=static_cast<HANDLE>(cleanup.native_handle());
+    if (interactive) {
+        using namespace llcv::rife_shutdown;
+        const auto action=WaitForCleanup(
+            [worker](DWORD delay) { return WaitForSingleObject(worker,delay); },
+            [worker] {
+                const auto answer=DialogBoxParamW(GetModuleHandleW(nullptr),
+                    MAKEINTRESOURCEW(IDD_RIFE_SHUTDOWN),nullptr,RifeShutdownDialog,
+                    reinterpret_cast<LPARAM>(worker));
+                return answer==IDC_RIFE_SHUTDOWN_FORCE;
+            });
+        if (action==Action::ForceExit)
+            TerminateProcess(GetCurrentProcess(),ERROR_TIMEOUT);
+    }
+    cleanup.join();
+}
+#endif
 
 static std::wstring CommandLineOptionValue(const wchar_t* option) {
     if (!option || !*option) return {};
@@ -14002,6 +13970,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                 useBundledInterpolation=true;
                 g_settings.interpolationMethod=llcv::settings::InterpolationMethod::RifeVulkan;
                 g_settings.vfgEnabled=g_settings.vfgPlaybackEnabled=true;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                if (g_hdmiAdaptiveSmoke)
+                    g_settings.rifeCaptureFrameRate=llcv::interpolation::kRifeAutoContentRate;
+#endif
             } else
 #endif
             if (method!=L"vfg") return 2;
@@ -14085,8 +14057,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
     g_vsrHonorPlaybackRate = honorCapturePolicy;
     g_vsrCaptureLimitRequested = vsrPlaybackEnabled && honorCapturePolicy;
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
-    if (g_vsrDiagnosticUseCapturePolicy && g_vsrDiagnosticAutoContent)
+    if (g_vsrDiagnosticUseCapturePolicy && g_vsrDiagnosticAutoContent) {
         g_settings.detectGameFrameRate=true; // The explicit smoke override clears it.
+        if (!llcv::settings::VsrCaptureRatePreferenceValid(g_settings.vsrCaptureFrameRate))
+            g_settings.vsrCaptureFrameRate=llcv::settings::kVsrAutoContentRate;
+    }
 #endif
     g_fpsOsdVisible.store(g_settings.showFpsBadge && !g_settings.audioOnly && !g_osdVisible.load(),
                           std::memory_order_release);
@@ -14405,21 +14380,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                          ? L"[capture] audio-only graph stopped.\n"
                          : L"[capture] single capture graph stopped.\n");
             if (!smokeTest) {
+                using llcv::capture::FailureReason;
+                const auto reason=llcv::capture::ClassifyFailure(
+                    g_captureFailureHr.load(std::memory_order_acquire),
+                    g_captureGraphStopped.load(std::memory_order_acquire),
+                    g_captureVideoRejected.load(std::memory_order_acquire),
+                    g_captureAudioRejected.load(std::memory_order_acquire));
                 if (g_videoOnlyStartDeclined.exchange(false, std::memory_order_acq_rel)) {
                     g_restartToSettings.store(true, std::memory_order_release);
-                } else if (g_captureGraphStopped.load(std::memory_order_acquire)) {
+                } else if (reason==FailureReason::GraphStopped) {
                     MessageBoxW(hwnd, IsEnglishUi()
                         ? L"The capture device was disconnected or its input path stopped.\n\nReconnect the device, close other capture applications if necessary, then start again from Settings. LLCV will not repeatedly rescan the device. If this repeats, attach the diagnostic log."
                         : L"캡처 장치 연결이 끊어졌거나 입력 경로가 중단되었습니다.\n\n장치를 다시 연결하고 필요한 경우 다른 캡처 프로그램을 종료한 뒤 설정에서 다시 시작해 주세요. 장치를 반복해서 재검색하지 않습니다. 반복되면 진단 로그를 첨부해 주세요.",
                         L"LLCV", MB_OK | MB_ICONWARNING);
                     g_restartToSettings.store(true, std::memory_order_release);
-                } else if (g_captureVideoRejected.load(std::memory_order_acquire)) {
+                } else if (reason==FailureReason::VideoFormat) {
                     MessageBoxW(hwnd, IsEnglishUi()
                         ? L"The capture video format changed or could not be verified. Playback was stopped to avoid interpreting frames with the wrong layout or colors.\n\nCheck the console HDR and capture format settings, then start capture again. Attach the diagnostic log if this repeats."
                         : L"캡처 영상 형식이 변경되었거나 확인할 수 없어 잘못된 화면·색상 출력을 막기 위해 재생을 중단했습니다.\n\n콘솔의 HDR과 캡처 형식 설정을 확인한 뒤 다시 시작해 주세요. 반복되면 진단 로그를 첨부해 주세요.",
                         L"LLCV", MB_OK | MB_ICONERROR);
                     g_restartToSettings.store(true, std::memory_order_release);
-                } else if (Surround51Active() && g_captureAudioRejected.load(std::memory_order_acquire)) {
+                } else if (Surround51Active() && reason==FailureReason::AudioFormat) {
                     MessageBoxW(hwnd, IsEnglishUi()
 #ifdef LLCV_DOLBY_CAPTURE
                         ? L"No valid 48 kHz surround input. For Dolby, select Dolby Digital 5.1 on the console. AVerMedia vendor capture requires the installed Multichannel Audio component."
@@ -14433,7 +14414,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
 #endif
                         L"LLCV", MB_OK | MB_ICONERROR);
                     g_restartToSettings.store(true, std::memory_order_release);
-                } else if (g_captureAudioRejected.load(std::memory_order_acquire)) {
+                } else if (reason==FailureReason::AudioFormat) {
                     MessageBoxW(hwnd, IsEnglishUi()
                         ? L"The capture audio format changed during playback. Playback was stopped to prevent incorrect audio.\n\nCheck the console and capture device audio settings, then start capture again. Attach the diagnostic log if this repeats."
                         : L"재생 중 캡처 오디오 형식이 변경되어 잘못된 음성 출력을 막기 위해 재생을 중단했습니다.\n\n콘솔과 캡처 장치의 오디오 설정을 확인한 뒤 다시 시작해 주세요. 반복되면 진단 로그를 첨부해 주세요.",
@@ -14552,17 +14533,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                         ? L"The driver did not apply the requested capture frame rate. Capture was stopped instead of using a different rate."
                         : L"드라이버가 요청한 캡처 FPS를 적용하지 않았습니다. 다른 FPS로 대신 시작하지 않고 중단했습니다.";
                 }
-                if (failure!=kSettingsProbeTimeout && !g_settings.capture40Fps && RequestsExactCaptureRate()) {
+                if (failure!=kSettingsProbeTimeout && RequestsExactCaptureRate()) {
                     captureMessage += (IsEnglishUi() ? L"\n\nRequested capture rate: " : L"\n\n요청한 캡처 FPS: ") +
                         std::to_wstring(RequestedVideoFrameRate()) + L" fps.";
                     captureMessage += CaptureRateRetryHint(IsEnglishUi());
-                } else if (!g_settings.capture40Fps && failure == llcv::video::kRequestedFrameRateMismatch &&
+                } else if (failure == llcv::video::kRequestedFrameRateMismatch &&
                            VsrCaptureLimited()) {
                     captureMessage += CaptureRateRetryHint(IsEnglishUi());
                 }
-                if (failure!=kSettingsProbeTimeout && g_settings.capture40Fps) captureMessage += IsEnglishUi()
-                    ? L"\n\n40 fps capture is enabled. This device/format may reject 40 fps or report a different rate. Uncheck '40 fps capture' to retry with the normal frame-rate selection. See the diagnostic log to distinguish a format rejection from other startup errors."
-                    : L"\n\n40fps 캡처가 켜져 있습니다. 이 장치/형식이 40fps를 거부하거나 다른 FPS를 보고할 수 있습니다. '40fps 캡처'를 해제하면 기존 프레임 선택으로 다시 시도할 수 있습니다. 형식 거부인지 다른 시작 오류인지는 진단 로그에서 확인하세요.";
+                if (failure!=kSettingsProbeTimeout && AllowsUnlistedCaptureRate()) captureMessage += IsEnglishUi()
+                    ? L"\n\nThe selected forced rate may not be supported. Select Auto or a listed rate under Video → Frame rate, then try again."
+                    : L"\n\n장치가 선택한 강제 FPS를 지원하지 않을 수 있습니다. 영상 → 프레임에서 자동 또는 지원되는 FPS를 선택해 다시 시도하세요.";
                 captureMessage += L"\n\n" + CaptureReportDetails(IsEnglishUi());
                 captureMessage += IsEnglishUi() ? L"\n\nSettings → Help / diagnostics → Create report ZIP."
                     : L"\n\n설정 → 도움말·진단 → 진단자료 ZIP 만들기로 자료를 모을 수 있습니다.";
@@ -14699,6 +14680,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
     FlushAudioDiagnostics(true);
     FlushVideoDiagnostics();
     CloseSavedLog();
+#ifdef LLCV_RIFE_VULKAN
+    FinishRifeShutdown(!smokeTest);
+#endif
     if (restartToSettings) RelaunchWithSettings();
     if (smokeTest && smokeCaptureFailed.load(std::memory_order_acquire))
         return 1;

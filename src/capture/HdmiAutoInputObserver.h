@@ -29,16 +29,16 @@ public:
     // Allow only an explicitly announced 60/120 Hz change with the same
     // usable SDR layout. Individual samples remain safe to play/record while
     // the capture owner waits to reopen at the new rate.
-    bool AcceptMediaType(const AM_MEDIA_TYPE* type) {
+    int AcceptMediaType(const AM_MEDIA_TYPE* type) {
         using Format=video::VideoPixelFormat;
         if (format_.format==Format::P010 || video::IsCompressedVideoFormat(format_.format) ||
-            !video::VfgAutoCaptureRate(format_.fps)) return false;
+            !video::VfgAutoCaptureRate(format_.fps)) return 0;
         const int rate=video::IsRequestedFrameRate(type,60) ? 60 :
             video::IsRequestedFrameRate(type,120) ? 120 : 0;
-        if (!rate) return false;
+        if (!rate) return 0;
         auto expected=format_;
         expected.fps=rate;
-        if (!video::MatchesVideoSampleFormat(type,expected)) return false;
+        if (!video::MatchesVideoSampleFormat(type,expected)) return 0;
 
         const std::lock_guard lock(inputMutex_);
         if (probe_.AnnounceRate(rate)) {
@@ -48,7 +48,7 @@ public:
             if (telemetry_.sample) telemetry_.sample->store(0,std::memory_order_relaxed);
             rateChanged_.store(probe_.ConnectedRateChanged(),std::memory_order_release);
         }
-        return true;
+        return rate;
     }
 
     void Observe(IMediaSample& sample, size_t bytes, int64_t arrival) {

@@ -18,8 +18,7 @@ Get one of the files from the [latest release](https://github.com/seria-aa/LowLa
 
 **2.1.9:** adds RGB24/XRGB SDR playback, source screenshots, VSR requests and recording, with conversion-headroom checks and bounded RGB recording buffers.
 [Recording guide](RECORDING.md) · [2.1.9 release notes](release-notes-v2.1.9.md)
-**40 fps capture**, added in [2.0.4](release-notes-v2.0.4.md),
-remains off by default; enable it under **Video → More beside Frame rate** only when needed.
+Select 40 fps under **Video → Frame rate** when needed.
 Sleep prevention and earlier settings improvements are covered in the
 [2.0.3 release notes](release-notes-v2.0.3.md).
 The earlier installer-only refresh is recorded in the [2.0.2 release notes](release-notes-v2.0.2.md).
@@ -82,8 +81,7 @@ Position and layout adapt to resolution/DPI changes and moves between monitors w
 
 The sidebar separates **Video**, **Audio**, **Recording**, **Window**, **Guide & logs**, and **App**.
 [Recording](RECORDING.md) contains codec, quality, size/rate limits, AAC, recording volume, splitting and storage settings.
-Video contains capture/display settings and upscaling options. **More** next
-to Frame rate contains unlisted FPS requests and 40 fps capture.
+Video contains capture and display settings and upscaling options. Forced FPS choices are in **Frame rate**.
 Audio contains output devices, buffers, volume options, audio-only mode, and LPCM 5.1.
 Window controls placement, resizing, borders, and cursor behavior.
 In App settings, **Release notes** opens the current app version's GitHub release
@@ -128,7 +126,6 @@ change Windows power settings or disable screen savers or security locks.
 | Display resolution | **Same as capture (new-profile default)** or a fixed size, independently of VSR. Fullscreen retains this size with black margins. Equal legacy capture/display sizes migrate to matching; different sizes remain fixed. |
 | Pixel format | **Auto (NV12 preferred)** |
 | Frame rate | **Auto**, or the source's actual output rate |
-| 40 fps capture | **Off (default)**. Enable to request 40 fps instead of the normal frame-rate selection; support is checked at startup |
 | Presentation | **Low latency (standard)** is the default for use alongside other apps. **Low latency (exclusive fullscreen)** may further reduce latency but limits use of other windows. **VSync (reduced tearing)** waits for refresh. **Compatibility (Blt + VSync)** uses an alternative output path, may add latency/GPU load, and does not support HDR10 |
 | Display monitor | **Auto (restore last position)**; select a monitor to choose the startup location. A missing monitor falls back to the primary display; moving the window afterward is still allowed |
 | Playback GPU | **Automatic (high-performance first)**, or choose an adapter manually. For VFG, select a compatible NVIDIA GPU. Exclusive fullscreen prefers a GPU connected to the selected display |
@@ -138,19 +135,8 @@ A 120 fps capture mode does not create extra visual information when the game
 does not output a new frame at that rate. Choose only frame rates that the
 source and capture device actually support.
 
-Enable **Allow unlisted FPS** to add **30 fps** when the driver does not list it.
-This is off by default. Disabling it resets an unlisted 30 fps selection to Auto;
-driver-listed 30 fps remains available. The separately colored **Direct request: 30 fps**
-line below mode detection is not proof of support. This applies to the selected resolution/format,
-not only QHD; enabling 40 fps capture takes precedence. Select 30 fps and **Start** to request it.
-Rejection or a different applied rate stops startup with
-a notice. This does not capture at 60 fps and drop frames in the app.
-
-Disabling 40 fps capture restores the normal frame-rate selection. Unsupported
-requests produce a startup error rather than silently falling back to another
-FPS. This does not lock a game's FPS or replace VRR. Keep normal capture for
-ordinary viewing. See the [40 fps capture guide](VIDEO.md#40-fps-capture)
-for requirements and usage examples.
+If you need an unlisted rate, select **30 fps (forced)** or **40 fps (forced)**. Driver-listed rates have no forced label.
+The driver can reject a forced request. If it does, use Auto or a previously working rate. This changes capture only, not the game's FPS or VRR. See the [40 fps capture guide](VIDEO.md#40-fps-capture).
 
 ### Audio
 
@@ -373,9 +359,8 @@ size** keeps that selected window size; disable it for manual resizing. F6 chang
 only the effect, without restarting capture or changing either resolution. F5
 restores source-size display. Detected formats/FPS and screenshots follow the input
 resolution. YUY2 uses the existing processor directly, with no extra app-side conversion pass.
-When the display size is at least as large as capture, selecting VSR in Settings shows fixed rates up to 60 fps. The VSR rate is saved separately and survives playback on a device or format that does not offer it.
-Starting with VSR off or with a smaller display or fullscreen area uses the regular capture FPS setting. If Auto-detect FPS was selected there,
-VFG can still detect the source rate within a 60 fps SDR VSR capture.
+When the display size is at least as large as capture, VSR limits capture to 60 fps. The VSR rate is saved separately and survives playback on a device or format that does not offer it.
+**Auto (up to 60 fps)** selects only the capture rate. For VFG content detection, select **Auto-detect FPS**. When used with VSR, this keeps capture at 60 Hz. **60 fps** sets a fixed rate without detection. Starting with VSR off or with a smaller display or fullscreen area uses the regular capture FPS setting.
 During playback above 60 fps, start again from Settings at a supported rate to use VSR; F6 does not reconnect capture.
 Downscaling in either dimension bypasses VSR. Capture resolutions
 include 1280x720, 1920x1080, 2560x1440 and 3840x2160, subject to device support.
@@ -443,7 +428,7 @@ NVIDIA VFG can interpolate fixed 30 or 60 fps capture to 60 or 120 fps respectiv
 | Problem | Try this first |
 | --- | --- |
 | No video | Close OBS/vendor tools, check the capture device and supported resolution, then choose Auto pixel format |
-| 40 fps capture will not start | Disable the option and retry the normal rate. Support depends on the device, resolution, and format; see [40 fps troubleshooting](TROUBLESHOOTING.md#40-fps-capture-will-not-start) |
+| 40 fps capture will not start | Select Auto or a previously working rate. Support depends on the device, resolution, and format; see [40 fps troubleshooting](TROUBLESHOOTING.md#40-fps-capture-will-not-start) |
 | Monitor briefly loses signal in Low latency mode | The graphics driver may be incompatible with the tearing presentation path. Change Presentation to **VSync**; borderless mode can remain enabled |
 | No audio | Check playback mute/volume, then select the audio input that belongs to the video device |
 | Occasional audio breakup | Check for buffer shortage in Tab diagnostics, then raise the PCM target in 5 ms steps and test again |

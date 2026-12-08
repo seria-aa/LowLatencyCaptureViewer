@@ -170,6 +170,10 @@ LoadResult LoadFromIni(const std::wstring& path) {
     AppSettings& settings = result.settings;
     for (size_t i=0;i<shortcuts::Count;++i)
         settings.shortcuts[i]=static_cast<unsigned>(ReadInt(path,L"Shortcuts",shortcuts::Names[i],shortcuts::Defaults[i]));
+#if defined(LLCV_INTERPOLATION_RELEASE) && defined(LLCV_RIFE_OPTIONAL)
+    // The retired HUD action must not reserve a key or invalidate other bindings.
+    settings.shortcuts[static_cast<size_t>(shortcuts::Action::HudCorrection)]=0;
+#endif
 #ifdef LLCV_RECORDING
     if (ReadString(path,L"Shortcuts",L"Recording",L"missing")==L"missing")
         shortcuts::AddRecordingDefault(settings.shortcuts);
@@ -179,6 +183,7 @@ LoadResult LoadFromIni(const std::wstring& path) {
 #ifdef LLCV_RIFE_OPTIONAL
     for(auto action:{shortcuts::Action::HudCorrection,shortcuts::Action::FrameInterpolation}){
         const auto i=static_cast<size_t>(action);
+        if(!settings.shortcuts[i])continue;
         if(ReadString(path,L"Shortcuts",shortcuts::Names[i],L"missing")!=L"missing")continue;
         auto used=[&](unsigned key){for(size_t j=0;j<shortcuts::Count;++j)if(i!=j&&settings.shortcuts[j]==key)return true;return false;};
         if(used(settings.shortcuts[i]))for(unsigned k=VK_F13;k<=VK_F24;++k)if(!used(shortcuts::Ctrl|k)){settings.shortcuts[i]=shortcuts::Ctrl|k;break;}
@@ -438,7 +443,19 @@ LoadResult LoadFromIni(const std::wstring& path) {
     settings.screenshotClipboard = ReadBool(path, L"Screenshot", L"CopyToClipboard");
     settings.vsrEnabled = ReadBool(path, L"Video", L"VsrEnabled");
     const int vsrCaptureFrameRate = ReadInt(path, L"Video", L"VsrCaptureFrameRate");
-    if (VsrCaptureRateSupported(vsrCaptureFrameRate)) settings.vsrCaptureFrameRate = vsrCaptureFrameRate;
+    if (VsrCaptureRatePreferenceValid(vsrCaptureFrameRate)) settings.vsrCaptureFrameRate = vsrCaptureFrameRate;
+    if (!ReadBool(path,L"Video",L"ForcedRatesInPicker")) {
+        // The old checkboxes affected both modes, even though their FPS
+        // settings were saved separately.
+        if (settings.capture40Fps) settings.vsrCaptureFrameRate=kForced40Fps;
+        else if (settings.allowUnlistedFps &&
+                 (vsrCaptureFrameRate==30 || (!settings.vsrCaptureFrameRate && settings.videoFrameRate==30)))
+            settings.vsrCaptureFrameRate=kForced30Fps;
+        if (settings.rifeCaptureFrameRate==40 && settings.capture40Fps)
+            settings.rifeCaptureFrameRate=kForced40Fps;
+        if (settings.rifeCaptureFrameRate==30 && settings.allowUnlistedFps)
+            settings.rifeCaptureFrameRate=kForced30Fps;
+    }
     settings.cmaaNisEnabled = ReadBool(path, L"Video", L"CmaaNisEnabled");
     const int nisSharpness = ReadInt(path, L"Video", L"NisSharpness", 15);
     settings.nisSharpnessPercent = nisSharpness >= 0 && nisSharpness <= 100 ? nisSharpness : 15;
@@ -606,6 +623,7 @@ static DWORD WriteSettings(const std::wstring& file, const AppSettings& settings
             ? settings.rifeCaptureFrameRate : -1);
     WriteInt(path, L"Video", L"Capture40Fps", settings.capture40Fps ? 1 : 0);
     WriteInt(path, L"Video", L"AllowUnlistedFps", settings.allowUnlistedFps ? 1 : 0);
+    WriteInt(path, L"Video", L"ForcedRatesInPicker", 1);
     WriteString(path, L"Video", L"Presentation",
                 settings.presentationMode == PresentationMode::ExclusiveFullscreen
                     ? L"ExclusiveFullscreen"
@@ -641,7 +659,7 @@ static DWORD WriteSettings(const std::wstring& file, const AppSettings& settings
     WriteInt(path, L"Screenshot", L"CopyToClipboard", settings.screenshotClipboard ? 1 : 0);
     WriteInt(path, L"Video", L"VsrEnabled", settings.vsrEnabled && !settings.cmaaNisEnabled ? 1 : 0);
     WriteInt(path, L"Video", L"VsrCaptureFrameRate",
-        VsrCaptureRateSupported(settings.vsrCaptureFrameRate) ? settings.vsrCaptureFrameRate : 0);
+        VsrCaptureRatePreferenceValid(settings.vsrCaptureFrameRate) ? settings.vsrCaptureFrameRate : 0);
     WriteInt(path, L"Video", L"CmaaNisEnabled", settings.cmaaNisEnabled ? 1 : 0);
     WriteInt(path, L"Video", L"PreferredUpscaler", static_cast<int>(SelectedUpscaler(settings)));
     WriteInt(path, L"Video", L"NisSharpness", std::clamp(settings.nisSharpnessPercent, 0, 100));

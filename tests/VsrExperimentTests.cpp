@@ -8,6 +8,7 @@
 #include <future>
 
 #include "SettingsProbeFixtures.h"
+#include "FakeVideoPin.h"
 
 #ifndef LLCV_VSR_EXPERIMENT
 template<class Renderer>
@@ -24,6 +25,22 @@ static void Check(HRESULT hr, const char* label) {
 }
 static void TestPolicy() {
     using namespace llcv::vsr;
+    {
+        const auto savedMode=g_settings.presentationMode;
+        const auto savedLanguage=g_settings.uiLanguage;
+        for (auto language:{UiLanguage::Korean,UiLanguage::English}) {
+            g_settings.uiLanguage=language;
+            g_settings.presentationMode=PresentationMode::Compatibility;
+            const auto compatibility=BuildRuntimeOsdText(1280,720);
+            Require(compatibility.find(IsEnglishUi()?L"Blt-discard · Compatibility":L"Blt-discard · 호환성 출력")!=
+                std::wstring::npos,"diagnostics distinguish Compatibility from standard VSync");
+            g_settings.presentationMode=PresentationMode::VSync;
+            Require(BuildRuntimeOsdText(1280,720).find(L"Flip-discard · VSync")!=std::wstring::npos,
+                "standard VSync retains its name and presentation path");
+        }
+        g_settings.presentationMode=savedMode;
+        g_settings.uiLanguage=savedLanguage;
+    }
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
     {
         DirectD3D11Renderer renderer;
@@ -34,10 +51,10 @@ static void TestPolicy() {
         const auto stale=std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()-100'000;
         Require(renderer.WaitForAuto60Admission(stale,true)==S_FALSE &&
-                !renderer.auto60AdmissionFallback,
+                !renderer.interpolationPresenter.admissionFallback,
                 "an expired midpoint leaves the original eligible for admission");
         Require(renderer.WaitForAuto60Admission(stale,false)==S_FALSE &&
-                renderer.auto60AdmissionFallback,
+                renderer.interpolationPresenter.admissionFallback,
                 "an expired original without a credit returns control to the normal readiness watchdog");
         Require(SetEvent(credit) && renderer.presentationReadiness.Poll()==S_OK &&
                 renderer.WaitForAuto60Admission(stale,false)==S_FALSE &&
@@ -173,21 +190,53 @@ static void TestPolicy() {
         g_settings.vsrCaptureFrameRate=0;
         g_vsrCaptureLimitRequested=true;
         Require(RequestedVideoFrameRate()==60 && !RequestsExactCaptureRate() &&
-                !AutoFpsCaptureRequested() && VfgContentCaptureRate(VideoPixelFormat::Nv12,60)==60 &&
-                VfgContentCaptureRate(VideoPixelFormat::Mjpeg,60)==0 &&
-                VfgContentCaptureRate(VideoPixelFormat::Nv12,50)==0,
-                "legacy VSR startup negotiates at most 60 while VFG still detects content on a 60 fps capture");
-        g_settings.vsrCaptureFrameRate=30;
-        g_settings.allowUnlistedFps=true;
+                !AutoFpsCaptureRequested() && ConnectedContentRate(VideoPixelFormat::Nv12,60)==0,
+                "legacy VSR negotiates at most 60 without inheriting ordinary auto-detection");
+        g_settings.videoFrameRate=30;
+        g_settings.vsrCaptureFrameRate=llcv::settings::kVsrAutoCaptureRate;
+        Require(RequestedVideoFrameRate()==60 && !RequestsExactCaptureRate() && !AutoFpsCaptureRequested() &&
+                ConnectedContentRate(VideoPixelFormat::Nv12,60)==0 &&
+                ConnectedContentRate(VideoPixelFormat::Nv12,50)==0,
+                "VSR capped Auto negotiates starting at 60 without using the fixed base rate or content detection");
+        g_settings.videoFrameRate=120;
+        g_settings.vsrCaptureFrameRate=60;
+        Require(RequestedVideoFrameRate()==60 && RequestsExactCaptureRate() &&
+                ConnectedContentRate(VideoPixelFormat::Nv12,60)==0,
+                "fixed VSR 60 is manual even when ordinary auto-detection is saved");
+        g_settings.detectGameFrameRate=false;
+        g_settings.vsrCaptureFrameRate=llcv::settings::kVsrAutoContentRate;
+        Require(RequestedVideoFrameRate()==60 && RequestsExactCaptureRate() && !AutoFpsCaptureRequested() &&
+                ConnectedContentRate(VideoPixelFormat::Nv12,60)==60 &&
+                ConnectedContentRate(VideoPixelFormat::Rgb24,60)==60 &&
+                ConnectedContentRate(VideoPixelFormat::P010,60)==0 &&
+                ConnectedContentRate(VideoPixelFormat::Mjpeg,60)==0 &&
+                ConnectedContentRate(VideoPixelFormat::Nv12,50)==0 &&
+                ConnectedContentRate(VideoPixelFormat::Nv12,120)==0,
+                "explicit VSR auto uses 60 Hz SDR capture without HDMI rate switching");
+        g_vsrCaptureFrameRateOverride=60;
+        Require(ConnectedContentRate(VideoPixelFormat::Nv12,60)==0,
+                "VSR auto is inactive when startup uses a fixed session fallback");
+        g_vsrCaptureFrameRateOverride=0;
+        g_settings.detectGameFrameRate=true;
+        g_settings.vsrCaptureFrameRate=llcv::settings::kForced30Fps;
         Require(RequestedVideoFrameRate()==30 && RequestsExactCaptureRate() && AllowsUnlistedCaptureRate(),
                 "explicit VSR 30 fps uses its own rate and keeps direct-request opt-in");
         g_vsrCaptureFrameRateOverride=50;
         Require(RequestedVideoFrameRate()==50 && RequestsExactCaptureRate() && !AllowsUnlistedCaptureRate() &&
-                g_settings.vsrCaptureFrameRate==30, "current VSR rate does not replace the preference");
+                g_settings.vsrCaptureFrameRate==llcv::settings::kForced30Fps, "current VSR rate does not replace the preference");
         g_settings.capture40Fps=true;
-        Require(RequestedVideoFrameRate()==40 && RequestsExactCaptureRate(), "forced 40 overrides VSR rate");
-        g_settings.capture40Fps=false;
         g_vsrCaptureFrameRateOverride=0;
+        Require(RequestedVideoFrameRate()==30 && AllowsUnlistedCaptureRate(),
+            "an ordinary forced rate does not override the separate VSR preference");
+        g_settings.vsrCaptureFrameRate=llcv::settings::kVsrAutoContentRate;
+        Require(RequestedVideoFrameRate()==60 && !AllowsUnlistedCaptureRate() &&
+                ConnectedContentRate(VideoPixelFormat::Nv12,60)==60,
+                "ordinary forced 40 cannot suppress VSR content detection");
+        g_settings.vsrCaptureFrameRate=llcv::settings::kForced40Fps;
+        Require(RequestedVideoFrameRate()==40 && RequestsExactCaptureRate() && AllowsUnlistedCaptureRate(),
+            "VSR can request forced 40 directly");
+        g_settings.capture40Fps=false;
+        g_settings.vsrCaptureFrameRate=llcv::settings::kForced30Fps;
         Require(std::wstring_view(CaptureRateRetryHint(true)).find(L"60 fps or lower") != std::wstring_view::npos &&
                 std::wstring_view(CaptureRateRetryHint(false)).find(L"VSR을 끈") != std::wstring_view::npos,
                 "VSR startup failure explains valid retries instead of suggesting Auto");
@@ -195,13 +244,47 @@ static void TestPolicy() {
         g_rifeCaptureOverride=true;
         g_settings.rifeCaptureFrameRate=50;
         Require(RequestedVideoFrameRate()==50 && RequestsExactCaptureRate() &&
-            VfgContentCaptureRate(VideoPixelFormat::Nv12,60)==0,"RIFE fixed rates do not use auto detection");
+            ConnectedContentRate(VideoPixelFormat::Nv12,60)==0,"RIFE fixed rates do not use auto detection");
+        g_settings.rifeCaptureFrameRate=llcv::settings::kForced40Fps;
+        Require(RequestedVideoFrameRate()==40 && RequestsExactCaptureRate() && AllowsUnlistedCaptureRate(),
+            "RIFE can request forced 40 independently of VSR and ordinary settings");
         g_settings.rifeCaptureFrameRate=llcv::interpolation::kRifeAutoContentRate;
         Require(RequestedVideoFrameRate()==60 && RequestsExactCaptureRate() &&
-            VfgContentCaptureRate(VideoPixelFormat::Nv12,60)==60 &&
-            VfgContentCaptureRate(VideoPixelFormat::Mjpeg,60)<0 &&
-            VfgContentCaptureRate(VideoPixelFormat::Nv12,120)==120,
+            ConnectedContentRate(VideoPixelFormat::Nv12,60)==60 &&
+            ConnectedContentRate(VideoPixelFormat::Mjpeg,60)<0 &&
+            ConnectedContentRate(VideoPixelFormat::Nv12,120)==120,
             "explicit RIFE auto requests 60 Hz and only pairs supported uncompressed SDR inputs");
+        const auto savedHdmiRate=g_autoFpsCaptureRateOverride.exchange(120);
+        Require(!AutoFpsCaptureRequested() && RequestedVideoFrameRate()==60,
+                "VSR keeps RIFE on 60 Hz despite a pending HDMI probe");
+        g_vsrCaptureLimitRequested=false;
+        for (bool has120 : {false,true}) {
+            FakeVideoPin pin;
+            pin.modes={{60}};
+            if(has120)pin.modes.push_back({120});
+            pin.echoAcceptedFormat=true;
+            DWORD bytes=0;
+            UINT32 stride=0;
+            int fps=0;
+            VideoPixelFormat format{};
+            DirectShowColorMetadata color{};
+            bool rejected=false;
+            auto open=[&](int rate) {
+                g_autoFpsCaptureRateOverride=rate;
+                return ConfigureVideoPin(&pin,1920,1080,RequestedVideoFrameRate(),
+                    VideoPixelFormat::Nv12,bytes,stride,fps,format,color,nullptr,&rejected);
+            };
+            const auto hr=open(120);
+            Require(AutoFpsCaptureRequested() && pin.streamCapsQueries>0 && !AllowsUnlistedCaptureRate(),
+                    "RIFE HDMI probe reaches capability negotiation");
+            Require(has120 ? SUCCEEDED(hr) && fps==120 && ConnectedContentRate(format,fps)==120 :
+                    FAILED(hr) && llcv::video::IsAutoFpsRateRejection(hr),
+                    "RIFE probes native 120 or reports a retryable rejection on a 60-only device");
+            Require(SUCCEEDED(open(60)) && fps==60 && ConnectedContentRate(format,fps)==60,
+                    "RIFE pairs at 60 on either device");
+        }
+        g_autoFpsCaptureRateOverride=savedHdmiRate;
+        g_vsrCaptureLimitRequested=true;
         g_settings.rifeCaptureFrameRate=50;
         g_rifeCaptureOverride=false;
         Require(RequestedVideoFrameRate()==30 && RequestsExactCaptureRate() && !AutoFpsCaptureRequested(),
@@ -212,7 +295,7 @@ static void TestPolicy() {
         g_settings.displayMatchesCapture=false;
         Require(!VsrCaptureLimited() && RequestedVideoFrameRate()==120 &&
                 RequestsExactCaptureRate() && AutoFpsCaptureRequested() &&
-                VfgContentCaptureRate(VideoPixelFormat::Nv12,120)==120,
+                ConnectedContentRate(VideoPixelFormat::Nv12,120)==120,
                 "fixed downscale preserves ordinary capture and VFG content detection even with VSR selected");
         Require(std::wstring_view(CaptureRateRetryHint(true)).find(L"VSR") == std::wstring_view::npos,
                 "downscale startup failure does not suggest changing the bypassed VSR setting");
@@ -821,9 +904,17 @@ static void TestSettingsController() {
         state.shortcutBindings[0]=keys::Ctrl|'H';
         state.pixelFormats.push_back({VideoPixelFormat::Nv12,60});
         UpdateAdvancedControlVisibility(&state);
-        SendMessageW(state.sdrRangeCombo,CB_SETCURSEL,1,0);
-        SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_SDR_RANGE,CBN_SELCHANGE),
-            reinterpret_cast<LPARAM>(state.sdrRangeCombo));
+        SendMessageW(state.sdrRangeCombo,CB_SHOWDROPDOWN,TRUE,0);
+        SendMessageW(state.sdrRangeCombo,WM_KEYDOWN,VK_DOWN,1);
+        Require(SelectedComboItemValue(state.sdrRangeCombo)==1,"SDR range previews Limited");
+        SendMessageW(state.sdrRangeCombo,WM_KEYDOWN,VK_ESCAPE,1);
+        Require(SelectedComboItemValue(state.sdrRangeCombo)==0 &&
+                state.sdrRangeOverride==llcv::video_color::RangeOverride::Auto &&
+                state.legacyMjpegRangeOverride==llcv::video_color::RangeOverride::Full,
+            "cancelling an SDR range preview preserves the previous MJPEG override");
+        SendMessageW(state.sdrRangeCombo,CB_SHOWDROPDOWN,TRUE,0);
+        SendMessageW(state.sdrRangeCombo,WM_KEYDOWN,VK_DOWN,1);
+        SendMessageW(state.sdrRangeCombo,WM_KEYDOWN,VK_RETURN,1);
         Require(state.sdrRangeOverride == llcv::video_color::RangeOverride::Limited &&
             state.legacyMjpegRangeOverride == llcv::video_color::RangeOverride::Auto,
             "explicit SDR range edits replace only pending legacy MJPEG preferences");
@@ -888,7 +979,7 @@ static void TestSettingsController() {
         state.pixelFormats.push_back({VideoPixelFormat::Nv12,60});
         UpdateAdvancedControlVisibility(&state);
         SendMessageW(state.sdrRangeCombo,CB_SETCURSEL,2,0);
-        SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_SDR_RANGE,CBN_SELCHANGE),
+        SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_SDR_RANGE,CBN_SELENDOK),
             reinterpret_cast<LPARAM>(state.sdrRangeCombo));
         SendMessageW(state.mjpegColorCombo,CB_SETCURSEL,1,0);
         FinishSettingsDialog(hwnd,&state,true);
@@ -1151,6 +1242,12 @@ static void TestCaptureRateRendererReuse() {
         g_outputConfigurationGeneration.fetch_add(1,std::memory_order_relaxed);
         Require(renderer.rebindCaptureRate(window,width,height,60,VideoPixelFormat::Rgb24,color,true,{})==S_FALSE,
             "a window configuration change uses the full renderer path");
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+        renderer.autoFpsCaptureRate=60;
+        Check(renderer.initialize(window,width,height,60,VideoPixelFormat::Rgb24,false,color),
+              "recreate renderer during a fixed 60 Hz detection session");
+        Require(renderer.autoFpsCaptureRate==60,"GPU recovery preserves capture detection without an HDMI observer");
+#endif
     }
     DestroyWindow(window);
     std::puts("Capture-rate rebind preserves the swap chain, the retained frame, and VSync readiness.");
@@ -1182,8 +1279,6 @@ static void TestSettingsModeFlow() {
     state.displayResolutionCombo = combo(IDC_SETTINGS_DISPLAY_RESOLUTION);
     state.pixelFormatCombo = combo(IDC_SETTINGS_PIXEL_FORMAT);
     state.frameRateCombo = combo(IDC_SETTINGS_FRAME_RATE);
-    state.unlistedFpsCheck = CreateWindowW(L"BUTTON",L"",WS_CHILD | BS_AUTOCHECKBOX,
-        0,0,240,28,window,nullptr,wc.hInstance,nullptr);
     state.videoCapabilityStatus = CreateWindowW(L"STATIC",L"",WS_CHILD,
         0,0,376,76,window,nullptr,wc.hInstance,nullptr);
     state.unlistedFpsStatus = CreateWindowW(L"STATIC",L"",WS_CHILD,
@@ -1228,48 +1323,36 @@ static void TestSettingsModeFlow() {
             if(SendMessageW(state.frameRateCombo,CB_GETITEMDATA,i,0)==rate)++count;
         return count;
     };
-    Require(rateRows(30)==0, "unlisted 30fps is hidden by default");
-    Require(GetWindowTextLengthW(state.unlistedFpsStatus)==0,
-        "direct request hint is empty by default");
-    SendMessageW(state.unlistedFpsCheck,BM_SETCHECK,BST_CHECKED,0);
-    SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_UNLISTED_FPS,BN_CLICKED),0);
-    Require(rateRows(30)==1 && state.pixelFormats.size()==1,
-        "unlisted 30fps appears once without modifying detected capabilities");
-    Require(GetWindowTextLengthW(state.unlistedFpsStatus)>0,
-        "unlisted 30fps opt-in shows distinct direct request hint");
+    const auto forced30=llcv::settings::kForced30Fps, forced40=llcv::settings::kForced40Fps;
+    Require(rateRows(30)==0 && rateRows(40)==0 && rateRows(forced30)==1 && rateRows(forced40)==1 &&
+            state.pixelFormats.size()==1 && SelectedCaptureFrameRate(&state)==0,
+        "forced rows are separate from detected capabilities and never selected by default");
     const auto countBefore=modeQueryCalls.load();
     g_settings.capture40Fps=false;
+    g_settings.allowUnlistedFps=true;
     g_settings.videoFrameRate=30;
     SendMessageW(state.frameRateCombo,CB_SETCURSEL,static_cast<WPARAM>(-1),0);
     PopulateFrameRateCombo(&state);
-    Require(SendMessageW(state.frameRateCombo,CB_GETITEMDATA,
-        SendMessageW(state.frameRateCombo,CB_GETCURSEL,0,0),0)==30 &&
-        RequestsExactCaptureRate() && RequestedVideoFrameRate()==30,
-        "saved 30fps is retained and requests strict negotiation");
+    Require(SelectedCaptureFrameRate(&state)==forced30 && RequestsExactCaptureRate() &&
+            AllowsUnlistedCaptureRate() && RequestedVideoFrameRate()==30,
+        "legacy unlisted 30 is retained as a forced choice");
     g_settings.capture40Fps=true;
-    Require(RequestedVideoFrameRate()==40 && RequestsExactCaptureRate(),
-        "40fps override remains authoritative over selected 30fps");
+    SendMessageW(state.frameRateCombo,CB_SETCURSEL,static_cast<WPARAM>(-1),0);
+    PopulateFrameRateCombo(&state);
+    Require(SelectedCaptureFrameRate(&state)==forced40 && RequestedVideoFrameRate()==40 && RequestsExactCaptureRate(),
+        "legacy 40 fps override appears as the forced 40 selection");
     g_settings.capture40Fps=false;
-    SendMessageW(state.unlistedFpsCheck,BM_SETCHECK,BST_UNCHECKED,0);
-    SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_UNLISTED_FPS,BN_CLICKED),0);
-    Require(rateRows(30)==1 && SelectedCaptureFrameRate(&state)==30 && !SettingsCanStart(&state),
-        "disabling unlisted rates preserves 30fps visibly but blocks unsupported Start");
-    Require(GetWindowTextLengthW(state.unlistedFpsStatus)>0,
-        "disabling unlisted rates explains the unavailable selection");
+    g_settings.allowUnlistedFps=false;
     g_settings.videoFrameRate=0;
     Require(!RequestsExactCaptureRate(),"automatic frame rate does not enable direct-request policy");
+    SendMessageW(state.frameRateCombo,CB_SETCURSEL,0,0);
     state.pixelFormats.push_back({VideoPixelFormat::Nv12,30});
+    state.pixelFormats.push_back({VideoPixelFormat::Nv12,40});
     PopulateFrameRateCombo(&state);
-    Require(rateRows(30)==1 && modeQueryCalls==countBefore,
-        "driver-listed 30fps remains available with opt-in off and no extra queries");
-    SendMessageW(state.frameRateCombo,CB_SETCURSEL,2,0);
-    SendMessageW(state.unlistedFpsCheck,BM_SETCHECK,BST_CHECKED,0);
-    PopulateFrameRateCombo(&state);
-    Require(rateRows(30)==1,"driver-listed 30fps is not duplicated when opted in");
-    UpdateVideoCapabilityStatus(&state);
-    Require(GetWindowTextLengthW(state.unlistedFpsStatus)==0,
-        "driver-listed 30fps never appears as a synthetic request");
-    SendMessageW(state.unlistedFpsCheck,BM_SETCHECK,BST_UNCHECKED,0);
+    Require(rateRows(30)==1 && rateRows(40)==1 && !rateRows(forced30) && !rateRows(forced40) &&
+            modeQueryCalls==countBefore,
+        "driver-reported 30/40 fps do not get duplicate forced rows or trigger extra queries");
+    state.pixelFormats.pop_back();
     state.pixelFormats.pop_back();
     SendMessageW(state.frameRateCombo,CB_SETCURSEL,0,0); // Deliberately return to Auto for sizing tests.
     for (int i = 0; i < 50; ++i) {
@@ -1290,7 +1373,9 @@ static void TestSettingsModeFlow() {
     complete();
     Require(modeQueryCalls == 2 && state.pixelFormats.front().selectedFps == 60,
         "only the capture field changes the capability query");
-    Require(SelectedCaptureFrameRate(&state)==60, "a supported asynchronous mode selects a fixed 60 fps under VSR");
+    Require(SelectedCaptureFrameRate(&state)==llcv::settings::kVsrAutoCaptureRate &&
+        rateRows(60)==1 && SettingsCanStart(&state),
+        "an asynchronous mode refresh restores capped Auto while keeping manual 60 available under VSR");
     SendMessageW(state.videoCombo,CB_SETCURSEL,0,0);
     SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_VIDEO,CBN_SELCHANGE),0);
     Require(modeQueryCalls == 2 && !state.videoModesPending &&
@@ -1978,7 +2063,6 @@ int main(int argc, char** argv) {
         TestPlaybackPowerBroadcastRouting();
         TestSettingsController();
         TestExplicitCaptureRateSelection();
-        TestFrameOptionsRedraw();
         TestSettingsShortcutStatusRefresh();
         TestSettingsAudioTransitions();
         TestSettingsBufferModeTransitions();

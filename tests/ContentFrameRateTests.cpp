@@ -1,4 +1,5 @@
 #include "diagnostics/ContentFrameRateMonitor.h"
+#include "capture/AdaptiveCaptureSession.h"
 #include "video/HdmiAutoCaptureProbe.h"
 #include "video/Vfg120Cadence.h"
 
@@ -608,6 +609,18 @@ void CheckHdmiReconnectionPolicy() {
         Require(replay(probe,repeats,1'000'000)==(detected==60 || detected==30 ? 60 : 0) &&
             probe.DetectedRate()==detected,"only stable 30 or 60 fps content asks for 60 Hz capture");
     }
+    for (int notification : {0,1}) {
+        Probe returning(120);
+        returning.OnFrame(1'000'000,0);
+        returning.AnnounceRate(60);
+        returning.OnFrame(2'000'000,2'000'000);
+        Require(returning.ConnectedRateChanged(),"recording defers a 60 Hz announcement");
+        if (!notification) returning.AnnounceRate(120);
+        returning.OnFrame(3'000'000,3'000'000);
+        if (notification) returning.AnnounceRate(120);
+        Require(replay(returning,2,3'008'333)==60 && returning.DetectedRate()==60,
+                "return to 120 resumes probing whether the new type accompanies or follows the first frame");
+    }
     Probe deferred(120);
     const auto at=[](int i) { return 1'000'000+i*1'000'000LL/120; };
     Require(replay(deferred,2,at(0))==60 && deferred.WantsPicture(at(410)),
@@ -681,6 +694,18 @@ void CheckHdmiReconnectionPolicy() {
 } // namespace
 
 int main(int argc, char** argv) {
+    {
+        llcv::capture::AdaptiveCaptureSession session;
+        Require(session.Rate()==120 && session.Advance(false,0,true) &&
+                session.Rate()==60 && session.RejectedRate()==120,
+                "60-only device gets a single fallback");
+        Require(!session.Advance(false,0,true), "no repeated failed graph opens");
+        Require(session.Advance(true,120,false) && session.RejectedRate()==0 &&
+                session.Advance(true,60,false) && session.Advance(false,0,true) &&
+                session.Rate()==120 && session.RejectedRate()==60,
+                "after a signal change fall back to the last running graph");
+        Require(!session.Advance(false,0,false), "unrelated failures do not retry");
+    }
     if (argc==2 && std::string_view(argv[1])=="--check-hdmi-auto") { CheckHdmiReconnectionPolicy(); return 0; }
     if (argc==2 && std::string_view(argv[1])=="--check-startup") { CheckAutoStartup(false); return 0; }
     if (argc==2 && std::string_view(argv[1])=="--check-fhd-detection") { CheckFhdDetection(); return 0; }

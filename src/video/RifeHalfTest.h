@@ -1,5 +1,5 @@
 #pragma once
-// Private, profile-isolated test build only. No persisted settings keys.
+// Shared playback interface for bundled interpolation and diagnostic builds.
 #include <windows.h>
 #include <d3d11.h>
 #include <atomic>
@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include "video/RifeHistoryPolicy.h"
+#include "video/InterpolationTimingPolicy.h"
 #include "video/VfgGpuProbe.h"
 #ifdef LLCV_INTERPOLATION_RELEASE
 #include "video/VfgRuntimeInstall.h"
@@ -63,7 +64,6 @@ constexpr bool SupportsInput(Scale mode,int width,int height){
     if(IsVfg(mode))return (width==1920&&height==1080)||(width==2560&&height==1440)||(width==3840&&height==2160);
     return SupportedSize(width,height);
 }
-constexpr int64_t CompletionDeadlineUs(int64_t arrival,int64_t submitted,int fps,bool quality){return quality?submitted+200000:fps>0?arrival+500000/fps:arrival;}
 constexpr size_t ScaleIndex(Scale s){for(size_t i=0;i<Scales.size();++i)if(Scales[i]==s)return i;return 0;}
 #ifdef LLCV_RIFE_TRAJECTORY
 #ifdef LLCV_RIFE_UHD_PROBE

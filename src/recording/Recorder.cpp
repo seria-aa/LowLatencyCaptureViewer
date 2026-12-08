@@ -29,6 +29,9 @@ using Microsoft::WRL::ComPtr;
 Recorder recorder;
 namespace {
 constexpr DWORD kAudioBufferBytes=19200; // 100 ms of 48 kHz PCM16 stereo.
+// Leave room for the maximum discontinuity padding (1 s) plus a normal
+// callback. The remaining 21 slots cover a full 24 fps frame even at 2 ms.
+constexpr size_t kResumeAudioReserve=1+192000/kAudioBufferBytes;
 void Check(HRESULT hr) { if (FAILED(hr)) throw hr; }
 ComPtr<IMFMediaType> Type() {
     ComPtr<IMFMediaType> t; Check(MFCreateMediaType(&t)); return t;
@@ -102,6 +105,7 @@ bool Recorder::Start(const std::wstring& path,const Options* options) {
     recordingStartedMs_=0;recordingStoppedMs_=0;
     TrackWorkerActivity(WorkerActivity::Starting);
     pauseGeneration_=0;
+    resumedVideoGeneration_=0;
     {
         std::lock_guard status(statusMutex_);snapshot_={};snapshot_.path=path;
         pausedSinceMs_=totalPausedMs_=0;
@@ -121,38 +125,54 @@ bool Recorder::Start(const std::wstring& path,const Options* options) {
     const bool nv12=video_.format==settings::VideoPixelFormat::Nv12;
     const bool yuy2=video_.format==settings::VideoPixelFormat::Yuy2;
     const bool mjpeg=video_.format==settings::VideoPixelFormat::Mjpeg;
-    if(rgb && video_.color.present &&
-       ((video_.color.primaries && video_.color.primaries!=2) ||
-        (video_.color.transferFunction && video_.color.transferFunction!=4 &&
-         video_.color.transferFunction!=5 && video_.color.transferFunction!=7))){
+    if (!Valid(options_)) {
         Fail(MF_E_INVALIDMEDIATYPE,Operation::Input);phase_=Phase::Failed;return false;
     }
-    if (!Valid(options_) || !video_.valid || (!nv12 && !yuy2 && !mjpeg && !rgb) || video_.color.hdr10() ||
+    const bool unsupportedRgbColor=rgb && video_.color.present &&
+        ((video_.color.primaries && video_.color.primaries!=2) ||
+         (video_.color.transferFunction && video_.color.transferFunction!=4 &&
+          video_.color.transferFunction!=5 && video_.color.transferFunction!=7));
+    if (!video_.valid || (!nv12 && !yuy2 && !mjpeg && !rgb) || video_.color.hdr10() || unsupportedRgbColor ||
         video_.width<=0 || video_.height<=0 || video_.width>3840 || video_.height>2160 ||
         video_.width%2 || video_.height%2 || video_.fps<=0 || video_.fps>240 ||
         (!mjpeg && video_.stride<static_cast<UINT32>(video_.width*(rgb?(rgb24?3:4):(yuy2?2:1)))) ||
-        (video_.interlace & 1) || audio_.channels!=2 || audio_.containerBits!=16 ||
+        (video_.interlace & 1)) {
+        Fail(UnsupportedVideoRecording,Operation::Input);phase_=Phase::Failed;return false;
+    }
+    if (audio_.channels!=2 || audio_.containerBits!=16 ||
         audio_.validBits!=16 ||
         audio_.encoding!=capture_audio::Encoding::IntegerPcm || audio_.blockAlign!=4) {
-        Fail(MF_E_INVALIDMEDIATYPE,Operation::Input);phase_=Phase::Failed;return false;
+        Fail(UnsupportedAudioRecording,Operation::Input);phase_=Phase::Failed;return false;
     }
     try {
         videoCount_=0; audioCount_=0;
         audioAnchor_=previousAudioSourceEnd_=previousAudioArrivalEnd_=-1; audioFrames_=0;
         videoLimiter_={options_.maxFps && options_.maxFps<video_.fps?options_.maxFps:0,video_.fps};
+        lastArrivalVideoStart_=-1;
         busy_=true;
         worker_=std::thread(&Recorder::Run,this,path);
         return true;
     } catch (...) { busy_=false;Fail(E_OUTOFMEMORY);phase_=Phase::Failed;return false; }
 }
+uint64_t Recorder::PausedTimeMs(uint64_t generation, uint64_t now) const noexcept {
+    if(!pausedSinceMs_)return totalPausedMs_;
+    // Resume changes the button immediately. The file timeline and its clock
+    // both stay at the cut until video returns, even if PCM keeps arriving.
+    const auto end=!(generation&1) && resumedVideoGeneration_.load(std::memory_order_acquire)==generation
+        ? (std::min)(now,resumedVideoAtMs_.load(std::memory_order_relaxed)) : now;
+    return totalPausedMs_+(end>=pausedSinceMs_?end-pausedSinceMs_:0);
+}
 bool Recorder::SetPaused(bool paused) {
     std::lock_guard life(lifecycle_);
     if(!busy_ || stop_ || phase_!=Phase::Recording)return false;
     std::lock_guard status(statusMutex_);
-    if(bool(pauseGeneration_.load()&1)==paused)return true;
-    const auto now=GetTickCount64();
-    if(paused)pausedSinceMs_=now;
-    else {totalPausedMs_+=now-pausedSinceMs_;pausedSinceMs_=0;}
+    const auto generation=pauseGeneration_.load();
+    if(bool(generation&1)==paused)return true;
+    if(paused){
+        const auto now=GetTickCount64();
+        totalPausedMs_=PausedTimeMs(generation,now);
+        pausedSinceMs_=now;
+    }
     ++pauseGeneration_;
     SetEvent(wake_);
     return true;
@@ -212,7 +232,7 @@ void Recorder::PushAudioChunks(const BYTE* data, long length, LONGLONG start, ui
     pending.published=true;
     queue.write.store(write+count,std::memory_order_release);SetEvent(wake_);
 }
-void Recorder::Push(bool video, IMediaSample* sample) noexcept {
+void Recorder::Push(bool video, IMediaSample* sample, int announcedVideoFps) noexcept {
     const auto session=session_.load(std::memory_order_acquire);
     if (!Recording()) return;
     struct Guard {
@@ -225,14 +245,25 @@ void Recorder::Push(bool video, IMediaSample* sample) noexcept {
     LONGLONG start=0,end=0; BYTE* data=nullptr;
     size_t missingAudioFrames=0;
     const HRESULT timeHr=arrivalClock_?S_OK:(sample?sample->GetTime(&start,&end):E_POINTER);
+    // A deferred HDMI reconnect changes the input clock, not the encoder rate.
+    if(video && announcedVideoFps>0 && announcedVideoFps!=videoLimiter_.inputFps) {
+        const int ceiling=options_.maxFps;
+        videoLimiter_={ceiling && announcedVideoFps>ceiling ? ceiling : 0,announcedVideoFps};
+    }
     if (arrivalClock_) {
         start=std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count()/100;
         // The timestamp describes the start of the delivered packet/frame.
         // Both streams use one clock; never mix driver time and arrival time.
-        const LONGLONG duration=video?10000000LL/video_.fps:
+        const LONGLONG duration=video?10000000LL/videoLimiter_.inputFps:
             (sample?static_cast<LONGLONG>(sample->GetActualDataLength()/4)*10000000/48000:0);
         end=start;start-=duration;
+        // An early first 60 Hz packet can overlap the last 120 Hz timestamp.
+        // Correct only this packet, without shifting the common clock.
+        if (video && start<=lastArrivalVideoStart_) {
+            start=lastArrivalVideoStart_+(end-lastArrivalVideoStart_)/2;
+            if (start<=lastArrivalVideoStart_) return;
+        }
         if (!video && sample) {
             // Arrival jitter must not punch gaps into otherwise contiguous PCM.
             // Anchor once to the common clock, then advance by sample count.
@@ -312,7 +343,7 @@ void Recorder::Push(bool video, IMediaSample* sample) noexcept {
             }
             packedBytes=mjpeg?static_cast<size_t>(length):row*rows;
             p.duration=videoLimiter_.fps?10000000LL/videoLimiter_.fps:
-                (end>start?end-start:10000000LL/video_.fps);
+                (arrivalClock_ || end<=start ? 10000000LL/videoLimiter_.inputFps : end-start);
         } else {
             if (length%4) { Fail(E_INVALIDARG,Operation::Input); return; }
             packedBytes=static_cast<size_t>(length);
@@ -327,6 +358,11 @@ void Recorder::Push(bool video, IMediaSample* sample) noexcept {
         else for(size_t y=0;y<rows;++y)std::memcpy(target+y*row,data+y*video_.stride,row);
         Check(buffer->Unlock());Check(buffer->SetCurrentLength(static_cast<DWORD>(packedBytes)));
         p.buffer=std::move(buffer);p.video=video;
+        if(video && arrivalClock_)lastArrivalVideoStart_=start;
+        if(video && pauseGeneration && resumedVideoGeneration_.load(std::memory_order_relaxed)!=pauseGeneration){
+            resumedVideoAtMs_.store(GetTickCount64(),std::memory_order_relaxed);
+            resumedVideoGeneration_.store(pauseGeneration,std::memory_order_release);
+        }
         queue.write.store(write+1,std::memory_order_release); SetEvent(wake_);
     } catch (HRESULT hr) { Fail(hr);
     } catch (...) { Fail(E_OUTOFMEMORY); }
@@ -356,6 +392,7 @@ void Recorder::Run(std::wstring path) {
     bool mf=false;
     ComPtr<IMFSinkWriter> writer;
     ComPtr<IMFByteStream> bytes;
+    RecordingFilePin newFile;
     std::shared_ptr<RecordingArchive> archive;
     std::unique_ptr<RecordingTimeline> timeline;
     RecordingScaler scaler;
@@ -367,10 +404,12 @@ void Recorder::Run(std::wstring path) {
     Operation operation=Operation::Storage;
     std::wstring folder;
     try {
+        if(stop_)throw HRESULT_FROM_WIN32(ERROR_CANCELLED);
         Check(com); Check(MFStartup(MF_VERSION,MFSTARTUP_LITE)); mf=true;
         std::error_code error;
         const auto absolute=std::filesystem::absolute(std::filesystem::path(path),error);
         if(error)Check(HRESULT_FROM_WIN32(static_cast<DWORD>(error.value())));
+        path=absolute.wstring();
         folder=absolute.parent_path().wstring();
         std::filesystem::create_directories(folder,error);
         if(error)Check(HRESULT_FROM_WIN32(static_cast<DWORD>(error.value())));
@@ -452,8 +491,10 @@ void Recorder::Run(std::wstring path) {
         const bool preserveColor=mjpeg;
 #endif
         // Keep writer backpressure ON, but exclusively on this worker.
-        Check(CreateRecordingFile(path.c_str(),attrs.Get(),&bytes,&writer,options_.codec,&options_,&archive,preserveColor));
-        if(archive){std::lock_guard status(statusMutex_);snapshot_.path=archive->CurrentPath();}
+        if(stop_)throw HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        Check(CreateRecordingFile(path.c_str(),attrs.Get(),&bytes,&writer,options_.codec,&options_,&archive,preserveColor,&newFile));
+        {std::lock_guard status(statusMutex_);snapshot_.path=archive?archive->CurrentPath():path;}
+        if(stop_)throw HRESULT_FROM_WIN32(ERROR_CANCELLED);
         operation=Operation::Encoder;
         auto output=Type();
         Check(output->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video));
@@ -509,7 +550,8 @@ void Recorder::Run(std::wstring path) {
             }
             const size_t vr=videoQueue_.read.load(), ar=audioQueue_.read.load();
             const bool hasVideo=vr!=videoQueue_.write.load(std::memory_order_acquire);
-            const bool hasAudio=ar!=audioQueue_.write.load(std::memory_order_acquire);
+            const size_t audioWrite=audioQueue_.write.load(std::memory_order_acquire);
+            const bool hasAudio=ar!=audioWrite;
             if (!hasVideo && !hasAudio) {
                 if (ReadyToFinalizeRecording(stop_,phase_,producers_,vr,videoQueue_.write,ar,audioQueue_.write)) break;
                 TrackWorkerActivity(WorkerActivity::Waiting);
@@ -517,11 +559,19 @@ void Recorder::Run(std::wstring path) {
                 if(wait==WAIT_FAILED)Check(HRESULT_FROM_WIN32(GetLastError()));
                 continue;
             }
-            // A resumed epoch is anchored on its first video frame. Retain the
-            // bounded PCM prefix until that shared cut is known.
+            // Video anchors each resume. Keep a rolling PCM tail for packets
+            // straddling that cut, leaving room for incoming bursts.
+            // Map drops older unanchored packets without advancing either clock.
             const bool resumeAudio=hasAudio&&pauseTimeline.NeedsVideo(audioQueue_.packets[ar%audioQueue_.packets.size()].pauseGeneration);
-            if(resumeAudio&&!hasVideo&&!stop_){
-                WaitForSingleObject(wake_,10);continue;
+            if(resumeAudio&&!hasVideo){
+                if(audioWrite-ar+kResumeAudioReserve<=audioQueue_.packets.size() &&
+                   (!stop_ || phase_==Phase::Recording || producers_.load()!=0)){
+                    TrackWorkerActivity(WorkerActivity::Waiting);
+                    if(WaitForSingleObject(wake_,1000)==WAIT_FAILED)Check(HRESULT_FROM_WIN32(GetLastError()));
+                    continue;
+                }
+                // A last in-flight video may have arrived since the first read.
+                if(vr!=videoQueue_.write.load(std::memory_order_acquire))continue;
             }
             const bool takeVideo=hasVideo && (resumeAudio || !hasAudio ||
                 videoQueue_.packets[vr%videoQueue_.packets.size()].time<=
@@ -606,17 +656,25 @@ void Recorder::Run(std::wstring path) {
                 operation=Operation::Write;
                 TrackWorkerActivity(p.video?WorkerActivity::WriteVideo:WorkerActivity::WriteAudio);
                 Check(timeline->Push(writer.Get(),p.video,sample.Get()));
-                (p.video?videoCount_:audioCount_).fetch_add(1);
+                // Once either track has started, the first file must survive
+                // shutdown, including when the archive rotates to a new part.
+                if ((p.video?videoCount_:audioCount_).fetch_add(1)==0) newFile.Reset();
             }
             p.buffer.Reset();
         }
-    } catch (HRESULT hr) { Fail(hr,operation); }
+    } catch (HRESULT hr) {
+        if(hr!=HRESULT_FROM_WIN32(ERROR_CANCELLED) || !stop_ || begun)Fail(hr,operation);
+    }
       catch (...) { Fail(E_OUTOFMEMORY,operation); }
     Stop();
     // A callback that observed Phase::Recording may still own its ring slot.
     // Do not let Start/Configure recycle storage until it has left.
     while (producers_.load(std::memory_order_acquire)!=0) Sleep(1);
-    if (begun) {
+    // A second F9 can win just before or after admission opens. Only a clean
+    // stop with neither track started is a cancellation, never an input error
+    // or a partial recording which may still be recoverable.
+    const bool cancelled=SUCCEEDED(result_) && failure_==Failure::None && !videoCount_ && !audioCount_;
+    if (begun && !cancelled) {
         TrackWorkerActivity(WorkerActivity::Finalizing);
         const HRESULT pending=timeline->Finish(writer.Get());
         if(FAILED(pending))Fail(pending,Operation::Write);
@@ -630,7 +688,12 @@ void Recorder::Run(std::wstring path) {
     }
     writer.Reset();
     timeline.reset();
-    if(bytes) {
+    if(bytes && cancelled){
+        const HRESULT closed=archive?archive->Close():bytes->Close();
+        bytes.Reset();
+        const HRESULT discarded=FAILED(closed)?closed:newFile.DiscardCancelled();
+        if(FAILED(discarded)){finalizeResult_=discarded;Fail(discarded,Operation::Finalize);}
+    }else if(bytes) {
         const HRESULT flush=archive?archive->Flush():bytes->Flush();
         if(FAILED(flush)){finalizeResult_=flush;Fail(flush,Operation::Finalize);}
         if(archive)path=archive->CurrentPath();
@@ -656,23 +719,27 @@ void Recorder::Run(std::wstring path) {
     archive.reset(); // Join storage after all split files close, before MFShutdown.
     if (mf) MFShutdown();
     if (SUCCEEDED(com)) CoUninitialize();
-    phase_=SUCCEEDED(result_)?Phase::Saved:Phase::Failed;
+    if(cancelled && SUCCEEDED(result_)){
+        std::lock_guard status(statusMutex_);
+        snapshot_.path.clear();
+        phase_=Phase::Cancelled;
+    }else phase_=SUCCEEDED(result_)?Phase::Saved:Phase::Failed;
     busy_=false;
 }
 Snapshot Recorder::GetSnapshot() const {
     Snapshot value;
-    uint64_t paused=0,pausedSince=0;
     {
         std::lock_guard status(statusMutex_);value=snapshot_;
-        paused=totalPausedMs_;pausedSince=pausedSinceMs_;
+        const auto generation=pauseGeneration_.load();
+        const auto start=recordingStartedMs_.load(),stop=recordingStoppedMs_.load();
+        const auto end=stop?stop:GetTickCount64();
+        const auto paused=PausedTimeMs(generation,end);
+        value.elapsedMs=start && end>=start && end-start>=paused ? end-start-paused:0;
+        value.paused=(generation&1)!=0;
     }
     value.busy=Busy();value.phase=phase_.load();value.failure=failure_.load();
     value.result=Result();value.finalizeResult=finalizeResult_.load();
-    const auto start=recordingStartedMs_.load(),stop=recordingStoppedMs_.load();
-    const auto end=stop?stop:GetTickCount64();
-    if(pausedSince && end>=pausedSince)paused+=end-pausedSince;
-    value.elapsedMs=start && end>=start && end-start>=paused ? end-start-paused:0;
-    value.paused=value.busy && value.phase==Phase::Recording && (pauseGeneration_.load()&1)!=0;
+    value.paused=value.busy && value.phase==Phase::Recording && value.paused;
     return value;
 }
 void Recorder::UpdateStorage(IMFByteStream* stream) {

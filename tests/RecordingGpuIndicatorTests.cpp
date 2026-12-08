@@ -241,6 +241,9 @@ void TestOffscreenTexture() {
         transition.phase = Phase::Finalizing;
         Expect(fits(presentation::Build(transition, english).title.c_str(), english ? 136.f : 72.f),
             "finalizing caption fits its narrower card");
+        transition.phase = Phase::Cancelled;
+        Expect(fits(presentation::Build(transition, english).title.c_str(), english ? 140.f : 72.f),
+            "cancellation fits a single-line card");
         Expect(fits(english ? L"Open video" : L"영상 열기", english ? 80.f : 68.f) &&
                fits(english ? L"Open folder" : L"폴더 열기", english ? 80.f : 68.f),
             "both saved actions fit their compact cells");

@@ -173,7 +173,7 @@ bool SettingsTheme::IsSecondary(HWND hwnd) const {
     if(hwnd==c.recStatus||hwnd==c.recSpace||hwnd==c.recNote||hwnd==c.recSplitHint)return true;
 #endif
     return hwnd == c.pageSubtitle || hwnd == c.videoCapabilityStatus || hwnd == c.captureAudioStatus ||
-        hwnd == c.vsrStatus || hwnd == c.screenshotHelp || hwnd == c.skipStartupHint || hwnd == c.frameOptionsHint ||
+        hwnd == c.vsrStatus || hwnd == c.screenshotHelp || hwnd == c.skipStartupHint ||
         hwnd == c.preventSleepHint ||
         hwnd == c.versionWatermark || hwnd == c.fullscreenCursorHint || hwnd == c.fullscreenPositionHint ||
 #ifndef LLCV_DOLBY_CAPTURE
@@ -186,21 +186,13 @@ bool SettingsTheme::IsCardControl(HWND hwnd) const {
     const auto& c = *controls_;
     // Decoration follows the same functional grouping as the native controls;
     // it is never a child window and therefore cannot cover/capture input.
-    return hwnd && ((c.frameOptionsOpen &&
-        (hwnd == c.frameOptionsTitle || hwnd == c.frameOptionsClose || hwnd == c.frameOptionsHint ||
-         hwnd == c.unlistedFpsCheck || hwnd == c.capture40Check || hwnd == c.capture40Help)) ||
+    return hwnd && (
         hwnd == c.guideShortcutsTitle || hwnd == c.shortcutResetButton || hwnd == c.shortcutListToggle || hwnd == c.guideVideoHint ||
         std::find(c.guideKeys.begin(), c.guideKeys.end(), hwnd) != c.guideKeys.end() ||
         std::find(c.guideDescriptions.begin(), c.guideDescriptions.end(), hwnd) != c.guideDescriptions.end());
 }
 void SettingsTheme::PaintCards(HDC dc) {
     const auto& c = *controls_;
-    if (c.frameOptionsOpen) {
-        // Share the actual padded control bounds with outside-click handling.
-        const RECT bounds = SettingsFrameOptionsBounds(&c, owner_);
-        if (!IsRectEmpty(&bounds))
-            Rounded(dc, bounds, palette_.kCard, palette_.kCardEdge, Pixels(kCornerDiameterDip));
-    }
     // Video options share the page background, like capture/monitor fields.
     // Avoid nested cards around ordinary fields and screenshot actions.
     RECT bounds{};
@@ -555,7 +547,8 @@ bool SettingsTheme::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam, LR
         const bool card = IsCardControl(child);
         const COLORREF bg = nav ? palette_.kSidebar : field ? palette_.kControl : card ? palette_.kCard : palette_.kBackground;
         const COLORREF fg = !IsWindowEnabled(child) ? palette_.kDisabled :
-            (key || child == controls_->unlistedFpsStatus) ? palette_.kAccent : IsHeading(child) ? palette_.kText :
+            (key || child == controls_->unlistedFpsStatus || child == controls_->startAudioWarning)
+                ? palette_.kAccent : IsHeading(child) ? palette_.kText :
             IsSecondary(child) ? palette_.kSecondary : palette_.kText;
         SetTextColor(dc, fg); SetBkColor(dc, bg); SetBkMode(dc, TRANSPARENT);
         result = reinterpret_cast<LRESULT>(nav ? sidebar_ : field ? surface_ : card ? card_ : background_);

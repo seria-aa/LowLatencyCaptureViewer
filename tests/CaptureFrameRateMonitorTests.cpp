@@ -1,4 +1,5 @@
 #include "diagnostics/CaptureFrameRateMonitor.h"
+#include "diagnostics/PlaybackDiagnostics.h"
 
 #include <cstdio>
 #include <limits>
@@ -29,6 +30,21 @@ struct Feed {
 };
 
 static void TestRates() {
+    {
+        using Rates = llcv::diagnostics::PlaybackDiagnostics;
+        Rates rates;
+        const auto at = [&](int second, uint64_t frames, bool active = true) {
+            return rates.Observe(Rates::Clock::time_point{} + std::chrono::seconds(second),
+                                 second * 1000, frames, 2 * frames, 60, active);
+        };
+        Check(at(1, 300).inputFps == 0, "no startup sample");
+        auto sample = at(2, 360);
+        Check(sample.inputFps == 60 && sample.presentFps == 120, "capture and presentation are independent");
+        Check(at(3, 4).presentFps == 0, "restarting counters cannot wrap");
+        Check(at(4, 64, false).inputFps == 0 && at(6, 184).presentFps == 0,
+              "do not average through hidden OSD time");
+        Check(at(7, 244).inputFps == 60, "resume after a fresh interval");
+    }
     for (int fps : {24, 25, 30, 40, 50, 60, 90, 100, 120, 144, 240}) {
         Feed feed(fps);
         for (unsigned i = 0; i < 120; ++i) {

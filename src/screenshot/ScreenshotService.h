@@ -2,6 +2,7 @@
 #include "ScreenshotPixels.h"
 #include <windows.h>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -34,7 +35,8 @@ public:
     Service(const Service&) = delete;
     Service& operator=(const Service&) = delete;
     // Start/Stop and Submit belong to the capture thread. Request/TakeResult
-    // belong to the UI thread. Stop only after the final Submit has returned.
+    // belong to the UI thread. Starting another graph in the same session
+    // preserves requests and saves in flight. Stop after the final graph.
     bool Start(unsigned width, unsigned height, Format format, std::wstring directory, bool topDown = true) noexcept;
     void Stop() noexcept;
     // UI can signal cancellation immediately; joining stays on capture thread.
@@ -51,7 +53,11 @@ private:
     std::atomic<ULONGLONG> requestedAt_{0};
     std::thread thread_;
     HANDLE event_ = nullptr;
-    std::vector<std::uint8_t> raw_;
+    // A reconnect can negotiate a larger pixel format while the worker is
+    // still encoding. Only that case needs a second allocation.
+    std::shared_ptr<std::vector<std::uint8_t>> raw_;
+    std::shared_ptr<const std::vector<std::uint8_t>> snapshot_;
+    Description layout_{};
     Description desc_{};
     std::wstring directory_;
     bool clipboard_ = false;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CaptureRateSettings.h"
 #include "SettingsView.h"
 #include "DisplayMonitorSelection.h"
 #include "settings/AppSettings.h"
@@ -8,6 +9,11 @@
 namespace llcv::capture { struct DeviceInfo; }
 
 namespace llcv::settings_ui {
+inline constexpr int kForcedChoices[]{settings::kForced40Fps,settings::kForced30Fps};
+inline const wchar_t* ForcedCaptureRateLabel(int choice, bool english) {
+    return choice==settings::kForced40Fps ? (english?L"40 fps (forced)":L"40 fps (강제)")
+                                          : (english?L"30 fps (forced)":L"30 fps (강제)");
+}
 
 namespace control_id {
 inline constexpr int IDC_SETTINGS_AUDIO = 2001;
@@ -68,17 +74,12 @@ inline constexpr int IDC_SETTINGS_THEME = 2053;
 inline constexpr int IDC_SETTINGS_ROUNDED_CORNERS = 2054;
 inline constexpr int IDC_SETTINGS_SECTION = 2055;
 inline constexpr int IDC_SETTINGS_PREVENT_SLEEP = 2056;
-inline constexpr int IDC_SETTINGS_CAPTURE_40 = 2057;
-inline constexpr int IDC_SETTINGS_CAPTURE_40_HELP = 2058;
 inline constexpr int IDC_SETTINGS_LS_GUIDE = 2059;
 inline constexpr int IDC_SETTINGS_SHORTCUT_RESET = 2060;
 inline constexpr int IDC_SETTINGS_SHORTCUT_LIST = 2094;
 inline constexpr int IDC_SETTINGS_FULLSCREEN_POSITION = 2061;
-inline constexpr int IDC_SETTINGS_UNLISTED_FPS = 2078;
 inline constexpr int IDC_SETTINGS_SDR_RANGE = 2079;
 inline constexpr int IDC_SETTINGS_SDR_RANGE_HELP = 2080;
-inline constexpr int IDC_SETTINGS_FRAME_OPTIONS = 2081;
-inline constexpr int IDC_SETTINGS_FRAME_OPTIONS_CLOSE = 2082;
 inline constexpr int IDC_SETTINGS_CREATE_REPORT = 2084;
 inline constexpr int IDC_SETTINGS_CMAA_QUALITY = 2085;
 inline constexpr int IDC_SETTINGS_RELEASE_NOTES = 2086;
@@ -121,6 +122,15 @@ void PopulateCaptureDevicePicker(HWND picker, std::span<const capture::DeviceInf
                                  const std::wstring& selected, bool audio, bool english);
 void PopulateNisSharpnessPicker(HWND picker, int selectedPercent);
 int SelectedNisSharpness(HWND picker);
+inline const wchar_t* CappedAutomaticCaptureRateLabel(bool english) {
+    return english ? L"Auto (up to 60 fps)" : L"자동 (최대 60 fps)";
+}
+inline const wchar_t* AutoDetectFpsLabel(bool english, bool available) {
+    if (available) return english ? L"Auto-detect FPS" : L"FPS 자동 인식";
+    return english ? L"Auto-detect FPS (unavailable)" : L"FPS 자동 인식 (지원 안 됨)";
+}
+void PopulateCaptureRatePicker(HWND picker, bool english, RateProfile profile, int desired,
+                               std::span<const int> rates, bool allowDetection);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
 void PopulateRifeCaptureRatePicker(HWND picker, bool english, int rate, std::span<const int> detectedRates,
                                    bool allowDetection = true);

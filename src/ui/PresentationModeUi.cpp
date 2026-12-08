@@ -56,4 +56,20 @@ const wchar_t* CompatibilityLabel(bool english) {
                    : L"호환성 출력 (Blt · VSync)";
 }
 
+const wchar_t* PlaybackModeLabel(settings::PresentationMode configured, bool exclusiveActive, bool english) {
+    using settings::PresentationMode;
+    if (exclusiveActive) return english ? L"Exclusive fullscreen" : L"독점 전체화면";
+    if (configured==PresentationMode::Compatibility) return english ? L"Compatibility" : L"호환성 출력";
+    if (configured==PresentationMode::VSync) return L"VSync";
+    return english ? L"Low latency" : L"저지연";
+}
+
+const wchar_t* PresentTearingSuffix(PresentTearing state, bool english) {
+    switch (state) {
+    case PresentTearing::On: return english ? L" · Tearing on" : L" · Tearing 켜짐";
+    case PresentTearing::Off: return english ? L" · Tearing off" : L" · Tearing 꺼짐";
+    default: return L"";
+    }
+}
+
 }  // namespace llcv::presentation_ui

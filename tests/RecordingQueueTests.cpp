@@ -294,6 +294,24 @@ struct RecorderTestAccess {
 
     static void Run() {
         using Format = settings::VideoPixelFormat;
+        {
+            Recorder subject;
+            Prepare(subject,Format::Nv12,false);
+            subject.arrivalClock_=true;
+            subject.options_.maxFps=0;
+            auto sample=MakeSample(4096);
+            LONGLONG last=-1;
+            for (int announced : {60,120,0,60,0}) {
+                Fill(subject,*sample.Get(),0);
+                subject.Push(true,sample.Get(),announced);
+                const auto packet=Pop(subject);
+                Expect(packet.time>last,"back-to-back rate transitions keep arrival timestamps increasing");
+                Expect(packet.duration==10000000LL/subject.videoLimiter_.inputFps &&
+                       (!announced || subject.videoLimiter_.inputFps==announced),
+                       "arrival clock follows the announced rate until the next change");
+                last=packet.time;
+            }
+        }
         for (const auto format : {Format::Nv12, Format::Yuy2, Format::Mjpeg}) {
             BurstAndPause(format, false);
             if (format != Format::Mjpeg) BurstAndPause(format, true);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "settings/AppSettings.h"
+#include "video/InterpolationTimingPolicy.h"
 #include <cstdint>
 #include <dxgi1_5.h>
 
@@ -39,20 +40,9 @@ constexpr DWORD VfgOriginalWaitMs(unsigned refreshHz) {
     return (2000 + refreshHz - 1) / refreshHz + 4;
 }
 
-// Native 60->120 VSync must leave room for the next refresh and the
-// original's draw/submission, rather than spending both on the midpoint.
-constexpr std::int64_t VfgOriginalPriorityMidpointUs(std::int64_t halfCaptureUs,
-                                                     unsigned refreshHz,
-                                                     std::int64_t originalRenderReserveUs) {
-    if (halfCaptureUs <= 0 || refreshHz <= 1) return 0;
-    const auto refreshUs = (1'000'000LL + refreshHz - 1) / refreshHz;
-    const auto remaining = 2 * halfCaptureUs - refreshUs - originalRenderReserveUs;
-    return remaining <= 0 ? 0 : remaining < halfCaptureUs ? remaining : halfCaptureUs;
-}
-
 class VfgAuto60OriginalBudget {
   public:
-    std::int64_t RenderReserveUs() const { return protectedFrames_ ? 4'000 : 1'000; }
+    std::int64_t RenderReserveUs() const { return protectedFrames_ ? 4'000 : video::kOriginalReserveUs; }
     void OriginalMissed() { protectedFrames_ = kProtectedFrames; }
     void OriginalPresented(std::int64_t slackUs) {
         if (slackUs <= 2'167) OriginalMissed();

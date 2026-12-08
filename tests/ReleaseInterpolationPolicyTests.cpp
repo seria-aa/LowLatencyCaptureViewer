@@ -7,6 +7,7 @@
 #include "video/PlaybackGpu.h"
 #include "ui/SettingsView.h"
 #include "ui/SettingsDialogControls.h"
+#include "ui/RifeShutdownWait.h"
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -17,6 +18,13 @@
 #endif
 
 using namespace llcv::rife_test;
+static_assert(RifeAutoDeadlineUs(100000,60,8333)==CompletionDeadlineUs(100000,100400,60,false));
+static_assert(RifeAutoDeadlineUs(100000,30,16666)==115666);
+static_assert(RifeAutoDeadlineUs(100000,60,8000)==108000);
+static_assert(VfgAutoDeadlineUs(100000,0)==107333);
+static_assert(VfgAutoDeadlineUs(100000,16666)==115666);
+static_assert(llcv::video::AutoOriginalTargetUs(100000,106000,8333)==114333);
+static_assert(llcv::video::AutoOriginalTargetUs(100000,108330,8333)==115666);
 static_assert(!CanGeneratePair(false, 100, 120) &&
               !CanGeneratePair(true, 120, 120) &&
               !CanGeneratePair(true, 121, 120) && CanGeneratePair(true, 119, 120));
@@ -29,6 +37,24 @@ static_assert(SharedFenceProgress(2,2)==SharedFenceState::Ready);
 static_assert(SharedFenceProgress(UINT64_MAX,2)==SharedFenceState::DeviceRemoved);
 static_assert(!VulkanStartupExpired(1,kVulkanStartupLimitUs));
 static_assert(VulkanStartupExpired(1,kVulkanStartupLimitUs+1));
+constexpr bool CheckRifeShutdownChoices() {
+    using namespace llcv::rife_shutdown;
+    int prompts=0, attempts=0;
+    const auto prompt=[&]{++prompts;return true;};
+    if (WaitForCleanup([](DWORD){return WAIT_OBJECT_0;},prompt)!=Action::Join || prompts)
+        return false;
+    if (WaitForCleanup([](DWORD){return WAIT_FAILED;},prompt)!=Action::Join || prompts)
+        return false;
+    if (WaitForCleanup([](DWORD delay){return delay ? WAIT_TIMEOUT : WAIT_OBJECT_0;},prompt)!=Action::Join ||
+        prompts!=1) return false;
+    if (WaitForCleanup([](DWORD){return WAIT_TIMEOUT;},prompt)!=Action::ForceExit ||
+        prompts!=2) return false;
+    return WaitForCleanup([&](DWORD delay) {
+        if (++attempts==1) return delay==kFirstPromptMs ? WAIT_TIMEOUT : WAIT_FAILED;
+        return delay==kWaitAgainMs ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+    }, [&]{++prompts; return prompts>3;})==Action::Join && prompts==3 && attempts==2;
+}
+static_assert(CheckRifeShutdownChoices());
 constexpr bool CheckVfgInputReuse() {
     VfgInputCache cache;
     if(!cache.NeedsCopy(0,1)||!cache.NeedsCopy(1,2))return false;

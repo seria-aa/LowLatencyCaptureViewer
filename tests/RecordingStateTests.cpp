@@ -13,6 +13,8 @@
 namespace llcv::recording {
 struct RecorderTestAccess {
     static bool HasWorker(const Recorder& subject) { return subject.worker_.joinable(); }
+    static uint64_t AudioSamples(const Recorder& subject) { return subject.audioCount_.load(); }
+    static uint64_t VideoSamples(const Recorder& subject) { return subject.videoCount_.load(); }
 };
 }
 
@@ -85,7 +87,8 @@ ComPtr<IMediaSample> Sample(IMemAllocator* allocator, long bytes, LONGLONG time,
     Check(sample->SetTime(&time, &end));
     return sample;
 }
-void Feed(Recorder& recorder, int frames, bool inspectLiveStatus, bool includeAudio = true,bool expectRunning=true) {
+void Feed(Recorder& recorder, int frames, bool inspectLiveStatus, bool includeAudio = true,bool expectRunning=true,
+          LONGLONG offset = 0, int fps = 30, int announcedFps = 0) {
     constexpr long width = 640, height = 360, frameBytes = width * height * 3 / 2;
     ComPtr<IMemAllocator> allocator;
     Check(CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&allocator)));
@@ -93,22 +96,23 @@ void Feed(Recorder& recorder, int frames, bool inspectLiveStatus, bool includeAu
     Check(allocator->SetProperties(&requested, &actual));
     Check(allocator->Commit());
     const auto began = std::chrono::steady_clock::now();
+    const int audioFrames = 48000 / fps;
     for (int frame = 0; frame < frames && recorder.Recording(); ++frame) {
-        std::this_thread::sleep_until(began + std::chrono::nanoseconds(frame * 1000000000LL / 30));
-        const auto time = frame * 10000000LL / 30;
-        auto video = Sample(allocator.Get(), frameBytes, time, 10000000 / 30);
+        std::this_thread::sleep_until(began + std::chrono::nanoseconds(frame * 1000000000LL / fps));
+        const auto time = offset + frame * 10000000LL / fps;
+        auto video = Sample(allocator.Get(), frameBytes, time, 10000000 / fps);
         BYTE* pixels = nullptr;
         Check(video->GetPointer(&pixels));
         std::memset(pixels, 128, frameBytes);
         for (long y = 0; y < height; ++y) for (long x = 0; x < width; ++x)
             pixels[y * width + x] = static_cast<BYTE>(16 + ((x + frame * 3) % 220));
-        recorder.Push(true, video.Get());
+        recorder.Push(true, video.Get(), announcedFps);
         if (includeAudio) {
-            auto audio = Sample(allocator.Get(), 1600 * 4, time, 10000000 / 30);
+            auto audio = Sample(allocator.Get(), audioFrames * 4, time, 10000000 / fps);
             BYTE* bytes = nullptr;
             Check(audio->GetPointer(&bytes));
             auto* pcm = reinterpret_cast<short*>(bytes);
-            for (int i = 0; i < 1600; ++i)
+            for (int i = 0; i < audioFrames; ++i)
                 pcm[i * 2] = pcm[i * 2 + 1] = static_cast<short>(6000 * std::sin(i * 6.283185307179586 / 48));
             recorder.Push(false, audio.Get());
         }
@@ -123,6 +127,22 @@ void Feed(Recorder& recorder, int frames, bool inspectLiveStatus, bool includeAu
         }
     }
     if(expectRunning)Expect(recorder.Recording(), "paced CPU clip does not overflow bounded recording queues");
+}
+void FeedAudioOnly(Recorder& recorder, LONGLONG offset, int count, long packetMs=10) {
+    ComPtr<IMemAllocator> allocator;
+    Check(CoCreateInstance(CLSID_MemoryAllocator,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&allocator)));
+    const long bytes=48*4*packetMs;
+    const auto duration=packetMs*10000LL;
+    ALLOCATOR_PROPERTIES requested{1,bytes,1,0},actual{};
+    Check(allocator->SetProperties(&requested,&actual));
+    Check(allocator->Commit());
+    for(int i=0;i<count && recorder.Recording();++i){
+        auto audio=Sample(allocator.Get(),bytes,offset+i*duration,duration);
+        BYTE* pcm=nullptr;Check(audio->GetPointer(&pcm));
+        std::memset(pcm,0,bytes);
+        recorder.Push(false,audio.Get());
+        Sleep(packetMs);
+    }
 }
 }
 
@@ -151,7 +171,8 @@ int main() {
         recorder.Configure(invalid, audio, {}, false, options);
         Expect(!recorder.Start(invalidFile.wstring()), "unsupported input fails before worker starts");
         auto state = recorder.GetSnapshot();
-        Expect(state.phase == Phase::Failed && state.failure == Failure::InvalidInput && !state.busy && !state.playable,
+        Expect(state.phase == Phase::Failed && state.failure == Failure::InvalidInput &&
+               state.result==llcv::recording::UnsupportedVideoRecording && !state.busy && !state.playable,
                "invalid input has actionable terminal failure without an openable file");
         Expect(!std::filesystem::exists(invalidFile), "unsupported input does not create a misleading empty video");
 
@@ -163,6 +184,18 @@ int main() {
             state.result==llcv::recording::NoCaptureAudioRecording && !state.busy && !state.playable &&
             !llcv::recording::RecorderTestAccess::HasWorker(recorder),"video-only rejection has dedicated reason and starts no worker");
         Expect(!std::filesystem::exists(silentFile),"video-only rejection creates no recording file");
+        const auto floatAudioFile=temporary.Path(L"float-audio.mp4");
+        auto floatAudio=audio;
+        floatAudio.encoding=llcv::capture_audio::Encoding::FloatPcm;
+        floatAudio.path=llcv::capture_audio::Path::ConvertTo16BitStereo;
+        floatAudio.containerBits=floatAudio.validBits=32;floatAudio.blockAlign=8;
+        recorder.Configure(video,floatAudio,{},false,options);
+        Expect(!recorder.Start(floatAudioFile.wstring()),"unsupported capture audio is rejected before startup");
+        state=recorder.GetSnapshot();
+        Expect(state.result==llcv::recording::UnsupportedAudioRecording &&
+            state.phase==Phase::Failed && state.failure==Failure::InvalidInput && !state.busy &&
+            !llcv::recording::RecorderTestAccess::HasWorker(recorder) && !std::filesystem::exists(floatAudioFile),
+            "float audio rejection has its own reason and does not create files or start a worker");
 
         const auto uyvyFile=temporary.Path(L"unsupported-uyvy.mp4");
         auto uyvy=video;uyvy.format=llcv::settings::VideoPixelFormat::Uyvy;uyvy.stride=uyvy.width*2;
@@ -177,7 +210,8 @@ int main() {
             const auto view=presentation::Build(state,english);
             Expect(view.description.find(L"UYVY/HDYC")!=std::wstring::npos &&
                 view.description.find(english?L"screenshots":L"스크린샷")!=std::wstring::npos &&
-                view.description.find(english?L"not recording":L"녹화는 지원하지")!=std::wstring::npos &&
+                view.description.find(english?L"not recording":L"스크린샷만 지원")!=std::wstring::npos &&
+                view.description.find(L"RGB24")!=std::wstring::npos && view.description.find(L"XRGB")!=std::wstring::npos &&
                 !view.canOpenVideo && !view.canOpenFolder,"UYVY rejection clearly explains playback/screenshots only in both languages");
         }
         const auto uyvyExisting=temporary.Path(L"unsupported-uyvy-existing.mp4");Sentinel(uyvyExisting);
@@ -249,11 +283,39 @@ int main() {
         recorder.Stop();
         WaitIdle(recorder);
         state = recorder.GetSnapshot();
-        Expect(!state.busy && !recorder.Recording() && !state.playable,
-               "stop during initialization terminates without enabling an empty file");
+        Expect(!state.busy && !recorder.Recording() && !state.playable && state.phase==Phase::Cancelled &&
+               state.path.empty() && state.failure==Failure::None && SUCCEEDED(state.result) &&
+               !std::filesystem::exists(cancelled),
+               "stop during initialization cancels without a save error or an empty file");
+
+        // Wait until a file definitely exists, but admit no samples.
+        const auto empty=temporary.Path(L"cancelled-empty.mp4");
+        Expect(recorder.Start(empty.wstring()),"start empty recording");
+        if(WaitRecording(recorder)){
+            Expect(std::filesystem::exists(empty),"empty file exists before cancellation");
+            recorder.Stop();WaitIdle(recorder);state=recorder.GetSnapshot();
+            Expect(state.phase==Phase::Cancelled && state.path.empty() && !state.playable &&
+                   !std::filesystem::exists(empty) && SentinelPreserved(existing),
+                   "cancellation removes only the worker's own unstarted file");
+        }
+#ifdef LLCV_RECORDING_MODERN_MP4
+        const auto cancelBase=temporary.Path(L"cancel-split.mp4");
+        const auto cancelFirst=temporary.Path(L"cancel-split-001.mp4");
+        const auto cancelNext=temporary.Path(L"cancel-split-002.mp4");
+        Sentinel(cancelBase);Sentinel(cancelNext);
+        auto cancelOptions=options;cancelOptions.splitMode=llcv::recording::SplitMode::Time;cancelOptions.splitSeconds=30;
+        Expect(recorder.Start(cancelBase.wstring(),&cancelOptions),"start cancelled split recording");
+        if(WaitRecording(recorder)){
+            Expect(std::filesystem::exists(cancelFirst),"split part one exists before cancellation");
+            recorder.Stop();WaitIdle(recorder);state=recorder.GetSnapshot();
+            Expect(state.phase==Phase::Cancelled && !std::filesystem::exists(cancelFirst) &&
+                   SentinelPreserved(cancelBase) && SentinelPreserved(cancelNext),
+                   "empty split cancellation never touches the base or adjacent parts");
+        }
+#endif
 
         const auto complete = temporary.Path(L"complete.mp4");
-        Expect(recorder.Start(complete.wstring()), "recording can restart after startup cancellation");
+        Expect(recorder.Start(complete.wstring(),&options), "recording can restart after startup cancellation");
         if (WaitRecording(recorder)) {
             const auto busyRejected = temporary.Path(L"busy-rejected.mp4");
             Expect(!recorder.Start(busyRejected.wstring()), "busy recorder refuses a second session");
@@ -292,7 +354,59 @@ int main() {
         Expect(state.elapsedMs == stopped.elapsedMs && recorder.GetSnapshot().elapsedMs == state.elapsedMs,
                "elapsed recording time freezes at stop instead of including finalization/idle time");
 
-        // A real invalid input callback exercises recoverable partial output,
+        {
+            auto changingVideo=video;
+            changingVideo.fps=60;
+            Recorder changing;
+            for (const int cap : {60, 0}) {
+                auto rateOptions=options;
+                rateOptions.maxFps=cap;
+                changing.Configure(changingVideo,audio,{},false,rateOptions);
+                const auto file=temporary.Path(cap ? L"rate-capped.mp4" : L"rate-native.mp4");
+                Expect(changing.Start(file.wstring()), "start 60 Hz recording before HDMI change");
+                if (!WaitRecording(changing)) continue;
+                Feed(changing,12,false,true,true,0,60);
+                Feed(changing,24,false,true,true,2'000'000,120,120);
+                Feed(changing,12,false,true,true,4'000'000,60,60);
+                changing.Stop();
+                WaitIdle(changing);
+                Expect(changing.GetSnapshot().playable, "recording remains playable across 60/120/60 Hz");
+                Expect(llcv::recording::RecorderTestAccess::VideoSamples(changing)==(cap ? 36u : 48u),
+                       "60 fps ceiling stays active after HDMI change; Match capture stays uncapped");
+            }
+        }
+        const auto resume=temporary.Path(L"video-delayed-after-resume.mp4");
+        Expect(recorder.Start(resume.wstring(),&options),"start delayed resume");
+        if(WaitRecording(recorder)){
+            Feed(recorder,12,false);
+            Expect(recorder.SetPaused(true),"pause before delayed video");
+            const auto frozen=recorder.GetSnapshot().elapsedMs;
+            Expect(recorder.SetPaused(false),"resume for delayed video");
+            // More than two complete PCM rings. The last packet straddles the
+            // first returning video by 5 ms, so only its suffix must survive.
+            FeedAudioOnly(recorder,10000000,65);
+            Expect(recorder.Recording(),"missing video after resume does not overflow PCM delivery");
+            const auto waiting=recorder.GetSnapshot();
+            Expect(!waiting.paused && waiting.elapsedMs==frozen,
+                   "resume accepts input but the timer excludes all audio-only waiting time");
+            Feed(recorder,18,false,true,true,16450000);
+            Expect(recorder.GetSnapshot().elapsedMs>frozen+100,"a returning video restarts the clock");
+            Expect(recorder.SetPaused(true),"pause after successful resume");
+            const auto secondCut=recorder.GetSnapshot().elapsedMs;
+            Expect(recorder.SetPaused(false),"resume with small audio packets");
+            // Test a 24 fps frame's worth of leading 2 ms packets: the first
+            // of 21 retained packets overlaps the returning video timestamp.
+            FeedAudioOnly(recorder,30000000,65,2);
+            Expect(recorder.GetSnapshot().elapsedMs==secondCut,"each resume waits for its own first frame");
+            constexpr LONGLONG pcmEnd=30000000+65*20000;
+            Feed(recorder,1,false,false,true,pcmEnd-10000000/24);
+            Feed(recorder,12,false,true,true,pcmEnd);
+            recorder.Stop();WaitIdle(recorder);state=recorder.GetSnapshot();
+            Expect(state.phase==Phase::Saved && state.playable &&
+                   llcv::recording::RecorderTestAccess::AudioSamples(recorder)==12+1+18+21+12,
+                   "both resume cuts retain every overlapping PCM packet and discard only older audio");
+        }
+
         const auto pausedFile=temporary.Path(L"paused-stop.mp4");
         Expect(!recorder.SetPaused(true),"idle pause rejected");
         Expect(recorder.Start(pausedFile.wstring(),&options),"start stop-while-paused scenario");
@@ -302,6 +416,14 @@ int main() {
             auto frozen=recorder.GetSnapshot();
             Sleep(60);
             Expect(recorder.GetSnapshot().elapsedMs==frozen.elapsedMs,"paused elapsed time freezes");
+            Expect(recorder.SetPaused(false),"resume before video loss");
+            FeedAudioOnly(recorder,20000000,8);
+            Expect(recorder.SetPaused(true) && recorder.SetPaused(false),
+                   "pause and resume again before the first video returns");
+            FeedAudioOnly(recorder,30000000,8);
+            Expect(recorder.GetSnapshot().elapsedMs==frozen.elapsedMs,
+                   "empty resumed epochs never advance elapsed time");
+            Expect(recorder.SetPaused(true),"pause before final stop");
             recorder.Stop();
             Expect(!recorder.SetPaused(false),"resume after stop rejected");
             WaitIdle(recorder);

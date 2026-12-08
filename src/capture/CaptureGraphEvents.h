@@ -5,6 +5,19 @@
 
 namespace llcv::capture {
 
+enum class FailureReason { Other, GraphStopped, VideoFormat, AudioFormat };
+
+// A rejected sample can itself cause EC_ERRORABORT. Only an explicit
+// disconnect is stronger evidence than the callback's format rejection.
+inline FailureReason ClassifyFailure(HRESULT error, bool graphStopped,
+                                     bool videoRejected, bool audioRejected) noexcept {
+    if (graphStopped && error == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED))
+        return FailureReason::GraphStopped;
+    if (videoRejected) return FailureReason::VideoFormat;
+    if (audioRejected) return FailureReason::AudioFormat;
+    return graphStopped ? FailureReason::GraphStopped : FailureReason::Other;
+}
+
 // The graph's event handle is borrowed, not closed by the caller. Waiting on it
 // alongside the frame event avoids per-frame COM polling and device rescans.
 class CaptureGraphEvents {

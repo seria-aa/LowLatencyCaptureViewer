@@ -4,14 +4,14 @@
 
 [README](../README.en.md) · [Documentation](INDEX.md) · [한국어](RECORDING.ko.md)
 
-Records NV12/YUY2/MJPEG/RGB SDR video with 16-bit PCM stereo input to MP4.
+Records NV12/YUY2/MJPEG/RGB SDR video with 48 kHz, 16-bit stereo PCM input to MP4.
 MJPEG input is decoded on the recording worker and saved with the selected H.264, HEVC or AV1 encoder.
 MJPEG recording adds decoding work and can increase CPU usage.
 Recordings use the same color interpretation as playback and screenshots. **Video → SDR color range**
 applies to all SDR inputs; **MJPEG matrix** applies only to MJPEG. Both default to Auto.
 HDR, multichannel and audio-only recording are not supported; playback supports more formats.
 If the capture device flags a short audio dropout (up to one second) and both its timestamps and packet delivery confirm the gap, the recording inserts silence to keep later audio in sync. Late delivery alone does not add silence.
-UYVY/HDYC also supports playback/screenshots only; attempting to record shows an explanation. Select NV12, YUY2 or MJPEG if your device offers it.
+UYVY/HDYC also supports playback/screenshots only; attempting to record shows an explanation. Select NV12, YUY2, MJPEG, RGB24 or XRGB (RGB32) if your device offers it.
 
 RGB24/XRGB (RGB32) SDR input can also be recorded. The recording worker
 converts it to BT.709 Limited NV12 (4:2:0), fusing downscaling when requested.
@@ -37,6 +37,8 @@ the default 1080p output uses about 174 MiB. Audio, encoder and GPU allocations 
 2. Start SDR/stereo playback, then press **F9** to record. Press it again to finalize.
 3. During recording, **● REC** and the elapsed time appear at the bottom right. When **Finalizing** completes, choose **Open video** or **Open folder**.
 
+Pressing **F9** again before either track has started shows **Recording cancelled** and leaves no empty recording.
+
 **F2** opens general settings, not the Recording tab. While recording or paused, it first asks
 whether to finish the recording; **No** keeps playback and the recording state unchanged.
 To pause/resume without leaving playback, click the corner recording indicator to open its settings.
@@ -47,7 +49,7 @@ Opening the Recording tab for the first time checks encoder support. Supported c
 F9 is the default and can be changed under **Guide & logs**. If an existing binding already uses F9, an unused function key is assigned; check the displayed binding.
 While settings are open, the recording shortcut works only with **F1–F24 except F4**, with or without Ctrl/Alt/Shift. Other assigned keys still work in the viewer and retain their normal editing/navigation behavior in settings.
 During recording, the Recording tab offers pause/resume. Paused time is removed from the file timeline while playback continues.
-At recording start or resume, only audio before the start point is trimmed; the portion after it is retained.
+After you resume, the timer restarts with the first video frame. If audio arrives first, the recorder trims it to that frame.
 The corner recording indicator and OSD are not included in the recording.
 
 <br>
