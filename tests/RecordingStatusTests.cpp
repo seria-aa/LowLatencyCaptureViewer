@@ -13,7 +13,7 @@ int main() {
     Check(presentation::Elapsed(100ULL*3600000)==L"100:00:00","long recording does not wrap daily");
     for(bool english:{false,true}) {
         std::set<std::wstring> phaseLabels;
-        for(auto phase:{Phase::Idle,Phase::Starting,Phase::Recording,Phase::Finalizing,Phase::Saved,Phase::Failed}) {
+        for(auto phase:{Phase::Idle,Phase::Starting,Phase::Recording,Phase::Finalizing,Phase::Saved,Phase::Failed,Phase::Cancelled}) {
             Snapshot snapshot;snapshot.phase=phase;snapshot.path=L"C:\\recordings\\recording.mp4";
             snapshot.busy=phase==Phase::Starting || phase==Phase::Recording || phase==Phase::Finalizing;
             snapshot.playable=phase==Phase::Saved;
@@ -21,9 +21,9 @@ int main() {
             Check(!view.title.empty(),"every state has a distinct notification title");
             phaseLabels.insert(view.title);
             Check(!view.canOpenVideo || (phase==Phase::Saved && !snapshot.busy),"open only after verified completion");
-            Check(view.canOpenFolder==!snapshot.busy,"folder unavailable during write/finalize");
+            Check(view.canOpenFolder==(!snapshot.busy && phase!=Phase::Cancelled),"folder unavailable during write/finalize or cancellation");
         }
-        Check(phaseLabels.size()==6,"start recording finalize saved failure are distinct");
+        Check(phaseLabels.size()==7,"start, recording, finalize, saved, failure and cancellation are distinct");
         Snapshot snapshot;snapshot.phase=Phase::Recording;snapshot.busy=true;
         snapshot.path=L"C:\\recordings\\recording.mp4";
         auto view=presentation::Build(snapshot,english);
@@ -57,7 +57,8 @@ int main() {
         view=presentation::Build(snapshot,english);
         Check(view.description.find(L"UYVY/HDYC")!=std::wstring::npos &&
             view.description.find(english?L"playback and screenshots":L"재생·스크린샷")!=std::wstring::npos &&
-            view.description.find(english?L"not recording":L"녹화는 지원하지")!=std::wstring::npos,
+            view.description.find(english?L"not recording":L"스크린샷만 지원")!=std::wstring::npos &&
+            view.description.find(L"RGB24")!=std::wstring::npos && view.description.find(L"XRGB")!=std::wstring::npos,
             "UYVY/HDYC recording limitation is explicit and translated");
         Check(!view.canOpenVideo && !view.canOpenFolder &&
             view.description.find(english?L"remaining file":L"남은 파일")==std::wstring::npos,
@@ -68,6 +69,16 @@ int main() {
             view.description.find(english?L"capture audio device":L"캡처 오디오 장치")!=std::wstring::npos &&
             !view.canOpenVideo && !view.canOpenFolder,
             "video-only capture explains why recording is unavailable and offers no file");
+        snapshot.result=UnsupportedAudioRecording;
+        view=presentation::Build(snapshot,english);
+        Check(view.description.find(L"48 kHz")!=std::wstring::npos &&
+            view.description.find(english?L"16-bit stereo PCM":L"16비트 PCM 스테레오")!=std::wstring::npos &&
+            !view.canOpenVideo && !view.canOpenFolder,"incompatible audio explains the required input without a file");
+        snapshot.result=UnsupportedVideoRecording;
+        view=presentation::Build(snapshot,english);
+        Check(view.description.find(L"SDR")!=std::wstring::npos &&
+            view.description.find(english?L"video input":L"영상 입력")!=std::wstring::npos &&
+            !view.canOpenVideo && !view.canOpenFolder,"incompatible video is distinct from audio and offers no file");
         snapshot.result=E_INVALIDARG;
         Check(presentation::Build(snapshot,english).description.find(L"UYVY/HDYC")==std::wstring::npos,
             "other invalid input retains the existing generic message");

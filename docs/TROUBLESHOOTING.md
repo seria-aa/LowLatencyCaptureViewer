@@ -40,11 +40,10 @@ pin diagnostics in the log are more useful than the code by itself.
 
 ## Unlisted 30 fps request fails
 
-**Allow unlisted FPS** and the colored 30 fps request line do not guarantee support.
-Acceptance is checked after selecting **Start**.
+**30 fps (forced)** is not proof of support. Acceptance is checked when you select **Start**.
 
-1. Turn off **40 fps capture** and confirm 30 fps is selected.
-2. If it fails, disable **Allow unlisted FPS** and retry Auto or a previously working rate.
+1. If the device lists **30 fps**, select that rate instead.
+2. If it fails, use Auto or a previously working rate.
 3. If the normal mode works, the driver may reject 30 fps for that resolution/format.
    Supporting 60 fps does not guarantee 30 fps. Compare only formats the driver actually offers.
 
@@ -54,11 +53,9 @@ Even after startup succeeds, check **Actual FPS** in Tab. Include the device nam
 
 ## 40 fps capture will not start
 
-Enabling **40 fps capture** does not add 40 fps to the detected modes. A driver
-may accept an unlisted rate, but an available checkbox is not proof of support.
-The app checks acceptance and the connected format when you select **Start**.
+**40 fps (forced)** requests an unlisted rate. The driver may reject it. The app checks acceptance and the connected format when you select **Start**.
 
-1. Disable 40 fps capture and retry the normal frame-rate selection.
+1. Retry Auto or a previously working rate.
 2. If normal capture works, check 40 fps support for that resolution/pixel format.
    Try only other formats actually offered by the driver.
 3. If it still fails, include a diagnostic log, capture-device name, resolution,
@@ -150,7 +147,7 @@ include screenshots of the same scene with the diagnostic log.
 
 ## Frame drops or stutter
 
-If using 40 fps capture with LS, first disable LS and the 40 fps option and compare normal capture.
+If using 40 fps capture with LS, disable LS and select a previously working rate to compare.
 For 40 fps or LS 3× output, try 120 Hz on a monitor that supports it. Since 144 is
 not an integer multiple of 40, fixed-refresh presentation can have uneven spacing.
 Matching refresh rate does not remove the game's own variation between 30 and

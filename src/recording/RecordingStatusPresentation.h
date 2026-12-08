@@ -22,6 +22,27 @@ inline const wchar_t* FailureText(Failure failure,bool english) {
     default:return english?L"Recording could not be completed.":L"녹화를 완료하지 못했습니다.";
     }
 }
+inline const wchar_t* InputRejectionText(HRESULT result,bool english) {
+    switch (result) {
+    case UnsupportedUyvyRecording:
+        return english
+            ? L"UYVY/HDYC supports playback and screenshots, but not recording.\r\nSelect NV12, YUY2, MJPEG, RGB24 or XRGB (RGB32)."
+            : L"UYVY/HDYC는 재생·스크린샷만 지원합니다.\r\nNV12·YUY2·MJPEG·RGB24·XRGB(RGB32) 중 하나를 선택하세요.";
+    case NoCaptureAudioRecording:
+        return english
+            ? L"Capture was started with video only, so there is no audio to record.\r\nRestart capture with a working capture audio device to record."
+            : L"영상만으로 시작해 녹화할 오디오가 없습니다.\r\n녹화하려면 캡처 오디오 장치가 연결된 상태로 다시 시작하세요.";
+    case UnsupportedAudioRecording:
+        return english
+            ? L"Recording requires 48 kHz, 16-bit stereo PCM capture audio.\r\nCheck the capture device's audio format."
+            : L"녹화에는 48 kHz·16비트 PCM 스테레오 입력이 필요합니다.\r\n캡처 장치의 오디오 형식을 확인하세요.";
+    case UnsupportedVideoRecording:
+        return english
+            ? L"This video input cannot be recorded.\r\nCheck the capture format, resolution and frame rate. Recording requires SDR."
+            : L"지금 영상 입력은 녹화할 수 없습니다.\r\nSDR 입력인지 확인하고 캡처 포맷·해상도·프레임을 확인하세요.";
+    default: return nullptr;
+    }
+}
 struct View {
     std::wstring title,description;
     bool canOpenVideo=false,canOpenFolder=false;
@@ -44,6 +65,8 @@ inline View Build(const Snapshot& snapshot,bool english) {
     case Phase::Failed:
         result.title=english?L"Recording stopped":L"녹화 중단";
         break;
+    case Phase::Cancelled:
+        return {english?L"Recording cancelled":L"녹화 취소", L""};
     default:
         result.title=english?L"Ready to record":L"녹화 대기";
         break;
@@ -60,24 +83,11 @@ inline View Build(const Snapshot& snapshot,bool english) {
         result.description=message;result.canOpenVideo=result.canOpenFolder=false;return result;
     }
     if(snapshot.phase==Phase::Failed && snapshot.failure==Failure::InvalidInput &&
-       snapshot.result==UnsupportedUyvyRecording && !snapshot.busy && !snapshot.playable) {
-        result.title=english?L"Recording unavailable":L"녹화할 수 없음";
-        result.description=english?
-            L"UYVY/HDYC supports playback and screenshots, but not recording.\r\nSelect NV12, YUY2 or MJPEG input to record.":
-            L"UYVY/HDYC 입력은 재생·스크린샷을 지원하지만 녹화는 지원하지 않습니다.\r\n녹화하려면 NV12·YUY2·MJPEG 입력을 선택하세요.";
-        // No file or recording worker was created; do not imply a damaged
-        // remaining file, or offer an output path that was never opened.
-        result.canOpenVideo=false;result.canOpenFolder=false;
-        return result;
-    }
-    if(snapshot.phase==Phase::Failed && snapshot.failure==Failure::InvalidInput &&
-       snapshot.result==NoCaptureAudioRecording && !snapshot.busy && !snapshot.playable) {
-        result.title=english?L"Recording unavailable":L"녹화할 수 없음";
-        result.description=english?
-            L"Capture was started with video only, so there is no audio to record.\r\nRestart capture with a working capture audio device to record.":
-            L"영상만으로 시작해 녹화할 오디오가 없습니다.\r\n녹화하려면 캡처 오디오 장치가 연결된 상태로 다시 시작하세요.";
-        result.canOpenVideo=false;result.canOpenFolder=false;
-        return result;
+       !snapshot.busy && !snapshot.playable) {
+        if (const auto* reason=InputRejectionText(snapshot.result,english)) {
+            // Rejected before creating a file; do not offer a path or imply damaged output.
+            return {english?L"Recording unavailable":L"녹화할 수 없음", reason};
+        }
     }
     if(snapshot.failure!=Failure::None || snapshot.phase==Phase::Failed) {
         if(snapshot.phase==Phase::Saved && snapshot.playable && !snapshot.busy)

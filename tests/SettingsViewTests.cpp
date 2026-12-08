@@ -40,13 +40,6 @@ static LRESULT CALLBACK CountEnableTransitions(HWND hwnd, UINT message, WPARAM w
     return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 static constexpr Member kMembers[] = {
-    {&SettingsControls::frameOptionsButton, "frameOptionsButton"},
-    {&SettingsControls::frameOptionsTitle, "frameOptionsTitle"},
-    {&SettingsControls::frameOptionsClose, "frameOptionsClose"},
-    {&SettingsControls::frameOptionsHint, "frameOptionsHint"},
-    {&SettingsControls::capture40Check, "capture40Check"},
-    {&SettingsControls::unlistedFpsCheck, "unlistedFpsCheck"},
-    {&SettingsControls::capture40Help, "capture40Help"},
     {&SettingsControls::guideLsButton, "guideLsButton"},
     {&SettingsControls::videoRefreshButton, "videoRefreshButton"},
     {&SettingsControls::brandLabel, "brandLabel"},
@@ -203,13 +196,6 @@ static constexpr Geometry kGeometry[] = {
     {&SettingsControls::frameRateCombo, "frameRateCombo", 380, 292, 292, 180, 30},
     {&SettingsControls::pixelFormatCombo, "pixelFormatCombo", 184, 356, 356, 376, 30},
     {&SettingsControls::hdrChromaCombo, "hdrChromaCombo", 304, 440, 440, 224, 30},
-    {&SettingsControls::frameOptionsButton, "frameOptionsButton", 464, 262, 262, 96, 24},
-    {&SettingsControls::frameOptionsTitle, "frameOptionsTitle", 200, 352, 352, 304, 24},
-    {&SettingsControls::frameOptionsClose, "frameOptionsClose", 516, 350, 350, 28, 28},
-    {&SettingsControls::frameOptionsHint, "frameOptionsHint", 200, 462, 462, 344, 48},
-    {&SettingsControls::capture40Check, "capture40Check", 200, 422, 422, 304, 28},
-    {&SettingsControls::unlistedFpsCheck, "unlistedFpsCheck", 200, 386, 386, 304, 28},
-    {&SettingsControls::capture40Help, "capture40Help", 520, 424, 424, 24, 24},
     {&SettingsControls::guideLsButton, "guideLsButton", 600, 348, 348, 376, 32},
     {&SettingsControls::upscalerCombo, "upscalerCombo", 600, 420, 420, 376, 30},
     {&SettingsControls::displayResolutionCombo, "displayResolutionCombo", 600, 356, 356, 376, 30},
@@ -296,7 +282,6 @@ static void CheckFieldMetrics(SettingsControls& state, HWND parent, UINT dpi) {
           "HDR alternatives preserve breathing room above and below the force option");
     const HWND centered[][2] = {
         {state.captureDeviceLabel, state.videoRefreshButton},
-        {state.frameRateLabel, state.frameOptionsButton},
         {state.displayResolutionLabel, state.pixelCheck},
         {state.driftLabel, state.driftHelp},
         {state.pcmQueueLabel, state.pcmQueueHelp},
@@ -315,7 +300,6 @@ static void CheckFieldMetrics(SettingsControls& state, HWND parent, UINT dpi) {
     }
     const HWND inlineActions[][3] = {
         {state.captureDeviceLabel,state.videoRefreshButton,state.captureDeviceCombo},
-        {state.frameRateLabel,state.frameOptionsButton,state.frameRateCombo},
         {state.displayResolutionLabel,state.pixelCheck,state.displayResolutionCombo},
         {state.driftLabel,state.driftHelp,state.driftCombo},
         {state.pcmQueueLabel,state.pcmQueueHelp,state.pcmQueueCombo},
@@ -587,45 +571,6 @@ static void CheckShortcutCaptionFits(SettingsControls&,HWND control,UINT dpi) {
     RECT measured{0,0,width,0}; DrawTextW(dc,caption,-1,&measured,DT_CALCRECT|DT_NOPREFIX|DT_SINGLELINE);
     Check(measured.right<=width && measured.bottom<=box.bottom,"full shortcut fits growing keycap on one line");
     SelectObject(dc,old); ReleaseDC(control,dc);
-}
-
-static void CheckFrameOptionsLayout(SettingsControls& state, HWND parent, UINT dpi, bool english) {
-    const RECT bounds = SettingsFrameOptionsBounds(&state, parent);
-    const RECT capture = ClientRectOf(parent, state.videoCombo);
-    const RECT frame = ClientRectOf(parent, state.frameRateCombo);
-    const RECT title = ClientRectOf(parent, state.frameOptionsTitle);
-    const RECT close = ClientRectOf(parent, state.frameOptionsClose);
-    const RECT unlisted = ClientRectOf(parent, state.unlistedFpsCheck);
-    const RECT capture40 = ClientRectOf(parent, state.capture40Check);
-    const RECT help = ClientRectOf(parent, state.capture40Help);
-    const RECT hint = ClientRectOf(parent, state.frameOptionsHint);
-    const int padding = SettingsPixels(16, dpi);
-    Check(bounds.left == capture.left && bounds.right == frame.right &&
-          bounds.top - frame.bottom == SettingsPixels(12, dpi),
-          "flyout outer edges align with the capture fields and keep a 12-DIP top gap");
-    Check(title.left == unlisted.left && title.left == capture40.left && title.left == hint.left &&
-          title.left - bounds.left == padding && close.top - bounds.top == padding &&
-          bounds.right - close.right == padding && bounds.right - help.right == padding &&
-          bounds.right - hint.right == padding && bounds.bottom - hint.bottom == padding,
-          "flyout text, checkboxes and actions share 16-DIP card margins");
-    Check(std::abs((title.top + title.bottom) - (close.top + close.bottom)) <= 1 &&
-          std::abs((capture40.top + capture40.bottom) - (help.top + help.bottom)) <= 1,
-          "flyout close and help buttons stay vertically centered on their rows");
-    Check(unlisted.top - close.bottom == SettingsPixels(8, dpi) &&
-          capture40.top - unlisted.bottom == SettingsPixels(8, dpi) &&
-          hint.top - capture40.bottom == SettingsPixels(12, dpi),
-          "flyout header, option and hint gaps follow the same spacing rhythm");
-    CheckCaptionFits(state.frameOptionsTitle,"frame options title",dpi,english,0,false);
-    CheckCaptionFits(state.frameOptionsHint,"frame options three-line hint",dpi,english,0,true,false);
-    CheckCaptionFits(state.unlistedFpsCheck,"frame options unlisted checkbox",dpi,english,27,false);
-    CheckCaptionFits(state.capture40Check,"frame options 40fps checkbox",dpi,english,27,false);
-    const LONG centerX = (bounds.left + bounds.right) / 2;
-    const LONG centerY = (bounds.top + bounds.bottom) / 2;
-    for (POINT point : {POINT{bounds.left + 1,centerY},POINT{bounds.right - 1,centerY},
-                        POINT{centerX,bounds.top + 1},POINT{centerX,bounds.bottom - 1}}) {
-        HandleFrameOptionsMessage(&state,parent,WM_LBUTTONDOWN,0,MAKELPARAM(point.x,point.y));
-        Check(state.frameOptionsOpen,"clicks inside every painted card margin keep the flyout open");
-    }
 }
 
 static void CheckHdrChromaChoicesFit(SettingsControls& state, UINT dpi, bool english) {
@@ -1059,9 +1004,6 @@ static void TestActualControlCreation() {
     {&SettingsControls::guideLogFolderButton, 2039},
     {&SettingsControls::guideReportButton, 2084},
     {&SettingsControls::screenshotClipboardCheck, 2047},
-    {&SettingsControls::capture40Check, 2057},
-    {&SettingsControls::unlistedFpsCheck, 2078},
-    {&SettingsControls::capture40Help, 2058},
     {&SettingsControls::guideLsButton, 2059},
     {&SettingsControls::screenshotFolderButton, 2048},
     {&SettingsControls::updateNowButton, 2038},
@@ -1305,8 +1247,6 @@ static void TestActualControlCreation() {
             {state.surround51Check, settings.consoleSurround51},
             {state.saveLogCheck, settings.saveLog},
             {state.screenshotClipboardCheck, settings.screenshotClipboard},
-            {state.capture40Check, settings.capture40Fps},
-            {state.unlistedFpsCheck, settings.allowUnlistedFps},
             {state.showConsoleCheck, settings.showDiagnosticConsole},
             {state.skipStartupCheck, settings.skipStartupSettings},
             {state.checkForUpdatesCheck, settings.checkForUpdates},
@@ -1373,82 +1313,10 @@ static void TestActualControlCreation() {
         state.sdrRangeOverride = settings.sdrRangeOverride;
         state.legacyMjpegRangeOverride = settings.legacyMjpegRangeOverride;
         UpdateAdvancedControlVisibility(&state, false, VideoPixelFormat::Nv12);
-        const LRESULT savedFrameChoice = selection(state.frameRateCombo);
-        for (int toggle = 0; toggle < 10; ++toggle) {
-            const bool checked = toggle % 2 == 0;
-            SendMessageW(state.capture40Check, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
-            UpdateAdvancedControlVisibility(&state, false, VideoPixelFormat::Nv12);
-            Check((IsWindowEnabled(state.frameRateCombo) != FALSE) == !checked &&
-                selection(state.frameRateCombo) == savedFrameChoice,
-                "40fps toggles normal picker availability without changing its selection");
-        }
-        SendMessageW(state.capture40Check, BM_SETCHECK, settings.capture40Fps ? BST_CHECKED : BST_UNCHECKED, 0);
         for (UINT textDpi : {96u, 120u, 144u, 192u}) {
             ApplySettingsFont(&state, parent, textDpi);
             LayoutSettingsControls(&state, textDpi);
             state.activeTab = SettingsTab::VideoWindow;
-            if (profile == 0) for (auto format : {VideoPixelFormat::Auto, VideoPixelFormat::Nv12,VideoPixelFormat::Uyvy,
-                                VideoPixelFormat::Mjpeg, VideoPixelFormat::P010}) {
-                UpdateAdvancedControlVisibility(&state, false, format);
-                const auto rangeBefore = selection(state.sdrRangeCombo);
-                const auto matrixBefore = selection(state.mjpegColorCombo);
-                const auto chromaBefore = selection(state.hdrChromaCombo);
-                const auto fpsBefore = selection(state.frameRateCombo);
-                const auto checkBefore = SendMessageW(state.unlistedFpsCheck,BM_GETCHECK,0,0);
-                for (int close : {control_id::IDC_SETTINGS_FRAME_OPTIONS_CLOSE, IDCANCEL,
-                                  control_id::IDC_SETTINGS_FRAME_OPTIONS}) {
-                    Check(HandleFrameOptionsMessage(&state,parent,WM_COMMAND,
-                          control_id::IDC_SETTINGS_FRAME_OPTIONS,0) && state.frameOptionsOpen,
-                          "frame options button opens the local flyout");
-                    UpdateAdvancedControlVisibility(&state,false,format);
-                    ExpectVisible(state.capture40Check,true);
-                    Check(Visible(state.unlistedFpsCheck),"unlisted FPS appears in flyout");
-                    Check((IsWindowEnabled(state.unlistedFpsCheck)!=FALSE)==
-                          (SendMessageW(state.capture40Check,BM_GETCHECK,0,0)!=BST_CHECKED),
-                          "40fps retains its existing precedence over unlisted FPS");
-                    ExpectVisible(state.pixelFormatCombo,false);
-                    ExpectVisible(state.sdrRangeCombo,false);
-                    ExpectVisible(state.hdrChromaCombo,false);
-                    for (HWND control : {state.frameOptionsButton,state.frameOptionsTitle,
-                            state.frameOptionsClose,state.frameOptionsHint,state.unlistedFpsCheck,
-                            state.capture40Check,state.capture40Help}) {
-                        RECT r=ClientRectOf(parent,control);
-                        Check(r.top>=0 && r.bottom<=SettingsPixels(590,textDpi) &&
-                              r.left>=SettingsPixels(184,textDpi) && r.right<=SettingsPixels(560,textDpi),
-                              "flyout fits existing left column above footer at every DPI");
-                    }
-                    CheckCaptionFits(state.frameOptionsButton,"frame options",textDpi,english,14,false);
-                    CheckFrameOptionsLayout(state,parent,textDpi,english);
-                    Check(HandleFrameOptionsMessage(&state,parent,WM_COMMAND,close,0) &&
-                          !state.frameOptionsOpen,"close/toggle/Escape dismiss only the flyout");
-                    UpdateAdvancedControlVisibility(&state,false,format);
-                    Check(selection(state.sdrRangeCombo)==rangeBefore &&
-                          selection(state.mjpegColorCombo)==matrixBefore &&
-                          selection(state.hdrChromaCombo)==chromaBefore &&
-                          selection(state.frameRateCombo)==fpsBefore &&
-                          SendMessageW(state.unlistedFpsCheck,BM_GETCHECK,0,0)==checkBefore,
-                          "opening and closing never changes capture or color settings");
-                }
-                for (int edge = 0; edge < 4; ++edge) {
-                    HandleFrameOptionsMessage(&state,parent,WM_COMMAND,
-                                              control_id::IDC_SETTINGS_FRAME_OPTIONS,0);
-                    UpdateAdvancedControlVisibility(&state,false,format);
-                    const RECT bounds = SettingsFrameOptionsBounds(&state,parent);
-                    const LONG centerX = (bounds.left + bounds.right) / 2;
-                    const LONG centerY = (bounds.top + bounds.bottom) / 2;
-                    const POINT outside[] = {{bounds.left - 1,centerY},{bounds.right,centerY},
-                                             {centerX,bounds.top - 1},{centerX,bounds.bottom}};
-                    HandleFrameOptionsMessage(&state,parent,WM_LBUTTONDOWN,0,
-                                              MAKELPARAM(outside[edge].x,outside[edge].y));
-                    Check(!state.frameOptionsOpen,"outside-click bounds match all four painted card edges");
-                    UpdateAdvancedControlVisibility(&state,false,format);
-                }
-                state.frameOptionsOpen=true;
-                state.activeTab=SettingsTab::Audio;
-                UpdateAdvancedControlVisibility(&state,false,format);
-                Check(!state.frameOptionsOpen,"tab switch clears transient flyout state");
-                state.activeTab=SettingsTab::VideoWindow;
-            }
             if (profile == 0 && textDpi == 96) for (auto format : {VideoPixelFormat::Rgb24,VideoPixelFormat::Rgb32}) {
                 UpdateAdvancedControlVisibility(&state,false,format);
                 ExpectVisible(state.sdrRangeCombo,true);
@@ -1941,10 +1809,6 @@ int main(int argc, char** argv) {
             Check((IsWindowEnabled(state.guideKeys.back())!=FALSE)==(tab==SettingsTab::GuideDiagnostics),
                   "exit remains editable on the guide page");
             ExpectVisible(state.screenshotTitle, tab == SettingsTab::Updates);
-            ExpectVisible(state.frameOptionsButton, tab == SettingsTab::VideoWindow);
-            ExpectVisible(state.capture40Check, false);
-            ExpectVisible(state.unlistedFpsCheck, false);
-            ExpectVisible(state.capture40Help, false);
             ExpectVisible(state.guideLsButton, tab == SettingsTab::GuideDiagnostics);
             ExpectVisible(state.upscalerCombo, video);
             ExpectVisible(state.vsrGuideButton, video);
@@ -1995,9 +1859,8 @@ int main(int argc, char** argv) {
               reinterpret_cast<DWORD_PTR>(&enableTransitions)) != FALSE, "observe enable transitions");
     SendMessageW(state.pixelCheck, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(state.upscalerCombo, CB_SETCURSEL, 0, 0);
-    for (bool flyout : {false,true}) for (const auto tab : {SettingsTab::VideoWindow, SettingsTab::Audio}) {
+    for (const auto tab : {SettingsTab::VideoWindow, SettingsTab::Audio}) {
         state.activeTab = tab;
-        state.frameOptionsOpen = flyout;
         UpdateAdvancedControlVisibility(&state, true, VideoPixelFormat::Nv12, {false, false, false});
         enableTransitions = 0;
         for (int repeat = 0; repeat < 50; ++repeat)

@@ -30,6 +30,11 @@ static HRESULT WINAPI FakeDwmSetWindowAttribute(HWND, DWORD attribute, LPCVOID d
 }
 static SHORT FakeGetAsyncKeyState(int key) { return key == VK_SHIFT && shiftHeld ? static_cast<SHORT>(-32768) : 0; }
 static HWND testWindow = reinterpret_cast<HWND>(0x12345);
+static BOOL FakeShowWindow(HWND hwnd,int command) {
+    if (hwnd!=testWindow) return ShowWindow(hwnd,command);
+    if (command==SW_RESTORE) simulatedMaximized=false;
+    return TRUE;
+}
 static HWND simulatedCapture = nullptr;
 static int audioDragMoves = 0;
 static HWND FakeSetCapture(HWND hwnd) {
@@ -118,9 +123,11 @@ static BOOL FakeSetWindowPos(HWND,HWND,int,int,int,int,UINT);
 #define ReleaseCapture FakeReleaseCapture
 #define SendMessageW FakeSendMessageW
 #define IsZoomed FakeIsZoomed
+#define ShowWindow FakeShowWindow
 #define DwmSetWindowAttribute FakeDwmSetWindowAttribute
 #include "../src/main.cpp"
 #undef IsZoomed
+#undef ShowWindow
 #undef DwmSetWindowAttribute
 #undef fwprintf
 #undef EnumDisplayDevicesW
@@ -160,6 +167,7 @@ static LRESULT FakeSendMessageW(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 }
 static BOOL FakeSetWindowPos(HWND hwnd,HWND,int x,int y,int w,int h,UINT flags) {
     Require(hwnd==testWindow,"only simulated viewer may be positioned");
+    if (simulatedMaximized && !(flags&SWP_NOSIZE)) return TRUE;
     const int oldW=simulatedWindowRect.right-simulatedWindowRect.left,oldH=simulatedWindowRect.bottom-simulatedWindowRect.top;
     if(flags&SWP_NOMOVE) {x=simulatedWindowRect.left;y=simulatedWindowRect.top;}
     if(flags&SWP_NOSIZE) {w=oldW;h=oldH;}
@@ -167,10 +175,78 @@ static BOOL FakeSetWindowPos(HWND hwnd,HWND,int x,int y,int w,int h,UINT flags) 
     if(oldW!=w||oldH!=h) WndProc(hwnd,WM_SIZE,SIZE_RESTORED,MAKELPARAM(w,h));
     return TRUE;
 }
+
+static void Reset(bool relative=true,bool perfect=true);
+static uint64_t Generation();
+
+static void TestF5FullscreenExit() {
+    const auto savedMonitor=fixtureMonitors[0];
+    const auto savedSettings=g_settings;
+    const auto savedCapture=g_capturePreset;
+    const auto savedLatched=g_resolutionPlanLatched;
+    fixtureMonitors[0]={{0,0,2560,1440},96};
+    for (const bool exclusive : {false,true}) {
+        Reset(false,false);
+        g_settings.capturePreset=VideoPreset::R1280x720;
+        g_settings.videoPreset=VideoPreset::R2560x1440;
+        g_settings.displayMatchesCapture=false;
+        LatchVideoResolutionPlan();
+        g_settings.presentationMode=exclusive ? PresentationMode::ExclusiveFullscreen : PresentationMode::AllowTearing;
+        g_fullscreen=true;
+        g_prevStyle=WS_POPUP|WS_MAXIMIZE;
+        simulatedWindowRect=fixtureMonitors[0].rect;
+        simulatedMaximized=true;
+        g_videoOutputThreadActive=exclusive;
+        g_videoOutputState.store({exclusive});
+        const auto generation=Generation();
+        WndProc(testWindow,WM_RESTORE_ONE_TO_ONE,0,0);
+        if (exclusive) {
+            Require(g_fullscreen && simulatedMaximized && Generation()==generation && g_presentationBlocked,
+                "F5 waits for exclusive DXGI release before changing HWND geometry");
+            UINT_PTR serial=0;
+            const auto action=TakeDeferredPresentationUi(serial);
+            Require(action==DeferredPresentationUi::OneToOne,"one F5 action was queued");
+            g_videoOutputState.store({});
+            WndProc(testWindow,WM_PRESENTATION_UI_READY,static_cast<WPARAM>(action),serial);
+        }
+        Require(!g_fullscreen && !simulatedMaximized && Generation()==generation+1 && !g_presentationBlocked &&
+                simulatedWindowRect.right-simulatedWindowRect.left==1280 &&
+                simulatedWindowRect.bottom-simulatedWindowRect.top==720,
+            "one F5 restores source geometry without a maximized intermediate window");
+    }
+    // Simulate both a ticket still in the render queue and an acknowledgement
+    // already in the UI queue. F11 must supersede F5 in either case.
+    for (bool taken : {false,true}) {
+        g_fullscreen=true;
+        simulatedWindowRect=fixtureMonitors[0].rect;
+        WndProc(testWindow,WM_RESTORE_ONE_TO_ONE,0,0);
+        UINT_PTR oldSerial=g_deferredPresentationSerial.load();
+        if (taken) Require(TakeDeferredPresentationUi(oldSerial)==DeferredPresentationUi::OneToOne,
+                           "render owner takes the original F5 request");
+        ToggleFullscreen(testWindow);
+        UINT_PTR currentSerial=0;
+        const auto current=TakeDeferredPresentationUi(currentSerial);
+        Require(current==DeferredPresentationUi::ExitFullscreen && currentSerial!=oldSerial,
+                "F11 supersedes the outstanding F5 placement");
+        WndProc(testWindow,WM_PRESENTATION_UI_READY,static_cast<WPARAM>(DeferredPresentationUi::OneToOne),oldSerial);
+        Require(g_fullscreen && g_presentationBlocked && g_presentationUiPending==current,
+                "late F5 reply cannot resize or unblock a newer request");
+        if (taken) ToggleFullscreen(testWindow);
+        WndProc(testWindow,WM_PRESENTATION_UI_READY,static_cast<WPARAM>(current),currentSerial);
+        Require(g_fullscreen==taken && !g_presentationBlocked && !g_presentationUiPending,
+                "one F11 exits; two F11 presses stay fullscreen even after old replies");
+    }
+    g_videoOutputThreadActive=false;
+    fixtureMonitors[0]=savedMonitor;
+    Reset();
+    g_settings=savedSettings;
+    g_capturePreset=savedCapture;
+    g_resolutionPlanLatched=savedLatched;
+}
 static void ApplyRect(RECT r) {
     FakeSetWindowPos(testWindow,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,0);
 }
-static void Reset(bool relative=true,bool perfect=true) {
+static void Reset(bool relative,bool perfect) {
     g_settings=AppSettings{};simulatedStyle=WS_POPUP;
     g_settings.relativeWindowSize=relative;
     g_settings.relativeWindowScalePpm=500000;
@@ -490,6 +566,7 @@ int main(int argc, char** argv) {
     fixtureMonitors[1]={{1920,0,4480,1440},144};
     TestSymmetricEdgeSnap();
     TestF5SplitResolutionBaseline();
+    TestF5FullscreenExit();
     TestCaptureMatchedDisplayGeometry();
     // Placement regressions run in the regular suite, not just review mode.
     unsigned placementCases=0;

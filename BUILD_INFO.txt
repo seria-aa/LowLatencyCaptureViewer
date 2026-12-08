@@ -1,4 +1,10 @@
-LLCV v2.5.2 x64 (continued from the v0.14.2 rework)
+LLCV v2.5.3 x64 (continued from the v0.14.2 rework)
+
+v2.5.3 FPS controls and fullscreen fixes
+- VSR distinguishes automatic capture, content detection and manual 60 fps.
+- F resets its rate measurement when content changes. F5 restores capture size in one step.
+- Forced 30 and 40 fps requests are in the frame rate list.
+- See tests/RELEASE_V2_5_3_AUDIT.md for verification.
 
 v2.5.2 automatic capture switching and VSR playback
 - Auto-detect FPS rechecks 60/120 Hz after an HDMI change and defers reconnection while recording.

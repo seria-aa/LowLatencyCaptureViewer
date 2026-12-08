@@ -179,8 +179,6 @@ void LayoutCompactSettingsControls(SettingsControls* s, UINT dpi) {
     case SettingsTab::VideoWindow: {
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
         const bool rifeInput=SettingsRifeCaptureOverride(*s);
-#else
-        constexpr bool rifeInput=false;
 #endif
         pages.Group(text(L"캡처 장치",L"Capture devices"));
         pages.Button(s->videoRefreshButton);
@@ -201,10 +199,6 @@ void LayoutCompactSettingsControls(SettingsControls* s, UINT dpi) {
         pages.Field(s->videoLabel,s->videoCombo);
         pages.Field(s->frameRateLabel,s->frameRateCombo);
 #endif
-        if(!rifeInput){
-            pages.Check(s->unlistedFpsCheck);
-            pages.Check(s->capture40Check,s->capture40Help);
-        }
         pages.Group(text(L"영상 형식",L"Video format"));
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
         if(rifeInput){
@@ -215,7 +209,7 @@ void LayoutCompactSettingsControls(SettingsControls* s, UINT dpi) {
         {
             pages.Field(s->pixelFormatLabel,s->pixelFormatCombo);
             pages.Text(s->videoCapabilityStatus,CapabilityTextHeight(s->videoCapabilityStatus,width,dpi));
-            if (GetWindowTextLengthW(s->unlistedFpsStatus) > 0)
+            if (!s->captureSelectionBlocked && GetWindowTextLengthW(s->unlistedFpsStatus) > 0)
                 pages.Text(s->unlistedFpsStatus,20);
         }
         // Do not create blank continuation pages for formats without overrides.
@@ -404,6 +398,13 @@ void LayoutCompactSettingsControls(SettingsControls* s, UINT dpi) {
     auto available = pages.Take();
     if (available.empty()) return;
     int& selected = s->compactPages[SettingsNavigationIndex(s->activeTab)];
+    if (const HWND target = std::exchange(s->compactReveal, nullptr)) {
+        const auto page = std::find_if(available.begin(), available.end(), [target](const Page& p) {
+            return std::any_of(p.items.begin(), p.items.end(),
+                               [target](const Item& item) { return item.control == target; });
+        });
+        if (page != available.end()) selected = static_cast<int>(page - available.begin());
+    }
     selected = std::clamp(selected,0,static_cast<int>(available.size())-1);
     std::vector<std::wstring> names;
     for (const auto& page : available) names.push_back(page.name);
@@ -421,10 +422,13 @@ void LayoutCompactSettingsControls(SettingsControls* s, UINT dpi) {
     const auto place = [dpi](HWND control,int x,int y,int w,int h) {
         if (!control) return;
         RemovePropW(control,kOtherPage);
-        PlaceSettingsControl(control,x,y,w,h,dpi);
         wchar_t className[32]{};
         GetClassNameW(control,className,32);
-        if (_wcsicmp(className,L"COMBOBOX")==0) ApplySettingsComboMetrics(control,dpi);
+        const bool combo = _wcsicmp(className,L"COMBOBOX")==0;
+        // A native combo's requested height also reserves room for its dropdown.
+        // ApplySettingsComboMetrics still sizes the closed control to the row.
+        PlaceSettingsControl(control,x,y,w,combo ? 200 : h,dpi);
+        if (combo) ApplySettingsComboMetrics(control,dpi);
     };
     const int navWidth=s->sidebarWidthDip-20;
     const bool shortSidebar=s->clientHeightDip<380;
@@ -442,8 +446,16 @@ void LayoutCompactSettingsControls(SettingsControls* s, UINT dpi) {
     if (!shortHeader) place(s->pageSubtitle,left,64,width,24);
     place(s->sectionNavigationLabel,left,shortHeader?68:96,76,20);
     place(s->sectionNavigation,left+84,shortHeader?64:92,width-84,30);
-    place(s->startButton,s->clientWidthDip-238,s->footerTopDip+12,102,34);
-    place(s->cancelButton,s->clientWidthDip-124,s->footerTopDip+12,100,34);
+    const bool narrowFooter = s->clientWidthDip < 540;
+    const int startWidth = narrowFooter ? 82 : 102;
+    const int cancelWidth = narrowFooter ? 80 : 100;
+    const int cancelLeft = s->clientWidthDip - 24 - cancelWidth;
+    const int startLeft = cancelLeft - 12 - startWidth;
+    place(s->startButton,startLeft,s->footerTopDip+12,startWidth,34);
+    place(s->cancelButton,cancelLeft,s->footerTopDip+12,cancelWidth,34);
+    place(s->startAudioWarning,left,s->footerTopDip+8,std::max(1,startLeft-left-12),44);
+    if (s->captureSelectionBlocked)
+        place(s->unlistedFpsStatus,left,s->footerTopDip+8,std::max(1,startLeft-left-12),44);
     for (const auto& item:available[selected].items)
         place(item.control,left+item.x,top+item.y,item.width,item.height);
     for (HWND child=GetWindow(owner,GW_CHILD);child;child=GetWindow(child,GW_HWNDNEXT))

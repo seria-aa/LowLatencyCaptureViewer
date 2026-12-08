@@ -24,7 +24,9 @@ public:
         pendingResume_=0;
         returnSince_=0;
         watchingReturn_=rejectedRate_ && !ConnectedRateChanged();
-        probing_=false;
+        // Media type notifications can lag the first sample after a gap.
+        // Resume picture checks on return even if OnFrame already saw the gap.
+        probing_=rate_==120 && !ConnectedRateChanged() && !rejectedRate_;
         ResetObservation();
         return true;
     }
@@ -39,6 +41,7 @@ public:
             if (arrival-returnSince_>=kResumeSettleUs && arrival-firstArrival_>=kInitialGraceUs) {
                 rejectedRate_=0;
                 watchingReturn_=false;
+                probing_=rate_==120;
             }
         }
         if (signalResume && signalResume<=arrival && signalResume!=seenResume_) {

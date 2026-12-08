@@ -434,7 +434,7 @@ struct Half::Impl {
             history=true;parity=1-parity;status=Status::Pending;return nullptr;
         }
         const bool autoPaced=paced120||vfgAutoSlotUs>0;
-        const auto autoDeadline=arrival+(vfgAutoSlotUs>0?vfgAutoSlotUs:8'333)-1'000;
+        const auto autoDeadline=VfgAutoDeadlineUs(arrival,vfgAutoSlotUs);
         if(autoPaced&&Now()>=autoDeadline){
             parity=1-parity; // retain the current endpoint, but do not queue stale output
             ++late;++modeLate[ScaleIndex(scale)];status=Status::Late;return nullptr;
@@ -732,7 +732,8 @@ struct Half::VulkanFast {
         const auto submitted=Now();
         const auto available=++serial;ticket=++serial;
         Hr(context->Signal(fence.Get(),available),"Vulkan input signal");context->Flush();
-        const auto deadline=autoSlotUs>0 ? arrival+autoSlotUs-1'000 : CompletionDeadlineUs(arrival,submitted,fps,false);
+        const auto deadline=autoSlotUs>0 ? RifeAutoDeadlineUs(arrival,fps,autoSlotUs)
+                                         : CompletionDeadlineUs(arrival,submitted,fps,false);
         const auto admitted=Now();
         const auto kind=CanGeneratePair(step.pairReady,admitted,deadline)
             ?rife_vulkan::JobKind::Generate:rife_vulkan::JobKind::HistoryOnly;
@@ -1146,18 +1147,18 @@ ID3D11VideoProcessorInputView* Half::TakeVfgSecondThird(ID3D11VideoProcessorEnum
 #endif
 void Half::ScheduleOriginalSlot(int fps,[[maybe_unused]] int64_t arrival){
 #ifdef LLCV_FLYHIGH_TEST
-    if(flyHigh_&&fps>0)flyHigh_->originalAt=Now()+500000/fps;
+    if(flyHigh_&&fps>0)flyHigh_->originalAt=Now()+llcv::video::HalfFrameUs(fps);
 #endif
 #ifdef LLCV_RIFE_VULKAN
     if(vulkanFast_&&fps>0){
         const auto now=Now();
         vulkanFast_->originalAt=vulkanTryCapturePacing
-            ?CaptureBoundedOriginalSlot(arrival,now,fps):now+500000/fps;
+            ?CaptureBoundedOriginalSlot(arrival,now,fps):now+llcv::video::HalfFrameUs(fps);
     }
 #endif
     if(impl_&&fps>0){
         const auto now=Now();
-        impl_->originalAt=now+500000/fps;
+        impl_->originalAt=now+llcv::video::HalfFrameUs(fps);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
         if(IsVfg(impl_->scale)){
             if(vfgTryCapturePacing)impl_->originalAt=CaptureBoundedOriginalSlot(arrival,now,fps);

@@ -164,10 +164,10 @@ static void TestAutoFpsRenderPairSelection() {
             const auto& frame=(i/repeats)%2?light:dark;
             renderer.ObserveVfgCadence(frame.data(),frame.size(),w,1'000'000+i*1'000'000LL/capture,
                 i+1,VideoPixelFormat::Nv12,false);
-            Require(renderer.vfg120Eligible==pairs && renderer.vfg120Plan.slot!=Slot::Hold,
+            Require(renderer.interpolationPresenter.eligible==pairs && renderer.interpolationPresenter.plan.slot!=Slot::Hold,
                 "only enabled 60 Hz auto capture may pair; 120 Hz never holds");
         }
-        const auto& plan=renderer.vfg120Plan;
+        const auto& plan=renderer.interpolationPresenter.plan;
         Require(plan.SourceFps()==(pairs?60/repeats:0),"render path follows the detected original rate");
         if(pairs) Require(plan.slot==(repeats==1?Slot::Native:Slot::Original) &&
             plan.pairedOriginal==(repeats==2), "60 Hz auto pairs only a new frame, then presents the original");
@@ -241,100 +241,6 @@ static void TestHdmiProbeWithoutRenderConsumption() {
 }
 #endif
 
-struct FrameOptionsRedrawProbe {
-    bool observing = false;
-    unsigned transitions = 0;
-    unsigned unbatchedTransitions = 0;
-    unsigned intermediatePaints = 0;
-};
-static LRESULT CALLBACK ObserveFrameOptionsRedraw(HWND hwnd, UINT message, WPARAM wParam,
-                                                 LPARAM lParam, UINT_PTR, DWORD_PTR context) {
-    auto& probe = *reinterpret_cast<FrameOptionsRedrawProbe*>(context);
-    if (probe.observing) {
-        if (message == WM_SHOWWINDOW || message == WM_ENABLE) {
-            ++probe.transitions;
-            if (IsWindowVisible(GetParent(hwnd))) ++probe.unbatchedTransitions;
-        }
-        if (message == WM_PAINT) ++probe.intermediatePaints;
-    }
-    return DefSubclassProc(hwnd, message, wParam, lParam);
-}
-static void TestFrameOptionsRedraw() {
-    // Unlike hidden fixtures and the separately batched preview, exercise a
-    // visible (offscreen, non-activating) production controller. A hidden owner
-    // cannot reveal intermediate native help-button painting.
-    WNDCLASSW wc{};
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpfnWndProc = SettingsControllerTestProc;
-    wc.lpszClassName = L"LLCV_FRAME_OPTIONS_REDRAW_TEST";
-    Require(RegisterClassW(&wc) != 0, "register flyout redraw fixture");
-    SettingsDialogState state;
-    state.activeTab = SettingsTab::VideoWindow;
-    HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"Offscreen flyout fixture",
-        WS_POPUP | WS_CLIPCHILDREN, -32000, -32000, 1000, 650, nullptr, nullptr, wc.hInstance, &state);
-    Require(hwnd != nullptr, "create flyout redraw fixture");
-    const auto child = [&](const wchar_t* kind, DWORD style, int id) {
-        return CreateWindowW(kind, L"?", WS_CHILD | style, 516, 420, 24, 24,
-            hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), wc.hInstance, nullptr);
-    };
-    state.frameOptionsButton = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_FRAME_OPTIONS);
-    state.frameOptionsClose = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_FRAME_OPTIONS_CLOSE);
-    state.capture40Help = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_CAPTURE_40_HELP);
-    state.sdrRangeHelp = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_SDR_RANGE_HELP);
-    state.mjpegColorHelp = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_MJPEG_COLOR_HELP);
-    state.forceHdr10Help = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_FORCE_HDR10_HELP);
-    state.pixelFormatCombo = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_PIXEL_FORMAT);
-    const VideoPixelFormat formats[] = {VideoPixelFormat::Nv12, VideoPixelFormat::Mjpeg, VideoPixelFormat::P010};
-    for (const auto format : formats) {
-        const auto row = SendMessageW(state.pixelFormatCombo, CB_ADDSTRING, 0,
-            reinterpret_cast<LPARAM>(PixelFormatName(format)));
-        SendMessageW(state.pixelFormatCombo, CB_SETITEMDATA, row, static_cast<LPARAM>(format));
-    }
-    Require(state.theme.Attach(hwnd, &state), "attach real theme for flyout redraw regression");
-    FrameOptionsRedrawProbe probe;
-    const HWND watched[] = {state.capture40Help, state.sdrRangeHelp, state.mjpegColorHelp, state.forceHdr10Help};
-    for (HWND control : watched)
-        Require(SetWindowSubclass(control, ObserveFrameOptionsRedraw, 74,
-            reinterpret_cast<DWORD_PTR>(&probe)), "watch flyout help-button transitions");
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    for (int format = 0; format < 3; ++format) {
-        SendMessageW(state.pixelFormatCombo, CB_SETCURSEL, format, 0);
-        UpdateAdvancedControlVisibility(&state);
-        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-        for (int cycle = 0; cycle < 20; ++cycle) {
-            const auto before = probe.transitions;
-            probe.observing = true;
-            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_FRAME_OPTIONS, BN_CLICKED), 0);
-            probe.observing = false;
-            Require(state.frameOptionsOpen && IsWindowVisible(hwnd) && IsWindowVisible(state.capture40Help) &&
-                    IsWindowEnabled(state.capture40Help), "flyout opens with a fully enabled visible help button");
-            Require(probe.transitions > before && !probe.unbatchedTransitions && !probe.intermediatePaints,
-                "production flyout batches every help-button show/hide/enable without intermediate paints");
-            Require(GetUpdateRect(state.capture40Help, nullptr, FALSE), "flyout help receives its final repaint");
-            UpdateWindow(state.capture40Help);
-            Require(!GetUpdateRect(state.capture40Help, nullptr, FALSE), "final help paint is consumed normally");
-            probe.observing = true;
-            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_FRAME_OPTIONS_CLOSE, BN_CLICKED), 0);
-            probe.observing = false;
-            Require(!state.frameOptionsOpen && IsWindowVisible(hwnd) && !IsWindowVisible(state.capture40Help) &&
-                    !probe.unbatchedTransitions && !probe.intermediatePaints,
-                "flyout close also batches restored format controls without hiding the owner");
-            Require(SendMessageW(state.pixelFormatCombo, CB_GETCURSEL, 0, 0) == format,
-                "repeated flyout transitions preserve the pending pixel format");
-        }
-    }
-    ShowWindow(hwnd, SW_HIDE);
-    for (int cycle = 0; cycle < 2; ++cycle) {
-        SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_FRAME_OPTIONS, BN_CLICKED), 0);
-        Require(!IsWindowVisible(hwnd), "flyout transitions never reveal a hidden owner");
-    }
-    Require(!state.videoModeCache && !state.captureAudioProbeCache && !state.sharedProbeCache,
-        "flyout redraw never starts hardware or audio probing");
-    for (HWND control : watched) RemoveWindowSubclass(control, ObserveFrameOptionsRedraw, 74);
-    DestroyWindow(hwnd);
-    UnregisterClassW(wc.lpszClassName, wc.hInstance);
-    std::puts("Flyout redraw: 60 production open/close cycles across SDR, MJPEG and HDR passed.");
-}
 static void TestExplicitCaptureRateSelection() {
     const auto saved = g_settings;
     const bool savedSuppress = g_suppressSettingsSave;
@@ -359,7 +265,14 @@ static void TestExplicitCaptureRateSelection() {
         SendMessageW(state.tabControl, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Page"));
     state.sectionNavigation = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_SECTION);
     state.pixelFormatCombo = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_PIXEL_FORMAT);
-    state.frameRateCombo = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_FRAME_RATE);
+    state.frameRateCombo = child(L"COMBOBOX", llcv::settings_ui::kSettingsDropdownStyle, IDC_SETTINGS_FRAME_RATE);
+    SetWindowPos(state.frameRateCombo,nullptr,0,0,420,200,SWP_NOZORDER|SWP_NOACTIVATE);
+    SendMessageW(state.frameRateCombo,CB_SETITEMHEIGHT,0,20);
+    SendMessageW(state.frameRateCombo,CB_SETITEMHEIGHT,static_cast<WPARAM>(-1),20);
+    state.presentationCombo = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_PRESENTATION);
+    for (int i=0;i<llcv::presentation_ui::ModeCount;++i)
+        SendMessageW(state.presentationCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"Display mode"));
+    SendMessageW(state.presentationCombo,CB_SETCURSEL,0,0);
     state.upscalerCombo = child(L"COMBOBOX",CBS_DROPDOWNLIST,IDC_SETTINGS_UPSCALER);
     state.nisSharpnessCombo = child(L"COMBOBOX",CBS_DROPDOWNLIST,IDC_SETTINGS_NIS_SHARPNESS);
     state.cmaaQualityCombo = child(L"COMBOBOX",CBS_DROPDOWNLIST,IDC_SETTINGS_CMAA_QUALITY);
@@ -372,10 +285,6 @@ static void TestExplicitCaptureRateSelection() {
     SendMessageW(state.upscalerCombo,CB_SETCURSEL,1,0);
     state.startButton = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_START);
     state.audioOnlyCheck = child(L"BUTTON", BS_AUTOCHECKBOX, IDC_SETTINGS_AUDIO_ONLY);
-    state.capture40Check = child(L"BUTTON", BS_AUTOCHECKBOX, IDC_SETTINGS_CAPTURE_40);
-    state.unlistedFpsCheck = child(L"BUTTON", BS_AUTOCHECKBOX, IDC_SETTINGS_UNLISTED_FPS);
-    state.frameOptionsButton = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_FRAME_OPTIONS);
-    state.frameOptionsClose = child(L"BUTTON", BS_PUSHBUTTON, IDC_SETTINGS_FRAME_OPTIONS_CLOSE);
     state.videoCapabilityStatus = child(L"STATIC", SS_LEFT, 0);
     state.unlistedFpsStatus = child(L"STATIC", SS_LEFT, 0);
     for (auto format : {VideoPixelFormat::Auto, VideoPixelFormat::Nv12, VideoPixelFormat::Yuy2,
@@ -406,7 +315,8 @@ static void TestExplicitCaptureRateSelection() {
         for (LRESULT row = 0; row < SendMessageW(state.frameRateCombo, CB_GETCOUNT, 0, 0); ++row) {
             if (SendMessageW(state.frameRateCombo, CB_GETITEMDATA, row, 0) != fps) continue;
             SendMessageW(state.frameRateCombo, CB_SETCURSEL, row, 0);
-            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_FRAME_RATE, CBN_SELCHANGE), 0);
+            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_FRAME_RATE, CBN_SELENDOK),
+                reinterpret_cast<LPARAM>(state.frameRateCombo));
             return;
         }
         Require(false, "requested fixture FPS row exists");
@@ -441,8 +351,8 @@ static void TestExplicitCaptureRateSelection() {
         "retained unavailable FPS shows its warning again after a tab roundtrip");
     chooseRate(120);
 
-    // A compact page only lays out nonempty warnings. Reintroducing a warning
-    // must refresh both its page mask and its bounds, not merely its text.
+    // A blocking warning stays beside Start even when the triggering setting
+    // lives on another compact page.
     llcv::settings_ui::FitSettingsClientArea(&state, SIZE{760, 520}, 96);
     state.layoutDpi = 96;
     UpdateAdvancedControlVisibility(&state);
@@ -454,20 +364,19 @@ static void TestExplicitCaptureRateSelection() {
     SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_SECTION, CBN_SELCHANGE),
         reinterpret_cast<LPARAM>(state.sectionNavigation));
     const auto requireCompactWarning = [&] {
-        RECT warning{}, capability{};
+        RECT warning{}, start{};
         GetWindowRect(state.unlistedFpsStatus, &warning);
-        GetWindowRect(state.videoCapabilityStatus, &capability);
+        GetWindowRect(state.startButton, &start);
         MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&warning), 2);
-        MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&capability), 2);
+        MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&start), 2);
         Require(!SettingsCanStart(&state) && !IsWindowEnabled(state.startButton) &&
                 GetWindowTextLengthW(state.unlistedFpsStatus) > 0 && warningVisible() &&
                 llcv::settings_ui::SettingsControlOnCurrentPage(state.unlistedFpsStatus),
             "compact unavailable FPS has a visible warning on the current page");
-        Require(warning.left == capability.left && warning.right == capability.right &&
-                warning.top >= capability.bottom && warning.bottom > warning.top &&
-                warning.left >= state.sidebarWidthDip + 20 &&
-                warning.right <= state.clientWidthDip - 24 && warning.bottom <= state.footerTopDip - 16,
-            "compact FPS warning stays aligned below capabilities and above the footer");
+        Require(warning.left >= state.sidebarWidthDip && warning.right > warning.left &&
+                warning.right <= start.left && warning.top >= state.footerTopDip &&
+                warning.bottom > warning.top && warning.bottom <= state.clientHeightDip,
+            "compact warning remains inside the footer without overlapping Start");
     };
     chooseRate(60);
     requireCompactWarning();
@@ -491,39 +400,33 @@ static void TestExplicitCaptureRateSelection() {
     refresh();
     Require(SelectedCaptureFrameRate(&state) == 120 && SettingsCanStart(&state),
         "successful refresh restores the prior FPS without changing it");
-    SendMessageW(state.unlistedFpsCheck, BM_SETCHECK, BST_CHECKED, 0);
-    refresh(); chooseRate(30);
-    Require(SettingsCanStart(&state), "explicit unlisted 30 is enabled only by opt-in");
-    SendMessageW(state.unlistedFpsCheck, BM_SETCHECK, BST_UNCHECKED, 0);
-    refresh();
-    Require(SelectedCaptureFrameRate(&state) == 30 && !SettingsCanStart(&state),
-        "turning off unlisted requests does not silently select faster Auto");
-    SendMessageW(state.capture40Check, BM_SETCHECK, BST_CHECKED, 0);
-    UpdateVideoCapabilityStatus(&state);
-    Require(SettingsCanStart(&state) && SelectedCaptureFrameRate(&state) == 30,
-        "40fps overrides without erasing the normal FPS selection");
-    SendMessageW(state.capture40Check, BM_SETCHECK, BST_UNCHECKED, 0);
-    UpdateVideoCapabilityStatus(&state);
-    Require(!SettingsCanStart(&state), "leaving 40fps restores the explicit unavailable rate guard");
-    // Exercise production routing, not a standalone view approximation.
-    // Closing the flyout via Escape must not cancel/destroy the settings dialog.
-    const auto persistedRate = g_settings.videoFrameRate;
-    SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_FRAME_OPTIONS,BN_CLICKED),0);
-    Require(state.frameOptionsOpen,"controller opens frame options");
-    SendMessageW(state.unlistedFpsCheck,BM_SETCHECK,BST_CHECKED,0);
-    SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_UNLISTED_FPS,BN_CLICKED),0);
-    Require(state.frameOptionsOpen && SelectedCaptureFrameRate(&state)==30 && SettingsCanStart(&state),
-        "flyout opt-in uses existing FPS negotiation and preserves selected 30");
-    SendMessageW(hwnd,WM_COMMAND,IDCANCEL,0);
-    Require(IsWindow(hwnd) && !state.frameOptionsOpen && SelectedCaptureFrameRate(&state)==30 &&
-            SendMessageW(state.unlistedFpsCheck,BM_GETCHECK,0,0)==BST_CHECKED &&
-            g_settings.videoFrameRate==persistedRate,
-        "Escape dismisses flyout without committing or discarding pending capture settings");
-    SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_FRAME_OPTIONS,BN_CLICKED),0);
-    SendMessageW(hwnd,WM_ACTIVATE,WA_INACTIVE,0);
-    Require(!state.frameOptionsOpen && IsWindow(hwnd),"Alt+Tab dismisses flyout without closing settings");
-    SendMessageW(state.unlistedFpsCheck,BM_SETCHECK,BST_UNCHECKED,0);
-    refresh();
+    auto forcedSettings=g_settings;
+    for (const int choice : {llcv::settings::kForced30Fps,llcv::settings::kForced40Fps}) {
+        chooseRate(choice);
+        Require(SettingsCanStart(&state) && IsWindowEnabled(state.frameRateCombo),
+            "forced rate is directly selectable without disabling the FPS picker");
+        ApplyCaptureFrameRateSelection(state,forcedSettings);
+        const int fps=llcv::settings::ForcedCaptureRate(choice);
+        Require(forcedSettings.videoFrameRate==fps && !forcedSettings.detectGameFrameRate &&
+                forcedSettings.allowUnlistedFps==(fps==30) && forcedSettings.capture40Fps==(fps==40),
+            "forced rate sets only its explicit negotiation policy");
+        refresh();
+        Require(SelectedCaptureFrameRate(&state)==choice,"forced rate survives capability refresh");
+        state.pixelFormats.push_back({VideoPixelFormat::Nv12,fps});
+        refresh();
+        Require(SelectedCaptureFrameRate(&state)==fps,
+                "newly listed FPS replaces the forced row without changing the selected rate");
+        for (int i=0;i<SendMessageW(state.frameRateCombo,CB_GETCOUNT,0,0);++i)
+            Require(SendMessageW(state.frameRateCombo,CB_GETITEMDATA,i,0)!=choice,
+                    "a listed rate never has a duplicate forced row");
+        state.pixelFormats.pop_back();
+        chooseRate(120);
+        refresh();
+    }
+    chooseRate(120);
+    ApplyCaptureFrameRateSelection(state,forcedSettings);
+    Require(forcedSettings.videoFrameRate==120 && !forcedSettings.capture40Fps && !forcedSettings.allowUnlistedFps,
+        "selecting a listed rate clears the forced policy");
     chooseRate(0);
     for (const auto format : {VideoPixelFormat::P010, VideoPixelFormat::Mjpeg}) {
         SendMessageW(state.pixelFormatCombo, CB_SETCURSEL, 0, 0);
@@ -533,6 +436,57 @@ static void TestExplicitCaptureRateSelection() {
         SendMessageW(state.pixelFormatCombo, CB_SETCURSEL, format == VideoPixelFormat::P010 ? 3 : 4, 0);
         refresh();
         Require(SettingsCanStart(&state), "explicit HDR/compressed formats remain available");
+        const auto setPresentation = [&](PresentationMode mode) {
+            SendMessageW(state.presentationCombo,CB_SETCURSEL,llcv::presentation_ui::SelectionFromMode(mode),0);
+            SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(IDC_SETTINGS_PRESENTATION,CBN_SELCHANGE),0);
+        };
+        setPresentation(PresentationMode::Compatibility);
+        if (format==VideoPixelFormat::P010) {
+            wchar_t warning[128]{};
+            GetWindowTextW(state.unlistedFpsStatus,warning,ARRAYSIZE(warning));
+            Require(!SettingsCanStart(&state) && !IsWindowEnabled(state.startButton) && warningVisible() &&
+                std::wstring_view(warning).find(L"P010 HDR10")!=std::wstring_view::npos,
+                "P010 and Compatibility disable Start and explain the reason inline");
+            for (const int width : {760, 480}) {
+                llcv::settings_ui::FitSettingsClientArea(&state, SIZE{width, 520}, 96);
+                UpdateAdvancedControlVisibility(&state);
+                const auto displayPage = std::find(state.compactPageNames.begin(), state.compactPageNames.end(),
+                    state.english ? L"Display" : L"화면 표시");
+                Require(displayPage != state.compactPageNames.end(), "compact display page exists");
+                SendMessageW(state.sectionNavigation, CB_SETCURSEL, displayPage-state.compactPageNames.begin(), 0);
+                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_SECTION, CBN_SELCHANGE),
+                    reinterpret_cast<LPARAM>(state.sectionNavigation));
+                requireCompactWarning();
+                selectTab(SettingsTab::Audio);
+                requireCompactWarning();
+                selectTab(SettingsTab::VideoWindow);
+                setPresentation(PresentationMode::VSync);
+                Require(IsWindowEnabled(state.startButton) && !warningVisible(),
+                    "choosing a compatible mode immediately clears the compact footer warning");
+                setPresentation(PresentationMode::Compatibility);
+                requireCompactWarning();
+            }
+            llcv::settings_ui::FitSettingsClientArea(&state, SIZE{1000, 650}, 96);
+            UpdateAdvancedControlVisibility(&state);
+            const auto previousFormat=g_settings.pixelFormat;
+            EnableWindow(state.startButton,TRUE);
+            FinishSettingsDialog(hwnd,&state,true);
+            Require(IsWindow(hwnd) && !state.accepted && g_settings.pixelFormat==previousFormat,
+                "direct Start cannot save the unsupported display and input combination");
+            SendMessageW(state.audioOnlyCheck,BM_SETCHECK,BST_CHECKED,0);
+            UpdateVideoCapabilityStatus(&state);
+            UpdateAdvancedControlVisibility(&state);
+            Require(SettingsCanStart(&state) && IsWindowEnabled(state.startButton) && !warningVisible(),
+                "audio-only ignores the video combination and clears the warning");
+            SendMessageW(state.audioOnlyCheck,BM_SETCHECK,BST_UNCHECKED,0);
+        } else {
+            Require(SettingsCanStart(&state) && IsWindowEnabled(state.startButton),
+                "Compatibility still accepts SDR MJPEG");
+        }
+        setPresentation(PresentationMode::VSync);
+        Require(SettingsCanStart(&state) && IsWindowEnabled(state.startButton) && !warningVisible(),
+            "changing the output to VSync clears the conflict without replacing the pixel format");
+        setPresentation(PresentationMode::AllowTearing);
     }
     state.videoModesPending = true;
     Require(!SettingsCanStart(&state), "pending refresh cannot start stale video settings");
@@ -549,6 +503,7 @@ static void TestExplicitCaptureRateSelection() {
     Require(!AllowsUnlistedCaptureRate(), "unlisted opt-in never forces arbitrary unsupported rates");
     g_settings.videoFrameRate = 0;
     Require(!RequestsExactCaptureRate(), "Auto keeps automatic mode selection");
+    g_settings.allowUnlistedFps = false;
     Require(!state.videoModeCache && !state.captureAudioProbeCache && !state.sharedProbeCache,
         "FPS edits never initiate hardware or output probes");
     // Exercise the real asynchronous format-list rebuild too, not only the
@@ -613,9 +568,14 @@ static void TestExplicitCaptureRateSelection() {
     refresh();
     chooseRate(144);
     selectUpscaler(2);
-    Require(offeredRates()==std::vector<int>{60,50,30} &&
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    const std::vector<int> vsrRates{llcv::settings::kVsrAutoCaptureRate,kDetectGameFpsChoice,60,50,30,llcv::settings::kForced40Fps};
+#else
+    const std::vector<int> vsrRates{llcv::settings::kVsrAutoCaptureRate,60,50,30,llcv::settings::kForced40Fps};
+#endif
+    Require(offeredRates()==vsrRates &&
             SelectedCaptureFrameRate(&state)==60 && SettingsCanStart(&state),
-        "entering VSR drops all automatic and above-60 rates and selects 60");
+        "entering VSR offers only its own eligible rates and selects manual 60");
     auto staged=g_settings;
     staged.detectGameFrameRate=false; staged.videoFrameRate=144;
     ApplyCaptureFrameRateSelection(state,staged);
@@ -624,16 +584,156 @@ static void TestExplicitCaptureRateSelection() {
     selectUpscaler(0);
     Require(SelectedCaptureFrameRate(&state)==144 && SettingsCanStart(&state),
         "disabling VSR before saving restores the previous high rate");
+    chooseRate(0);
+    selectUpscaler(2);
+    Require(SelectedCaptureFrameRate(&state)==llcv::settings::kVsrAutoCaptureRate && SettingsCanStart(&state),
+        "ordinary Auto becomes capped Auto when enabling VSR with no saved preference");
+    selectUpscaler(0);
+    Require(SelectedCaptureFrameRate(&state)==0, "disabling VSR restores ordinary Auto");
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
     chooseRate(kDetectGameFpsChoice);
     selectUpscaler(2);
-    Require(offeredRates()==std::vector<int>{60,50,30} &&
-            SelectedCaptureFrameRate(&state)==60 && SettingsCanStart(&state) && state.vsrKeepsContentDetection,
-        "VSR replaces FPS auto-detection with a supported fixed rate");
+    Require(offeredRates()==vsrRates && SelectedCaptureFrameRate(&state)==60 && SettingsCanStart(&state),
+        "ordinary FPS auto-detection does not turn on VSR auto-detection");
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+    state.rifeQualityCheck=child(L"BUTTON",BS_AUTOCHECKBOX,llcv::rife_test::QualityCommand);
+    state.interpolationMethod=llcv::settings::InterpolationMethod::NvidiaVfg;
+#ifdef LLCV_INTERPOLATION_RELEASE
+    state.vfgGpuSupported=true;
+#endif
+    state.interpolationVfgWait=true;
+    const auto checkWaitControl = [&](bool allowed) {
+        const auto page=state.activeTab;
+        state.activeTab=SettingsTab::Interpolation;
+        llcv::settings_ui::UpdateInterpolationAvailability(&state);
+        Require((IsWindowEnabled(state.rifeQualityCheck)!=FALSE)==allowed &&
+                SendMessageW(state.rifeQualityCheck,BM_GETCHECK,0,0)==(allowed?BST_CHECKED:BST_UNCHECKED),
+            "only content detection disables VFG completion wait, without changing its preference");
+        state.activeTab=page;
+    };
+    checkWaitControl(true);
+#endif
     staged.detectGameFrameRate=true; staged.videoFrameRate=120;
     ApplyCaptureFrameRateSelection(state,staged);
     Require(staged.detectGameFrameRate && staged.videoFrameRate==120 && staged.vsrCaptureFrameRate==60,
-        "accepting VSR preserves the saved normal FPS auto-detection request");
+        "manual VSR 60 preserves but does not use the ordinary auto-detect preference");
+    chooseRate(llcv::settings::kVsrAutoCaptureRate);
+    Require(SettingsCanStart(&state) && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            staged.detectGameFrameRate && staged.videoFrameRate==120 &&
+            staged.vsrCaptureFrameRate==llcv::settings::kVsrAutoCaptureRate,
+        "automatic capture capped at 60 is a separate VSR preference");
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+    checkWaitControl(true);
+#endif
+    chooseRate(kDetectGameFpsChoice);
+    wchar_t vsrAutoDetectLabel[96]{};
+    SendMessageW(state.frameRateCombo,CB_GETLBTEXT,SendMessageW(state.frameRateCombo,CB_GETCURSEL,0,0),
+        reinterpret_cast<LPARAM>(vsrAutoDetectLabel));
+    Require(std::wstring_view(vsrAutoDetectLabel)==(IsEnglishUi()?L"Auto-detect FPS":L"FPS 자동 인식"),
+        "VFG with VSR uses the shared auto-detect label without a refresh-rate suffix");
+    Require(SettingsCanStart(&state) && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            staged.detectGameFrameRate && staged.videoFrameRate==120 &&
+            staged.vsrCaptureFrameRate==llcv::settings::kVsrAutoContentRate,
+        "the explicit auto choice is saved independently of the ordinary FPS preference");
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+    checkWaitControl(false);
+#endif
+    const auto vsrModes=state.pixelFormats;
+    state.pixelFormats={{VideoPixelFormat::Nv12,120},{VideoPixelFormat::Nv12,50}};
+    refresh();
+    Require(offeredRates()==std::vector<int>{llcv::settings::kVsrAutoCaptureRate,50,llcv::settings::kForced40Fps,llcv::settings::kForced30Fps} && SettingsCanStart(&state) &&
+            ApplyCaptureFrameRateSelection(state,staged)==50 &&
+            staged.vsrCaptureFrameRate==llcv::settings::kVsrAutoContentRate,
+        "unsupported VSR auto uses a fixed session fallback without forgetting the choice");
+    state.pixelFormats.push_back({VideoPixelFormat::Nv12,30});
+    refresh();
+    const auto openFpsList = [&] {
+        SendMessageW(state.frameRateCombo,CB_SHOWDROPDOWN,TRUE,0);
+        Require(SendMessageW(state.frameRateCombo,CB_GETDROPPEDSTATE,0,0) &&
+                state.frameRateBeforeDropdown==50,"native list remembers the initial fallback rate");
+    };
+    const auto preview30 = [&] {
+        SendMessageW(state.frameRateCombo,WM_KEYDOWN,VK_DOWN,1);
+        const auto row=SendMessageW(state.frameRateCombo,CB_GETCURSEL,0,0);
+        Require(row>=0 && SendMessageW(state.frameRateCombo,CB_GETITEMDATA,row,0)==30 &&
+            SelectedCaptureFrameRate(&state)==50 &&
+            state.vsrFrameRateDraft==llcv::settings::kVsrAutoContentRate,
+            "moving through the native list does not edit the saved VSR choice");
+    };
+    openFpsList();
+    preview30();
+    SendMessageW(state.frameRateCombo,WM_KEYDOWN,VK_ESCAPE,1);
+    Require(!state.frameRateBeforeDropdown && SelectedCaptureFrameRate(&state)==50 &&
+            ApplyCaptureFrameRateSelection(state,staged)==50 &&
+            staged.vsrCaptureFrameRate==llcv::settings::kVsrAutoContentRate,
+        "Escape restores the visible fallback and keeps the original preference");
+    openFpsList();
+    preview30();
+    refresh();
+    Require(!state.frameRateBeforeDropdown && !SendMessageW(state.frameRateCombo,CB_GETDROPPEDSTATE,0,0) &&
+            SelectedCaptureFrameRate(&state)==50 && ApplyCaptureFrameRateSelection(state,staged)==50 &&
+            staged.vsrCaptureFrameRate==llcv::settings::kVsrAutoContentRate,
+        "a capability refresh while browsing does not commit the highlighted FPS");
+    openFpsList();
+    SendMessageW(state.frameRateCombo,WM_KEYDOWN,VK_RETURN,1);
+    Require(!state.frameRateBeforeDropdown && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            staged.vsrCaptureFrameRate==50 && staged.videoFrameRate==120 && staged.detectGameFrameRate,
+        "Enter on the unchanged visible fallback explicitly stores a fixed VSR rate only");
+    state.vsrFrameRateDraft=llcv::settings::kVsrAutoContentRate;
+    llcv::settings_ui::FitSettingsClientArea(&state, SIZE{760, 520}, 96);
+    state.compactPages[llcv::settings_ui::SettingsNavigationIndex(SettingsTab::VideoWindow)]=0;
+    refresh();
+    Require(llcv::settings_ui::SettingsControlOnCurrentPage(state.frameRateCombo),
+        "the compact capture page exposes the FPS dropdown");
+    openFpsList();
+    COMBOBOXINFO comboInfo{sizeof(COMBOBOXINFO)};
+    RECT selectedRow{};
+    Require(GetComboBoxInfo(state.frameRateCombo,&comboInfo) &&
+        SendMessageW(comboInfo.hwndList, LB_GETITEMRECT,
+            SendMessageW(state.frameRateCombo,CB_GETCURSEL,0,0),reinterpret_cast<LPARAM>(&selectedRow))!=LB_ERR,
+        "find the visible fallback row in the native list");
+    RECT listClient{};GetClientRect(comboInfo.hwndList,&listClient);
+    Require(selectedRow.top>=0 && selectedRow.bottom<=listClient.bottom,
+        "the fallback row is inside the native dropdown's mouse hit area");
+    const auto click=MAKELPARAM(selectedRow.left+4,(selectedRow.top+selectedRow.bottom)/2);
+    SendMessageW(comboInfo.hwndList,WM_MOUSEMOVE,0,click);
+    SendMessageW(comboInfo.hwndList,WM_LBUTTONDOWN,MK_LBUTTON,click);
+    SendMessageW(comboInfo.hwndList,WM_LBUTTONUP,0,click);
+    Require(!SendMessageW(state.frameRateCombo,CB_GETDROPPEDSTATE,0,0),
+        "native mouse selection closes the dropdown");
+    Require(state.vsrFrameRateDraft==50,
+        "native mouse selection commits the fallback to the VSR draft");
+    Require(!state.frameRateBeforeDropdown && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+        staged.vsrCaptureFrameRate==50 && staged.videoFrameRate==120 && staged.detectGameFrameRate,
+        "clicking the unchanged visible fallback explicitly stores a fixed VSR rate only");
+    llcv::settings_ui::FitSettingsClientArea(&state, SIZE{1000, 650}, 96);
+    state.pixelFormats.push_back({VideoPixelFormat::Nv12,60});
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==50 && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+        staged.vsrCaptureFrameRate==50,
+        "return of a 60 Hz mode does not revive VSR auto-detect after an explicit 50 fps choice");
+    state.pixelFormats.pop_back();
+    state.pixelFormats.pop_back();
+    refresh();
+    chooseRate(llcv::settings::kVsrAutoCaptureRate);
+    Require(SettingsCanStart(&state) && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            staged.vsrCaptureFrameRate==llcv::settings::kVsrAutoCaptureRate,
+        "automatic capture can start when 50 is the only VSR rate");
+    state.pixelFormats=vsrModes;
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==llcv::settings::kVsrAutoCaptureRate,
+        "restoring a 60 Hz capture mode does not switch capped Auto to content detection");
+    chooseRate(kDetectGameFpsChoice);
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==kDetectGameFpsChoice,
+        "refresh keeps the explicit VSR auto-detect selection");
+    chooseRate(60);
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+    checkWaitControl(true);
+    state.interpolationMethod=llcv::settings::InterpolationMethod::RifeVulkan;
+#endif
+    Require(ApplyCaptureFrameRateSelection(state,staged)==0 && staged.vsrCaptureFrameRate==60,
+        "choosing fixed 60 explicitly clears the VSR auto preference");
     selectUpscaler(1);
     Require(SelectedCaptureFrameRate(&state)==kDetectGameFpsChoice,
         "switching to CMAA2 restores the previous auto-detect choice");
@@ -647,7 +747,8 @@ static void TestExplicitCaptureRateSelection() {
     chooseRate(120); selectUpscaler(2);
     state.pixelFormats={{VideoPixelFormat::Nv12,120},{VideoPixelFormat::Nv12,50}};
     refresh();
-    Require(offeredRates()==std::vector<int>{50} && SelectedCaptureFrameRate(&state)==50 &&
+    Require(offeredRates()==std::vector<int>{llcv::settings::kVsrAutoCaptureRate,50,llcv::settings::kForced40Fps,llcv::settings::kForced30Fps} &&
+            SelectedCaptureFrameRate(&state)==50 &&
             SettingsCanStart(&state), "VSR falls back to the highest supported rate below 60");
     staged.vsrCaptureFrameRate=60;
     Require(ApplyCaptureFrameRateSelection(state,staged)==50 && staged.vsrCaptureFrameRate==30,
@@ -671,13 +772,34 @@ static void TestExplicitCaptureRateSelection() {
     state.pixelFormats={{VideoPixelFormat::Nv12,120}}; refresh();
     Require(SelectedCaptureFrameRate(&state)==0 && !SettingsCanStart(&state) &&
             !IsWindowEnabled(state.startButton), "VSR cannot start in a high-rate-only mode");
-    SendMessageW(state.capture40Check,BM_SETCHECK,BST_CHECKED,0);
-    UpdateVideoCapabilityStatus(&state);
-    staged.detectGameFrameRate=false; staged.videoFrameRate=120;
-    Require(ApplyCaptureFrameRateSelection(state,staged)==0 &&
-            SettingsCanStart(&state) && staged.videoFrameRate==120 && staged.vsrCaptureFrameRate==30,
-        "the 40 fps override remains available without overwriting either rate preference");
-    SendMessageW(state.capture40Check,BM_SETCHECK,BST_UNCHECKED,0);
+    llcv::settings_ui::FitSettingsClientArea(&state, SIZE{480, 520}, 96);
+    state.compactReveal=state.upscalerCombo;
+    UpdateAdvancedControlVisibility(&state);
+    requireCompactWarning();
+    wchar_t blockedVsr[128]{};
+    GetWindowTextW(state.unlistedFpsStatus,blockedVsr,ARRAYSIZE(blockedVsr));
+    Require(llcv::settings_ui::SettingsControlOnCurrentPage(state.upscalerCombo) &&
+            std::wstring_view(blockedVsr).find(L"VSR")!=std::wstring_view::npos,
+            "VSR explains its blocked 120-only input on the upscaling page");
+    selectTab(SettingsTab::Audio);
+    requireCompactWarning();
+    selectTab(SettingsTab::VideoWindow);
+    llcv::settings_ui::FitSettingsClientArea(&state, SIZE{1000, 650}, 96);
+    UpdateAdvancedControlVisibility(&state);
+    g_settings.vsrCaptureFrameRate=llcv::settings::kVsrAutoCaptureRate;
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==0 && !SettingsCanStart(&state) &&
+            offeredRates()==std::vector<int>{llcv::settings::kForced40Fps,llcv::settings::kForced30Fps,0},
+        "capped Auto never chooses a forced rate implicitly");
+    for (const int choice : {llcv::settings::kForced30Fps,llcv::settings::kForced40Fps}) {
+        chooseRate(choice);
+        Require(SettingsCanStart(&state) && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+                staged.vsrCaptureFrameRate==choice && staged.videoFrameRate==120 &&
+                !staged.capture40Fps && !staged.allowUnlistedFps,
+            "VSR saves a deliberate forced choice independently of ordinary capture");
+    }
+    g_settings.vsrCaptureFrameRate=originalVsrRate;
+    state.vsrFrameRateDraft.reset();
     selectUpscaler(1);
     Require(SelectedCaptureFrameRate(&state)==120 && SettingsCanStart(&state),
         "clearing VSR recovers the high-rate-only mode");
@@ -707,6 +829,19 @@ static void TestExplicitCaptureRateSelection() {
     selectDisplay(matchRow);
     Require(!state.vsrOutputDownscales && SelectedCaptureFrameRate(&state) == 60 && SettingsCanStart(&state),
         "matching capture again reapplies the VSR rate limit without a probe");
+    chooseRate(llcv::settings::kVsrAutoCaptureRate);
+    selectDisplay(0);
+    Require(!state.frameRateBeforeVsrLimit && SelectedCaptureFrameRate(&state)==120 &&
+            IsWindowEnabled(state.startButton) && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            staged.videoFrameRate==120 && !staged.detectGameFrameRate,
+        "downscaling cannot save the VSR-only capped Auto sentinel as an ordinary FPS");
+    selectDisplay(matchRow);
+    Require(state.frameRateBeforeVsrLimit==120 &&
+            SelectedCaptureFrameRate(&state)==llcv::settings::kVsrAutoCaptureRate &&
+            IsWindowEnabled(state.startButton) && ApplyCaptureFrameRateSelection(state,staged)==0 &&
+            staged.videoFrameRate==120 && staged.vsrCaptureFrameRate==llcv::settings::kVsrAutoCaptureRate,
+        "resuming VSR keeps its own rate and the non-VSR rate independent");
+    chooseRate(60);
     state.vsrGpuUnavailable=true;
     refresh();
     Require(SelectedCaptureFrameRate(&state)==120 &&
@@ -725,38 +860,184 @@ static void TestExplicitCaptureRateSelection() {
         "a new VSR request on a non-NVIDIA GPU retains the existing CMAA2 selection");
     state.vsrGpuUnavailable=false;
     refresh(); chooseRate(60);
+#ifdef LLCV_INTERPOLATION_RELEASE
+    state.playbackGpuCombo=child(L"COMBOBOX",CBS_DROPDOWNLIST,IDC_SETTINGS_PLAYBACK_GPU);
+    state.displayMonitorCombo=child(L"COMBOBOX",CBS_DROPDOWNLIST,IDC_SETTINGS_DISPLAY_MONITOR);
+    state.vfgDownloadButton=child(L"BUTTON",BS_PUSHBUTTON,llcv::settings_ui::control_id::IDC_SETTINGS_VFG_DOWNLOAD);
+    state.vfgGpuSupported=false;
+    state.vfgOtherCompatibleGpu=true;
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-    state.presentationCombo = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_PRESENTATION);
-    SendMessageW(state.presentationCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Low latency"));
+    state.interpolationMethod=llcv::settings::InterpolationMethod::NvidiaVfg;
+#endif
+    for (SIZE area : {SIZE{1000,650},SIZE{620,325}}) {
+        llcv::settings_ui::FitSettingsClientArea(&state,area,96);
+        for (bool exclusive : {false,true}) {
+            SendMessageW(state.presentationCombo,CB_SETCURSEL,exclusive?3:0,0);
+            selectTab(SettingsTab::Interpolation);
+            SendMessageW(hwnd, WM_COMMAND,
+                MAKEWPARAM(llcv::settings_ui::control_id::IDC_SETTINGS_VFG_DOWNLOAD,BN_CLICKED),
+                reinterpret_cast<LPARAM>(state.vfgDownloadButton));
+            const HWND target=exclusive?state.displayMonitorCombo:state.playbackGpuCombo;
+            Require(state.activeTab==SettingsTab::VideoWindow && !state.compactReveal &&
+                llcv::settings_ui::SettingsControlOnCurrentPage(target) &&
+                (GetWindowLongPtrW(target,GWL_STYLE)&WS_VISIBLE) && IsWindowEnabled(target),
+                "VFG GPU switch navigates to the effective LLCV selector even on a continuation page");
+        }
+    }
+    state.vfgGpuSupported=true;
+    state.vfgOtherCompatibleGpu=false;
+    SendMessageW(state.presentationCombo,CB_SETCURSEL,0,0);
+    llcv::settings_ui::FitSettingsClientArea(&state,SIZE{1000,650},96);
+    UpdateAdvancedControlVisibility(&state);
+#endif
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
     SendMessageW(state.presentationCombo, CB_SETCURSEL, 0, 0);
-    state.rifeCaptureFps = child(L"COMBOBOX", CBS_DROPDOWNLIST, IDC_SETTINGS_RIFE_CAPTURE_FPS);
+    state.rifeCaptureFps = child(L"COMBOBOX", llcv::settings_ui::kSettingsDropdownStyle,
+                                 IDC_SETTINGS_RIFE_CAPTURE_FPS);
+    SetWindowPos(state.rifeCaptureFps,nullptr,0,0,420,200,SWP_NOZORDER|SWP_NOACTIVATE);
+    SendMessageW(state.rifeCaptureFps,CB_SETITEMHEIGHT,0,20);
+    SendMessageW(state.rifeCaptureFps,CB_SETITEMHEIGHT,static_cast<WPARAM>(-1),20);
     state.interpolationMethod = llcv::settings::InterpolationMethod::RifeVulkan;
     state.interpolationEnabled = true;
     state.pixelFormats = {{VideoPixelFormat::Nv12, 120}, {VideoPixelFormat::Nv12, 60},
                           {VideoPixelFormat::Nv12, 30}, {VideoPixelFormat::Yuy2, 40}};
     PopulateFrameRateCombo(&state);
-    Require(SendMessageW(state.rifeCaptureFps, CB_GETCOUNT, 0, 0) == 4 &&
+    Require(SendMessageW(state.rifeCaptureFps, CB_GETCOUNT, 0, 0) == 5 &&
             SendMessageW(state.rifeCaptureFps, CB_GETITEMDATA, 1, 0) == llcv::interpolation::kRifeAutoContentRate &&
-            SendMessageW(state.rifeCaptureFps, CB_GETITEMDATA, 3, 0) == 30,
+            SendMessageW(state.rifeCaptureFps, CB_GETITEMDATA, 3, 0) == 30 &&
+            SendMessageW(state.rifeCaptureFps, CB_GETITEMDATA, 4, 0) == llcv::settings::kForced40Fps,
         "RIFE FPS list omits high rates and rates from unselected formats");
-    SendMessageW(state.rifeCaptureFps, CB_SETCURSEL, 1, 0);
-    SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_RIFE_CAPTURE_FPS, CBN_SELCHANGE), 0);
+    wchar_t rifeAutoDetectLabel[96]{};
+    SendMessageW(state.rifeCaptureFps,CB_GETLBTEXT,1,reinterpret_cast<LPARAM>(rifeAutoDetectLabel));
+    Require(std::wstring_view(rifeAutoDetectLabel)==(state.english?L"Auto-detect FPS":L"FPS 자동 인식"),
+        "RIFE uses the shared auto-detect label without a refresh-rate suffix");
+    g_settings.videoFrameRate=30;
+    selectUpscaler(2);
+    Require(SelectedCaptureFrameRate(&state)==60 && SelectedComboItemValue(state.rifeCaptureFps)==30 &&
+            state.rifeCaptureFrameRate==-1 && llcv::interpolation::RifeCaptureRate(g_settings)==30,
+        "RIFE inherits the original capture rate rather than a hidden VSR rate");
+    g_settings.videoFrameRate=60;
+    selectUpscaler(1);
+    const auto previewRife30 = [&] {
+        SendMessageW(state.rifeCaptureFps,CB_SHOWDROPDOWN,TRUE,0);
+        SendMessageW(state.rifeCaptureFps,WM_KEYDOWN,VK_DOWN,1);
+        Require(state.rifeFrameRateBeforeDropdown==60 && SelectedComboItemValue(state.rifeCaptureFps)==30 &&
+                state.rifeCaptureFrameRate==-1,
+            "previewing 30 fps in the RIFE list does not overwrite its inherited preference");
+    };
+    previewRife30();
+    SendMessageW(state.rifeCaptureFps,WM_KEYDOWN,VK_ESCAPE,1);
+    Require(!state.rifeFrameRateBeforeDropdown && SelectedComboItemValue(state.rifeCaptureFps)==60 &&
+            state.rifeCaptureFrameRate==-1,
+        "Escape restores the RIFE selection without turning inheritance into an explicit choice");
+    previewRife30();
+    PopulateFrameRateCombo(&state);
+    Require(!state.rifeFrameRateBeforeDropdown && !SendMessageW(state.rifeCaptureFps,CB_GETDROPPEDSTATE,0,0) &&
+            SelectedComboItemValue(state.rifeCaptureFps)==60 && state.rifeCaptureFrameRate==-1,
+        "a capability refresh cancels an open RIFE preview before replacing the rate list");
+    SendMessageW(state.rifeCaptureFps,CB_SHOWDROPDOWN,TRUE,0);
+    SendMessageW(state.rifeCaptureFps,WM_KEYDOWN,VK_UP,1);
+    SendMessageW(state.rifeCaptureFps,WM_KEYDOWN,VK_RETURN,1);
     Require(state.rifeCaptureFrameRate == llcv::interpolation::kRifeAutoContentRate &&
             SelectedCaptureFrameRate(&state) == 60 && g_settings.rifeCaptureFrameRate == -1,
         "selecting RIFE auto-detect changes only its draft, not the ordinary capture setting");
-    SendMessageW(state.rifeCaptureFps, CB_SETCURSEL, 3, 0);
-    SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_SETTINGS_RIFE_CAPTURE_FPS, CBN_SELCHANGE), 0);
-    Require(state.rifeCaptureFrameRate == 30 && SelectedCaptureFrameRate(&state) == 60 &&
+    SendMessageW(state.rifeCaptureFps,CB_SHOWDROPDOWN,TRUE,0);
+    SendMessageW(state.rifeCaptureFps,WM_KEYDOWN,VK_END,1);
+    SendMessageW(state.rifeCaptureFps,WM_KEYDOWN,VK_RETURN,1);
+    Require(state.rifeCaptureFrameRate == llcv::settings::kForced40Fps && SelectedCaptureFrameRate(&state) == 60 &&
             g_settings.rifeCaptureFrameRate == -1,
         "editing RIFE FPS leaves the ordinary picker and the saved profile untouched");
     g_settings.rifeCaptureFrameRate = state.rifeCaptureFrameRate;
     const bool savedRifeOverride = g_rifeCaptureOverride.exchange(true);
-    Require(RequestedVideoFrameRate() == 30 && RequestsExactCaptureRate(),
-        "playback requests the selected RIFE FPS exactly");
+    Require(std::wstring_view(CaptureRateRetryHint(false)).find(L"영상 → 프레임")!=std::wstring_view::npos &&
+        std::wstring_view(CaptureRateRetryHint(true)).find(L"Video → Frame rate")!=std::wstring_view::npos,
+        "RIFE startup error points to the video rate picker");
+#ifdef LLCV_INTERPOLATION_RELEASE
+    state.activeTab=SettingsTab::Interpolation;
+    state.pageSubtitle=child(L"STATIC",SS_LEFT,0);
+    for (const bool english:{false,true}) {
+        state.english=english;
+        llcv::settings_ui::RefreshSettingsPageHeader(&state);
+        wchar_t subtitle[128]{};
+        GetWindowTextW(state.pageSubtitle,subtitle,ARRAYSIZE(subtitle));
+        Require(std::wstring_view(subtitle).find(L"VFG")==std::wstring_view::npos &&
+            std::wstring_view(subtitle).find(english?L"interpolation":L"프레임 보간")!=std::wstring_view::npos,
+            "the frame interpolation heading describes both RIFE and VFG");
+    }
+#endif
+    Require(RequestedVideoFrameRate() == 40 && RequestsExactCaptureRate() && AllowsUnlistedCaptureRate(),
+        "playback requests the selected RIFE forced FPS exactly");
     g_rifeCaptureOverride.store(false);
     Require(RequestedVideoFrameRate() == 60 && RequestsExactCaptureRate(),
         "leaving RIFE restores the original exact rate");
+    g_settings.vfgEnabled=true;
+    g_settings.interpolationMethod=llcv::settings::InterpolationMethod::RifeVulkan;
+    g_settings.rifeCaptureFrameRate=llcv::interpolation::kRifeAutoContentRate;
+    g_settings.presentationMode=PresentationMode::VSync;
+    g_settings.pixelFormat=VideoPixelFormat::Nv12;
+    Require(ConnectedContentRate(VideoPixelFormat::Nv12,60)==0 &&
+            ConnectedContentRate(VideoPixelFormat::Nv12,30)==0,
+        "a hidden RIFE auto choice cannot override manual capture in VSync");
+    g_settings.presentationMode=PresentationMode::AllowTearing;
+    g_settings.pixelFormat=VideoPixelFormat::P010;
+    Require(ConnectedContentRate(VideoPixelFormat::P010,60)==0,
+        "a hidden RIFE auto choice cannot activate content detection on HDR");
+    g_settings.pixelFormat=VideoPixelFormat::Nv12;
+    Require(ConnectedContentRate(VideoPixelFormat::Nv12,60)==0,
+        "falling back from temporary FHD to a fixed native rate disables RIFE auto detection");
+    g_rifeCaptureOverride.store(true);
+    Require(ConnectedContentRate(VideoPixelFormat::Nv12,60)==60,
+        "the same RIFE auto preference remains available for the next supported FHD input");
     g_rifeCaptureOverride.store(savedRifeOverride);
+#ifdef LLCV_INTERPOLATION_RELEASE
+    state.activeTab=SettingsTab::Interpolation;
+    state.vfgGpuSupported=true;
+    const auto makeInterpolationPicker = [&](int id) {
+        const auto combo=child(L"COMBOBOX",llcv::settings_ui::kSettingsDropdownStyle,id);
+        SetWindowPos(combo,nullptr,0,0,420,200,SWP_NOZORDER|SWP_NOACTIVATE);
+        SendMessageW(combo,CB_SETITEMHEIGHT,0,20);
+        SendMessageW(combo,CB_SETITEMHEIGHT,static_cast<WPARAM>(-1),20);
+        return combo;
+    };
+    state.interpolationProviderCombo=makeInterpolationPicker(llcv::rife_test::ProviderCommand);
+    for (const auto* name : {L"RIFE Vulkan",L"NVIDIA VFG"})
+        SendMessageW(state.interpolationProviderCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
+    state.rifeAutoUiCombo=makeInterpolationPicker(llcv::rife_test::AutoUiCommand);
+    for (const auto* name : {L"Off",L"Luma",L"Luma and color"})
+        SendMessageW(state.rifeAutoUiCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
+    state.rifeScaleCombo=makeInterpolationPicker(llcv::rife_test::ScaleCommand);
+    state.rifeHudMode=2;
+    state.interpolationVfgLow=false;
+    using Method=llcv::settings::InterpolationMethod;
+    state.interpolationMethod=Method::RifeVulkan;
+    llcv::settings_ui::UpdateInterpolationAvailability(&state);
+    const auto pick = [&](HWND combo, WPARAM arrow, WPARAM endKey) {
+        const auto row=SendMessageW(combo,CB_GETCURSEL,0,0);
+        SendMessageW(combo,CB_SHOWDROPDOWN,TRUE,0);
+        SendMessageW(combo,WM_KEYDOWN,arrow,1);
+        Require(SendMessageW(combo,CB_GETCURSEL,0,0)!=row,"native interpolation list previews another option");
+        SendMessageW(combo,WM_KEYDOWN,endKey,1);
+        return SendMessageW(combo,CB_GETCURSEL,0,0);
+    };
+    const bool hudRestored=pick(state.rifeAutoUiCombo,VK_UP,VK_ESCAPE)==2 && state.rifeHudMode==2;
+    const bool methodRestored=pick(state.interpolationProviderCombo,VK_DOWN,VK_ESCAPE)==0 &&
+        state.interpolationMethod==Method::RifeVulkan;
+    state.interpolationMethod=Method::NvidiaVfg;
+    llcv::settings_ui::UpdateInterpolationAvailability(&state);
+    const bool qualityRestored=pick(state.rifeScaleCombo,VK_UP,VK_ESCAPE)==1 && !state.interpolationVfgLow;
+    Require(hudRestored,"Escape restores the HUD protection draft and caption");
+    Require(methodRestored,"Escape restores the interpolation provider draft and caption");
+    Require(qualityRestored,"Escape restores the VFG quality draft and caption");
+    Require(pick(state.rifeScaleCombo,VK_UP,VK_RETURN)==0 && state.interpolationVfgLow,
+        "Enter applies VFG quality");
+    Require(pick(state.interpolationProviderCombo,VK_UP,VK_RETURN)==0 &&
+            state.interpolationMethod==Method::RifeVulkan,"Enter applies the RIFE provider");
+    Require(pick(state.rifeAutoUiCombo,VK_UP,VK_RETURN)==1 && state.rifeHudMode==1,
+        "Enter applies HUD protection");
+    SendMessageW(state.rifeAutoUiCombo,WM_KEYDOWN,VK_DOWN,1);
+    Require(SendMessageW(state.rifeAutoUiCombo,CB_GETCURSEL,0,0)==2 && state.rifeHudMode==2,
+        "a closed interpolation picker still accepts a keyboard arrow immediately");
+#endif
 #endif
     state.videoModeCache.reset();
     DestroyWindow(hwnd); UnregisterClassW(wc.lpszClassName, wc.hInstance);
@@ -1013,6 +1294,34 @@ static void TestSettingsBufferModeTransitions() {
     Require(displayedBuffer() == 30 && HasExclusiveVerificationForSelection(&state) &&
             IsWindowEnabled(state.startButton),
         "returning from ASIO retains a buffer above the verified Exclusive minimum");
+    // Start can be disabled by audio even with a valid input on another tab.
+    const auto audioWarningVisible = [&] {
+        return (GetWindowLongPtrW(state.startAudioWarning,GWL_STYLE)&WS_VISIBLE)!=0;
+    };
+    for (const SIZE client : {SIZE{1000,650}, SIZE{480,520}}) {
+        llcv::settings_ui::FitSettingsClientArea(&state,client,96);
+        state.activeTab=SettingsTab::GuideDiagnostics;
+        LayoutSettingsControls(&state,96);
+        state.selectedBufferMs=5;
+        UpdateAdvancedControlVisibility(&state);
+        UpdateExclusiveVerificationUi(&state);
+        wchar_t warning[80]{};
+        GetWindowTextW(state.startAudioWarning,warning,ARRAYSIZE(warning));
+        RECT warningRect{},startRect{};
+        GetWindowRect(state.startAudioWarning,&warningRect);
+        GetWindowRect(state.startButton,&startRect);
+        Require(!IsWindowEnabled(state.startButton) && audioWarningVisible() &&
+                std::wstring_view(warning).find(L"10 ms")!=std::wstring_view::npos &&
+                warningRect.right<=startRect.left,
+            "blocked Exclusive buffer explains minimum beside Start on a different tab");
+        state.selectedBufferMs=30;
+        UpdateExclusiveVerificationUi(&state);
+        Require(IsWindowEnabled(state.startButton) && !audioWarningVisible(),
+            "valid buffer clears the audio warning");
+    }
+    state.activeTab=SettingsTab::Audio;
+    llcv::settings_ui::FitSettingsClientArea(&state,SIZE{1000,650},96);
+    LayoutSettingsControls(&state,96);
     mode(2);
     Require(!state.exclusiveScanRunning && !state.sharedProbeCache && !state.captureAudioProbeCache,
         "buffer-only mode changes never start hardware probes");

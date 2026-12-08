@@ -170,13 +170,15 @@ HRESULT PublishClipboard(std::span<const std::uint8_t> bgra, unsigned width,
 
 Service::~Service() { Stop(); }
 bool Service::Start(unsigned width, unsigned height, Format format, std::wstring directory, bool topDown) noexcept {
-    Stop();
     try {
-        desc_={width,height,format};
-        desc_.topDown=topDown;
-        const auto size=PackedSize(desc_);
-        if (!size || directory.empty()) return false;
-        raw_.resize(size); // Pre-touch before streaming, not on a screenshot frame.
+        layout_={width,height,format};
+        layout_.topDown=topDown;
+        const auto size=PackedSize(layout_);
+        if (!size || directory.empty()) { Stop(); return false; }
+        if (thread_.joinable() && directory_!=directory) Stop();
+        if (!raw_ || raw_->size()<size)
+            raw_=std::make_shared<std::vector<std::uint8_t>>(size);
+        if (thread_.joinable()) return !cancel_.load();
         directory_=std::move(directory);
         event_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if (!event_) return false;
@@ -191,6 +193,7 @@ void Service::Stop() noexcept {
     cancel_.store(true);
     if (event_) SetEvent(event_);
     if (thread_.joinable()) thread_.join();
+    snapshot_.reset();
     if (event_) { CloseHandle(event_); event_=nullptr; }
     // Retain capacity across output-only resets; release on object destruction.
 }
@@ -213,12 +216,13 @@ void Service::Submit(const Description& desc, const std::uint8_t* data,
     if (state_.load(std::memory_order_relaxed)!=expected ||
         !state_.compare_exchange_strong(expected,State::Copying,std::memory_order_acquire)) return;
     const auto begin=std::chrono::steady_clock::now();
-    if (desc.width!=desc_.width || desc.height!=desc_.height || desc.format!=desc_.format || desc.topDown!=desc_.topDown ||
-        !CopyFrame(desc,data,length,stride,raw_)) {
+    if (desc.width!=layout_.width || desc.height!=layout_.height || desc.format!=layout_.format || desc.topDown!=layout_.topDown ||
+        !CopyFrame(desc,data,length,stride,*raw_)) {
         state_.store(State::Requested,std::memory_order_release);
         return;
     }
     desc_=desc;
+    snapshot_=raw_;
     copyMs_=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     state_.store(State::Processing,std::memory_order_release);
     SetEvent(event_);
@@ -253,7 +257,7 @@ void Service::Run() noexcept {
                 bool valid=true;
                 for (unsigned y=0; y<desc_.height && valid && !cancel_.load(); y+=8) {
                     const unsigned rows=std::min(8u,desc_.height-y);
-                    valid=ConvertRows(desc_,raw_,y,rows,
+                    valid=ConvertRows(desc_,*snapshot_,y,rows,
                         std::span(bgra).subspan(std::size_t(y)*desc_.width*4,std::size_t(rows)*desc_.width*4));
                     pacer.Pause();
                 }
@@ -277,6 +281,7 @@ void Service::Run() noexcept {
             }
         } catch (const std::bad_alloc&) { result.fileResult=E_OUTOFMEMORY; }
           catch (...) { result.fileResult=E_FAIL; }
+        snapshot_.reset();
         if (cancel_.load()) break;
         {
             std::lock_guard lock(resultMutex_);

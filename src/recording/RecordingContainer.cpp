@@ -48,10 +48,38 @@ HRESULT CreateRecordingWriter(IMFByteStream* bytes, IMFAttributes* attributes,
     return MFCreateSinkWriterFromURL(nullptr, view.Get(), configured.Get(), writer);
 #endif
 }
+void RecordingFilePin::Reset() {
+    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+    handle_ = INVALID_HANDLE_VALUE;
+}
+
+void RecordingFilePin::PinNewFile(const wchar_t* path) {
+    Reset();
+    handle_ = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle_ == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle_, &info) || info.nFileSizeHigh || info.nFileSizeLow ||
+        info.nNumberOfLinks != 1 || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        Reset();
+}
+
+HRESULT RecordingFilePin::DiscardCancelled() {
+    if (handle_ == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    // Do not resolve the pathname again after closing the encoder. Even a
+    // replacement with the same name must survive cancellation.
+    const HANDLE discard = ReOpenFile(handle_, DELETE, FILE_SHARE_READ, FILE_FLAG_DELETE_ON_CLOSE);
+    if (discard == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
+    CloseHandle(discard);
+    Reset();
+    return S_OK;
+}
+
 HRESULT CreateRecordingFile(const wchar_t* path, IMFAttributes* attributes,
                             IMFByteStream** bytes, IMFSinkWriter** writer, Codec codec,
                             const Options* options,std::shared_ptr<RecordingArchive>* archive,
-                            bool preserveColor) {
+                            bool preserveColor, RecordingFilePin* pin) {
+    if (pin) pin->Reset();
     if (bytes) *bytes = nullptr;
     if (writer) *writer = nullptr;
     if (!bytes || !writer) return E_POINTER;
@@ -69,6 +97,7 @@ HRESULT CreateRecordingFile(const wchar_t* path, IMFAttributes* attributes,
     HRESULT hr = MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_FAIL_IF_EXIST,
                              MF_FILEFLAGS_NONE, first.c_str(), &file);
     if (FAILED(hr)) return hr;
+    if (pin) pin->PinNewFile(first.c_str());
     ComPtr<IMFByteStream> buffered;
     if(FAILED(hr=BufferRecordingStorage(file.Get(),nullptr,&buffered)))return hr;
     file=std::move(buffered);

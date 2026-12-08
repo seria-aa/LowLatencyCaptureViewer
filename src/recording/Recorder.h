@@ -26,7 +26,7 @@ public:
     void Stop() noexcept;
     bool SetPaused(bool paused);
     void Shutdown();
-    void Push(bool video, IMediaSample*) noexcept;
+    void Push(bool video, IMediaSample*, int announcedVideoFps = 0) noexcept;
     Snapshot GetSnapshot() const;
     bool Busy() const { return busy_.load(); }
     bool Recording() const { return phase_.load(std::memory_order_acquire)==Phase::Recording; }
@@ -37,6 +37,7 @@ private:
     void Run(std::wstring path);
     void PrepareQueues(); // Worker only; shared by deterministic regression fixtures.
     void PushAudioChunks(const BYTE* data, long length, LONGLONG start, uint64_t pauseGeneration, size_t silenceBytes=0);
+    uint64_t PausedTimeMs(uint64_t generation, uint64_t now) const noexcept; // statusMutex_
     void Fail(HRESULT, Operation operation=Operation::Encoder) noexcept;
     void UpdateStorage(IMFByteStream* stream);
     enum class WorkerActivity : unsigned { Starting, Waiting, Storage, Video, Audio, WriteVideo, WriteAudio, Finalizing };
@@ -58,6 +59,9 @@ private:
     std::atomic<unsigned> producers_{0};
     std::atomic<uint64_t> session_{0};
     std::atomic<uint64_t> pauseGeneration_{0};
+    // The single video producer publishes the timestamp before the generation.
+    // Readers ignore callbacks belonging to an earlier pause/resume cycle.
+    std::atomic<uint64_t> resumedVideoGeneration_{0}, resumedVideoAtMs_{0};
     uint64_t pausedSinceMs_=0,totalPausedMs_=0; // statusMutex_
     video::VideoSampleFormat video_{};
     GUID compressedFormatType_{};
@@ -69,6 +73,7 @@ private:
     bool arrivalClock_=false;
     Options options_{};
     FrameLimiter videoLimiter_{};
+    LONGLONG lastArrivalVideoStart_=-1;
     LONGLONG audioAnchor_=-1;
     LONGLONG previousAudioSourceEnd_=-1, previousAudioArrivalEnd_=-1;
     uint64_t audioFrames_=0;

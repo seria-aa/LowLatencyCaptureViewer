@@ -84,6 +84,24 @@ bool FrameRateAllowedByCaps(const VIDEO_STREAM_CONFIG_CAPS& caps, int fps) {
         (duration <= maximum || duration - maximum <= 1);
 }
 
+// A driver can describe timing with intervals alone. Keep the picker short
+// for continuous ranges, but include the device's own integer endpoints.
+template<class Visitor>
+void VisitIntervalRates(const VIDEO_STREAM_CONFIG_CAPS& caps, Visitor visit) {
+    if (caps.MinFrameInterval<=0 || caps.MaxFrameInterval<=0) return;
+    const auto shortest=std::min(caps.MinFrameInterval,caps.MaxFrameInterval);
+    const auto longest=std::max(caps.MinFrameInterval,caps.MaxFrameInterval);
+    const int first=static_cast<int>(10'000'000/longest + (10'000'000%longest!=0));
+    const int last=static_cast<int>(10'000'000/shortest);
+    const auto offer=[&](int rate) {
+        if (FrameRateAllowedByCaps(caps,rate)) visit(rate);
+    };
+    offer(first);
+    if (last!=first) offer(last);
+    for (const int rate : {24,25,30,40,50,60,90,100,120,144,165,180,200,240})
+        if (rate!=first && rate!=last) offer(rate);
+}
+
 AM_MEDIA_TYPE* CloneMediaType(const AM_MEDIA_TYPE* source) {
     auto* copy = static_cast<AM_MEDIA_TYPE*>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
     if (!copy) return nullptr;
@@ -707,8 +725,19 @@ HRESULT ConfigureVideoPin(
                     candidates.push_back({adjusted, wantedFps, bytes, format, !rateAllowed});
                 else DeleteMediaType(adjusted);
             }
-            // A zero default duration is not an executable fallback. The
-            // interval-derived requested candidate above has explicit timing.
+            // With no usable default, Auto must still be able to select
+            // a timing shown in the picker. Never relax an exact request.
+            if (!range.Contains(fps) && !rateAllowed &&
+                (!requestExactFps || preferAllowedRateIfMissing) && !allowUnlistedFps) {
+                int available=0;
+                VisitIntervalRates(streamCaps,[&](int rate) {
+                    if (range.Contains(rate) && (!available ||
+                        (rate<=wantedFps && (available>wantedFps || rate>available)) ||
+                        (rate>wantedFps && rate<available))) available=rate;
+                });
+                if (available && SetVideoFrameDuration(candidate,FrameDurationForRate(available)))
+                    fps=available;
+            }
             if (range.Contains(fps)) {
                 candidates.push_back({candidate, fps, bytes, format});
                 continue;
@@ -939,14 +968,13 @@ std::vector<PixelFormatSupport> ProbePixelFormats(
                 });
             if (fps > 0 && !duplicate) result.push_back({format, fps});
 
-            for (const int rate : {30, 60, 90, 100, 120, 144, 165, 180, 200, 240}) {
+            VisitIntervalRates(streamCaps,[&](int rate) {
                 const bool duplicateRate = std::any_of(result.begin(), result.end(),
                     [format, rate](const PixelFormatSupport& support) {
                         return support.format == format && support.selectedFps == rate;
                     });
-                if (!duplicateRate && FrameRateAllowedByCaps(streamCaps, rate))
-                    result.push_back({format, rate});
-            }
+                if (!duplicateRate) result.push_back({format, rate});
+            });
         } else LogRejectedMode(logCallback, i, mediaType, L"resolution-mismatch");
         DeleteMediaType(mediaType);
     }

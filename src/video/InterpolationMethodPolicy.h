@@ -25,23 +25,31 @@ constexpr bool UseRifeCaptureOverride(Provider provider, bool optedIn, bool audi
 
 inline constexpr int kRifeMinCaptureRate = 24;
 inline constexpr int kRifeMaxCaptureRate = 60;
-inline constexpr int kRifeAutoContentRate = -2;
+inline constexpr int kRifeAutoContentRate = settings::kAutoContentRate;
 constexpr bool RifeCaptureRateSupported(int fps) noexcept {
     return fps >= kRifeMinCaptureRate && fps <= kRifeMaxCaptureRate;
 }
 
 constexpr bool RifeCaptureRatePreferenceValid(int rate) noexcept {
-    return rate == 0 || rate == kRifeAutoContentRate || RifeCaptureRateSupported(rate);
+    return rate == 0 || rate == kRifeAutoContentRate || settings::ForcedCaptureRate(rate) || RifeCaptureRateSupported(rate);
 }
 
 constexpr int RifeCaptureRate(int overrideRate, int originalRate, bool capture40) noexcept {
     if (overrideRate == kRifeAutoContentRate) return kRifeMaxCaptureRate;
+    if (const int forced=settings::ForcedCaptureRate(overrideRate)) return forced;
     if (overrideRate == 0 || RifeCaptureRateSupported(overrideRate)) return overrideRate;
     if (capture40) return 40;
     return RifeCaptureRateSupported(originalRate) ? originalRate : 0;
 }
 
+inline int RifeCaptureChoice(const settings::AppSettings& config, int preference) noexcept {
+    if (RifeCaptureRatePreferenceValid(preference)) return preference;
+    if (config.capture40Fps) return settings::kForced40Fps;
+    if (config.allowUnlistedFps && config.videoFrameRate==30) return settings::kForced30Fps;
+    return RifeCaptureRateSupported(config.videoFrameRate) ? config.videoFrameRate : 0;
+}
+
 inline int RifeCaptureRate(const settings::AppSettings& settings) noexcept {
-    return RifeCaptureRate(settings.rifeCaptureFrameRate, settings.videoFrameRate, settings.capture40Fps);
+    return RifeCaptureRate(RifeCaptureChoice(settings,settings.rifeCaptureFrameRate),0,false);
 }
 }

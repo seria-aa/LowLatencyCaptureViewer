@@ -11,12 +11,10 @@
 #endif
 #ifdef LLCV_INTERPOLATION_RELEASE
 #include "video/VfgRuntimeInstall.h"
+#include "video/PresentationPolicy.h"
 #endif
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
 #include "video/InterpolationMethodPolicy.h"
-#include "video/PresentationPolicy.h"
-#include "video/Vfg120Cadence.h"
-#include "ui/PresentationModeUi.h"
 #endif
 
 #include <commctrl.h>
@@ -42,8 +40,11 @@ void RefreshVfgDownloadControl(SettingsControls* state) {
     }
 #endif
     if (state->ShowVfgGpuSwitch()) {
-        SetSettingsText(state->vfgDownloadButton, state->english
-            ? L"Windows graphics settings" : L"Windows 그래픽 설정");
+        const auto mode = presentation_ui::ModeFromSelection(
+            static_cast<int>(SendMessageW(state->presentationCombo, CB_GETCURSEL, 0, 0)));
+        SetSettingsText(state->vfgDownloadButton, presentation::IsExclusive(mode)
+            ? (state->english ? L"Select display" : L"표시 모니터 선택")
+            : (state->english ? L"Playback GPU settings" : L"재생 그래픽카드 설정"));
         SetSettingsControlVisible(state->vfgDownloadButton, state->activeTab == SettingsTab::Interpolation);
         return;
     }
@@ -253,7 +254,11 @@ void RefreshSettingsPageHeader(SettingsControls* state) {
         subtitle = state->english ? L"Private RIFE comparison · Session-only settings." : L"RIFE 비교판 · 설정은 이번 실행에만 적용됩니다.";
 #ifdef LLCV_RIFE_OPTIONAL
 #ifdef LLCV_INTERPOLATION_RELEASE
+#ifdef LLCV_RIFE_VULKAN_BUNDLED
+        subtitle=state->english?L"Choose a frame interpolation method for playback.":L"재생에 사용할 프레임 보간 방식을 선택합니다.";
+#else
         subtitle=state->english?L"Choose whether to use NVIDIA VFG during playback.":L"재생 중 NVIDIA VFG를 사용할지 선택합니다.";
+#endif
 #else
         subtitle=state->english?L"Enable components for this session, then toggle interpolation with F7.":L"이번 실행에서 구성품을 사용하려면 체크하세요. 이후 F7로 보간을 전환합니다.";
 #endif
@@ -412,12 +417,12 @@ void ApplySettingsFont(SettingsControls* state, HWND hwnd,
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
                          state->rifeCaptureHint,
 #endif
-                         state->audioStatus,
+                         state->audioStatus, state->startAudioWarning,
 #ifndef LLCV_DOLBY_CAPTURE
                          state->surround51Hint,
 #endif
                          state->captureAudioStatus, state->videoCapabilityStatus, state->unlistedFpsStatus,
-                         state->vsrStatus, state->screenshotHelp, state->frameOptionsHint,
+                         state->vsrStatus, state->screenshotHelp,
                          state->relativeSizeWarning, state->fullscreenCursorHint,
                          state->fullscreenPositionHint,
                          state->guideDiagnosticsText, state->guideVideoHint, state->skipStartupHint,
@@ -429,7 +434,6 @@ void ApplySettingsFont(SettingsControls* state, HWND hwnd,
                          state->audioPlaybackSection,
                          state->audioStabilitySection,
                          state->videoCaptureSection,
-                         state->frameOptionsTitle,
                          state->videoDisplaySection,
                          state->videoWindowSection,
                          state->appPreferencesSection,
@@ -547,6 +551,7 @@ void LayoutSettingsControls(SettingsControls* state, UINT dpi) {
     place(state->versionWatermark, 10, 608, 132, 20);
     place(state->startButton, 762, 602, 102, 34);
     place(state->cancelButton, 876, 602, 100, 34);
+    place(state->startAudioWarning, 184, 610, 560, 30);
 
     // Labels share the video page's 64-DIP cadence and eight-DIP field gap. Related
     // checkboxes stay grouped; the lower timing section gets a 24-DIP break.
@@ -598,7 +603,6 @@ void LayoutSettingsControls(SettingsControls* state, UINT dpi) {
     place(state->videoLabel, 184, 264, 180, 20);
     place(state->videoCombo, 184, 292, 180, 120);
     place(state->frameRateLabel, 380, 264, 72, 20);
-    place(state->frameOptionsButton, 464, 262, 96, 24);
     place(state->frameRateCombo, 380, 292, 180, 200);
     SendMessageW(state->frameRateCombo, CB_SETDROPPEDWIDTH, SettingsPixels(342, dpi), 0);
     SendMessageW(state->captureDeviceCombo, CB_SETDROPPEDWIDTH, SettingsPixels(560, dpi), 0);
@@ -627,17 +631,6 @@ void LayoutSettingsControls(SettingsControls* state, UINT dpi) {
     place(state->mjpegColorLabel, 380, 392, 180, 20);
     place(state->mjpegColorCombo, 380, 420, 146, 150);
     place(state->mjpegColorHelp, 536, 423, 24, 24);
-    // A local flyout, painted with the existing settings card style. Obscured
-    // controls are hidden (not reparented) so native selection/IDs stay intact.
-    // The outer card spans the full capture column (184..560), with 16-DIP
-    // inner margins. Keep aligned rows and room for all three hint lines.
-    place(state->frameOptionsTitle, 200, 352, 304, 24);
-    place(state->frameOptionsClose, 516, 350, 28, 28);
-    place(state->unlistedFpsCheck, 200, 386, 304, 28);
-    place(state->capture40Check, 200, 422, 304, 28);
-    place(state->capture40Help, 520, 424, 24, 24);
-    place(state->frameOptionsHint, 200, 462, 344, 48);
-
     place(state->videoDisplaySection, 600, 108, 376, 20);
     place(state->presentationCombo, 600, 164, 376, 120);
 #ifdef LLCV_INTERPOLATION_RELEASE
@@ -826,6 +819,14 @@ void SetSettingsControlVisible(HWND control, bool visible, bool enabled) {
     if ((IsWindowEnabled(control) != FALSE) != shouldEnable) EnableWindow(control, shouldEnable);
 }
 
+void RefreshStartAudioWarningVisibility(SettingsControls* state) {
+    // The compact footer has room for one reason. Fix the capture selection
+    // first; the audio reason becomes visible once video is valid.
+    SetSettingsControlVisible(state->startAudioWarning,
+        state->startAudioWarning && GetWindowTextLengthW(state->startAudioWarning)>0 &&
+        !(state->captureSelectionBlocked && SettingsCompactLayout(state)));
+}
+
 bool DisplayResolutionMatchesCapture(HWND combo) {
     if (!combo) return false;
     const LRESULT row = SendMessageW(combo, CB_GETCURSEL, 0, 0);
@@ -886,9 +887,7 @@ void UpdateInterpolationAvailability(SettingsControls* state) {
         SetSettingsControlVisible(child,page&&showVfg);
     const auto fpsRow=SendMessageW(state->frameRateCombo,CB_GETCURSEL,0,0);
     const auto fpsItem=fpsRow>=0 ? SendMessageW(state->frameRateCombo,CB_GETITEMDATA,fpsRow,0) : CB_ERR;
-    const bool autoRate=state->frameRateCombo && fpsRow>=0 &&
-        (fpsItem==kDetectGameFpsChoice || (state->vsrKeepsContentDetection && video::Near60(static_cast<int>(fpsItem)))) &&
-        SendMessageW(state->capture40Check,BM_GETCHECK,0,0)!=BST_CHECKED;
+    const bool autoRate=fpsItem==kDetectGameFpsChoice;
     SetSettingsControlVisible(state->rifeQualityCheck,page&&showVfg,!autoRate);
     for(HWND child:{state->rifeAutoUiLabel,state->rifeAutoUiCombo})SetSettingsControlVisible(child,page&&showRife);
     SetSettingsText(state->rifeScaleLabel,tr(L"품질",L"Quality"));
@@ -905,12 +904,26 @@ void UpdateInterpolationAvailability(SettingsControls* state) {
     }
     SendMessageW(state->rifeScaleCombo,CB_SETCURSEL,state->interpolationVfgLow?0:1,0);
     SendMessageW(state->rifeQualityCheck,BM_SETCHECK,!autoRate&&state->interpolationVfgWait?BST_CHECKED:BST_UNCHECKED,0);
-    const wchar_t* hint=showRife
+    const auto mode=presentation_ui::ModeFromSelection(
+        static_cast<int>(SendMessageW(state->presentationCombo,CB_GETCURSEL,0,0)));
+    const wchar_t* hint=showRife && presentation::UsesVSync(mode)
+        ? tr(L"RIFE Vulkan은 현재 화면 표시 방식에서 적용되지 않습니다. 저지연 출력을 선택하세요.",
+             L"RIFE Vulkan is not available in the current display mode. Select a low-latency mode.")
+        : showVfg && presentation::IsCompatibility(mode)
+        ? tr(L"호환성 출력에서는 VFG가 적용되지 않습니다. 원본을 표시합니다.",
+             L"VFG is not available in Compatibility output. Original frames are shown.")
+        : showRife
         ? tr(L"RIFE Vulkan은 저지연 출력에서 FHD SDR로 보간합니다. 픽셀 포맷은 유지하고, P010 HDR은 보간하지 않습니다.\r\n"
              L"다른 방식으로 바꾸거나 보간 사용을 끄면 다음 시작 때 저장한 입력으로 돌아갑니다.",
              L"RIFE Vulkan uses FHD SDR in low-latency output. The selected pixel format is kept. P010 HDR is not interpolated.\r\n"
              L"Switch methods or disable interpolation to restore your saved input on the next start.")
         : showVfg ? tr(L"NVIDIA VFG · FHD / QHD / 4K UHD SDR",L"NVIDIA VFG · FHD / QHD / 4K UHD SDR")
+        : state->ShowVfgGpuSwitch() && presentation::IsExclusive(mode)
+        ? tr(L"독점 전체화면에서는 VFG 지원 그래픽카드에 연결된 모니터를 선택해야 합니다.",
+             L"For exclusive fullscreen, select a monitor connected to a VFG-capable GPU.")
+        : state->ShowVfgGpuSwitch()
+        ? tr(L"현재 재생 GPU에서는 VFG를 사용할 수 없습니다. VFG를 지원하는 NVIDIA GPU를 선택합니다.",
+             L"VFG is not available on this GPU. Select a compatible NVIDIA GPU for playback.")
         : tr(L"현재 재생 GPU에서는 VFG를 사용할 수 없습니다.",L"VFG is not available on the current playback GPU.");
     SetSettingsText(state->rifeAutoUiHints[0],hint);
     RefreshVfgDownloadControl(state);
@@ -987,9 +1000,6 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
 #else
     constexpr bool rifeInput=false;
 #endif
-    if (!video || SettingsCompactLayout(state) || rifeInput) state->frameOptionsOpen = false;
-    const bool flyout = video && state->frameOptionsOpen;
-    const bool frameOptions = video && !rifeInput && (flyout || SettingsCompactLayout(state));
     const bool guide = state->activeTab == SettingsTab::GuideDiagnostics;
     const bool updates = state->activeTab == SettingsTab::Updates;
 #if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
@@ -1056,30 +1066,22 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
                          state->captureAudioDeviceLabel, state->videoLabel,
                          state->pixelFormatLabel, state->frameRateLabel,
                          state->pixelCheck}) {
-        const bool obscured = control == state->pixelFormatLabel || control == state->videoCapabilityStatus;
-        SetSettingsControlVisible(control, video && !(flyout && obscured));
+        SetSettingsControlVisible(control, video);
     }
     SetSettingsControlVisible(state->videoCombo,video&&!rifeInput);
-    SetSettingsControlVisible(state->videoCapabilityStatus,video&&!flyout&&!rifeInput);
+    SetSettingsControlVisible(state->videoCapabilityStatus,video&&!rifeInput);
     SetSettingsControlVisible(state->captureDeviceCombo, video, availability.captureDevice);
-    SetSettingsControlVisible(state->pixelFormatCombo, video && !flyout, availability.formats);
-    const bool capture40 = SendMessageW(state->capture40Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    SetSettingsControlVisible(state->frameRateCombo, video&&!rifeInput, availability.formats && !capture40);
-    SetSettingsControlVisible(state->frameOptionsButton, video && !rifeInput && !SettingsCompactLayout(state));
+    SetSettingsControlVisible(state->pixelFormatCombo, video, availability.formats);
+    SetSettingsControlVisible(state->frameRateCombo, video&&!rifeInput, availability.formats);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
     SetSettingsControlVisible(state->rifeCaptureResolution,video&&rifeInput,false);
     SetSettingsControlVisible(state->rifeCaptureFps,video&&rifeInput,availability.formats);
     SetSettingsControlVisible(state->rifeCaptureHint,video&&rifeInput);
 #endif
-    SetSettingsText(state->frameOptionsButton, state->english
-        ? (flyout ? L"More ▴" : L"More ▾") : (flyout ? L"추가 설정 ▴" : L"추가 설정 ▾"));
-    for (HWND control : {state->frameOptionsTitle, state->frameOptionsClose, state->frameOptionsHint})
-        SetSettingsControlVisible(control, flyout);
-    SetSettingsControlVisible(state->capture40Check, frameOptions, availability.formats);
-    SetSettingsControlVisible(state->unlistedFpsCheck, frameOptions, availability.formats && !capture40);
-    SetSettingsControlVisible(state->unlistedFpsStatus, video && !flyout && !rifeInput &&
-        GetWindowTextLengthW(state->unlistedFpsStatus) > 0);
-    SetSettingsControlVisible(state->capture40Help, frameOptions);
+    const bool footerWarning = state->captureSelectionBlocked && SettingsCompactLayout(state);
+    SetSettingsControlVisible(state->unlistedFpsStatus, footerWarning ||
+        (video && !rifeInput && GetWindowTextLengthW(state->unlistedFpsStatus) > 0));
+    RefreshStartAudioWarningVisibility(state);
     SetSettingsControlVisible(state->guideLsButton, guide);
     // This row has two mutually exclusive controls: the device picker for a
     // separate capture endpoint, or the short "built-in audio" status. Keep
@@ -1096,17 +1098,17 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
         ? state->sdrRangeOverride : state->legacyMjpegRangeOverride;
     if (SendMessageW(state->sdrRangeCombo, CB_GETCURSEL, 0, 0) != static_cast<LRESULT>(range))
         SendMessageW(state->sdrRangeCombo, CB_SETCURSEL, static_cast<WPARAM>(range), 0);
-    SetSettingsControlVisible(state->sdrRangeLabel, video && !flyout && !p010Selected);
-    SetSettingsControlVisible(state->sdrRangeCombo, video && !flyout && !p010Selected, availability.formats);
-    SetSettingsControlVisible(state->sdrRangeHelp, video && !flyout && !p010Selected);
-    SetSettingsControlVisible(state->forceHdr10Check, video && !flyout && p010Selected);
-    SetSettingsControlVisible(state->forceHdr10Help, video && !flyout && p010Selected);
-    SetSettingsControlVisible(state->hdrChromaLabel, video && !flyout && p010Selected);
-    SetSettingsControlVisible(state->hdrChromaCombo, video && !flyout && p010Selected);
-    SetSettingsControlVisible(state->hdrChromaHelp, video && !flyout && p010Selected);
-    SetSettingsControlVisible(state->mjpegColorLabel, video && !flyout && mjpegSelected);
-    SetSettingsControlVisible(state->mjpegColorCombo, video && !flyout && mjpegSelected);
-    SetSettingsControlVisible(state->mjpegColorHelp, video && !flyout && mjpegSelected);
+    SetSettingsControlVisible(state->sdrRangeLabel, video && !p010Selected);
+    SetSettingsControlVisible(state->sdrRangeCombo, video && !p010Selected, availability.formats);
+    SetSettingsControlVisible(state->sdrRangeHelp, video && !p010Selected);
+    SetSettingsControlVisible(state->forceHdr10Check, video && p010Selected);
+    SetSettingsControlVisible(state->forceHdr10Help, video && p010Selected);
+    SetSettingsControlVisible(state->hdrChromaLabel, video && p010Selected);
+    SetSettingsControlVisible(state->hdrChromaCombo, video && p010Selected);
+    SetSettingsControlVisible(state->hdrChromaHelp, video && p010Selected);
+    SetSettingsControlVisible(state->mjpegColorLabel, video && mjpegSelected);
+    SetSettingsControlVisible(state->mjpegColorCombo, video && mjpegSelected);
+    SetSettingsControlVisible(state->mjpegColorHelp, video && mjpegSelected);
     const bool editingShortcuts=!state->shortcutListToggle || state->showAllShortcuts;
     if (state->shortcutListToggle) {
         SetSettingsText(state->shortcutListToggle,state->showAllShortcuts
@@ -1315,60 +1317,6 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
     UpdateWindowBehaviorVisibility(state);
 }
 
-RECT SettingsFrameOptionsBounds(const SettingsControls* state, HWND owner) {
-    RECT bounds{};
-    if (!state || !owner || !state->frameOptionsOpen) return bounds;
-    bool found = false;
-    for (HWND child : {state->frameOptionsTitle, state->frameOptionsClose,
-                      state->frameOptionsHint, state->unlistedFpsCheck,
-                      state->capture40Check, state->capture40Help}) {
-        if (!child || !(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) continue;
-        RECT rect{};
-        GetWindowRect(child, &rect);
-        MapWindowPoints(HWND_DESKTOP, owner, reinterpret_cast<POINT*>(&rect), 2);
-        if (found) UnionRect(&bounds, &bounds, &rect);
-        else { bounds = rect; found = true; }
-    }
-    if (found) {
-        const int padding = SettingsPixels(16, state->layoutDpi);
-        InflateRect(&bounds, padding, padding);
-    }
-    return bounds;
-}
-
-bool HandleFrameOptionsMessage(SettingsControls* state, HWND owner, UINT message,
-                               WPARAM wParam, LPARAM lParam) {
-    if (!state) return false;
-    using namespace control_id;
-    if (message == WM_COMMAND) {
-        const int id = LOWORD(wParam);
-        const bool toggle = state->frameOptionsButton && (id == IDC_SETTINGS_FRAME_OPTIONS ||
-            (id == IDOK && GetFocus() == state->frameOptionsButton));
-        if (toggle && state->activeTab == SettingsTab::VideoWindow && !SettingsCompactLayout(state)) {
-            state->frameOptionsOpen = !state->frameOptionsOpen;
-            return true;
-        }
-        if (state->frameOptionsOpen) {
-            if (id == IDCANCEL || id == IDOK || id == IDC_SETTINGS_FRAME_OPTIONS_CLOSE) {
-                state->frameOptionsOpen = false;
-                SetFocus(state->frameOptionsButton);
-                return true;
-            }
-            if (id != IDC_SETTINGS_UNLISTED_FPS && id != IDC_SETTINGS_CAPTURE_40 &&
-                id != IDC_SETTINGS_CAPTURE_40_HELP) state->frameOptionsOpen = false;
-        }
-    } else if (message == WM_ACTIVATE && LOWORD(wParam) == WA_INACTIVE) {
-        state->frameOptionsOpen = false;
-    } else if (message == WM_DPICHANGED || message == WM_CLOSE) {
-        state->frameOptionsOpen = false;
-    } else if (message == WM_LBUTTONDOWN && state->frameOptionsOpen) {
-        const RECT bounds = SettingsFrameOptionsBounds(state, owner);
-        POINT point{static_cast<short>(LOWORD(lParam)),static_cast<short>(HIWORD(lParam))};
-        if (!PtInRect(&bounds, point)) state->frameOptionsOpen = false;
-    }
-    return false;
-}
-
 void TrackSettingsTooltip(HWND target, HWND tooltip, bool active) {
     if (!target || !tooltip) return;
     TOOLINFOW tool{};
@@ -1424,9 +1372,9 @@ const wchar_t* SettingsHelpText(SettingsHelpTopic topic, bool english) {
     switch (topic) {
     case SettingsHelpTopic::Capture40:
         return english
-            ? L"Leave this off for normal playback. Turn it on to request 40 fps instead of your selected frame rate. If the device does not support 40 fps, capture will not start.\n\n"
+            ? L"Select 40 fps under Video → Frame rate. If the device does not list it, 40 fps (forced) requests it directly. Capture may not start if the device rejects it.\n\n"
               L"This does not lock the game's frame rate or replace VRR. For a game running at a steady 40 fps, one option is 120 Hz console output → 40 fps capture → 3× in Lossless Scaling → 120 Hz display. If the game varies between 30 and 40 fps, interpolation can make stutter more noticeable and add latency."
-            : L"이 옵션을 켜면 선택한 프레임 속도 대신 40fps로 캡처합니다.\n"
+            : L"영상 → 프레임에서 40 fps를 선택합니다. 목록에 없으면 40 fps (강제)로 직접 요청할 수 있습니다.\n"
               L"장치가 40fps를 지원하지 않으면 재생을 시작할 수 없습니다. 게임의 프레임 속도나 VRR은 바뀌지 않습니다.\n\n"
               L"게임이 40fps를 유지할 때의 설정 예시는 다음과 같습니다.\n"
               L"콘솔 120Hz → LLCV 캡처 40fps → Lossless Scaling 3배 → 모니터 120Hz\n\n"

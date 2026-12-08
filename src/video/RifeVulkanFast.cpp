@@ -491,16 +491,35 @@ struct FastBackend::Impl {
         // Keep at most one unretired backend out of the render path.
         Impl* retired = nullptr;
         std::chrono::steady_clock::time_point retiredAt{};
-        ~Slot() {
-            if(retired){
-                retired->DrainAtShutdown();
-                delete retired;
-            }
+        void Drain() {
+            if (!retired) return;
+            retired->DrainAtShutdown();
+            delete std::exchange(retired,nullptr);
         }
+        ~Slot() { Drain(); }
     };
     static Slot& PlaybackSlot() {
         static Slot slot;
         return slot;
+    }
+    struct LoaderSlot {
+        std::mutex lock;
+        std::atomic<bool> done{true};
+        std::thread worker;
+        std::stop_source cancel{std::nostopstate};
+        void Drain() {
+            if (!worker.joinable()) return;
+            cancel.request_stop();
+            worker.join();
+        }
+        ~LoaderSlot() { Drain(); }
+    };
+    static LoaderSlot& Loader() {
+        // The loader can release a backend while finishing. Keep its slot
+        // alive until after the loader has been joined, even on a fallback exit.
+        (void)PlaybackSlot();
+        static LoaderSlot loader;
+        return loader;
     }
     bool RequestStop() {
         std::lock_guard lk(lock);
@@ -1052,16 +1071,7 @@ FastBackend::~FastBackend() {
 std::future<std::unique_ptr<FastBackend>> FastBackend::TryInitializeAsync(
     ID3D11Device* device, ID3D11Texture2D* input, ID3D11Texture2D* output, ID3D11Fence* fence,
     std::filesystem::path models, Preset preset, bool hud, bool chroma, bool traceSubmission,std::stop_source cancel) {
-    // Initialize the playback slot first so it outlives this worker at exit.
-    (void)Impl::PlaybackSlot();
-    struct LoaderSlot {
-        std::mutex lock;
-        std::atomic<bool> done{true};
-        std::thread worker;
-        std::stop_source cancel{std::nostopstate};
-        ~LoaderSlot() {if(worker.joinable()){cancel.request_stop();worker.join();}}
-    };
-    static LoaderSlot loader;
+    auto& loader=Impl::Loader();
     std::lock_guard guard(loader.lock);
     if(!loader.done.load(std::memory_order_acquire))return {};
     if(loader.worker.joinable())loader.worker.join();
@@ -1089,6 +1099,20 @@ std::future<std::unique_ptr<FastBackend>> FastBackend::TryInitializeAsync(
         throw;
     }
     return result;
+}
+
+std::thread FastBackend::BeginShutdownCleanup() {
+    auto& loader=Impl::Loader();
+    auto& slot=Impl::PlaybackSlot();
+    // A live loader can still publish a retired backend. Do not inspect the
+    // slot until that thread has joined. No playback threads remain here.
+    if (!loader.worker.joinable() && !slot.retired) return {};
+    return std::thread([&loader,&slot] {
+        const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+        loader.Drain();
+        slot.Drain();
+        if (SUCCEEDED(com)) CoUninitialize();
+    });
 }
 
 bool FastBackend::Free() {
@@ -1341,6 +1365,26 @@ int FastBackend::CompareHud(const std::filesystem::path& models,const std::files
                     path->TakeSubmissionTiming(t)&&t.ticket==4&&t.kind==JobKind::HistoryOnly&&t.expiredBeforeGraph,
                     "expired Vulkan input generated or exposed a stale midpoint");
                 out<<"PASS: expiry during the D3D11 wait updates history without exposing an old midpoint\n";
+            }
+            {
+                auto fence=createFence();
+                auto path=std::make_unique<FastBackend>(device.Get(),input.Get(),output.Get(),fence.Get(),models,Preset::Fast);
+                path->impl_->observeBlockedInputForTest=true;
+                path->Enqueue(1,2);
+                const auto expires=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+                while(!path->impl_->blockedInputForTest.load(std::memory_order_acquire)){
+                    Require(std::chrono::steady_clock::now()<expires&&!path->HasFailed(),
+                        "shutdown fixture did not reach the input wait");
+                    Sleep(1);
+                }
+                path.reset();
+                Require(Impl::PlaybackSlot().retired!=nullptr,"shutdown fixture did not retire the busy backend");
+                auto cleanup=BeginShutdownCleanup();
+                Require(cleanup.joinable(),"shutdown did not take ownership of background work");
+                cleanup.join();
+                Require(!BeginShutdownCleanup().joinable()&&fence->GetCompletedValue()==0,
+                    "completed shutdown left background work or accepted a missing input signal");
+                out<<"PASS: explicit shutdown joins the loader and drains retired GPU work\n";
             }
             return 0;
         }

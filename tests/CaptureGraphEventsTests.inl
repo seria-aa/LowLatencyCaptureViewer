@@ -49,6 +49,16 @@ private:
 
 static void TestCaptureGraphEvents() {
     using Reason = llcv::capture::CaptureGraphEvents::WaitReason;
+    using llcv::capture::FailureReason;
+    using llcv::capture::ClassifyFailure;
+    Check(ClassifyFailure(E_FAIL,true,true,false)==FailureReason::VideoFormat &&
+          ClassifyFailure(E_FAIL,true,false,true)==FailureReason::AudioFormat &&
+          ClassifyFailure(E_FAIL,true,true,true)==FailureReason::VideoFormat,
+          "graph abort does not mask the callback's specific rejection");
+    Check(ClassifyFailure(HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED),true,true,true)==FailureReason::GraphStopped &&
+          ClassifyFailure(E_FAIL,true,false,false)==FailureReason::GraphStopped &&
+          ClassifyFailure(E_FAIL,false,false,false)==FailureReason::Other,
+          "explicit device loss, generic graph abort and startup failure remain distinct");
     auto* source = new TestGraphEvents;
     llcv::capture::CaptureGraphEvents events;
     Check(events.Wait(nullptr, 0) == E_UNEXPECTED && events.LastWaitReason() == Reason::Error,

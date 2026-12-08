@@ -35,8 +35,8 @@ LatestVideoSample::~LatestVideoSample() {
     SafeRelease(latest_);
 }
 
-bool LatestVideoSample::AcceptHdmiMediaType(const AM_MEDIA_TYPE* type) {
-    return hdmiAutoObserver_ && hdmiAutoObserver_->AcceptMediaType(type);
+int LatestVideoSample::AcceptHdmiMediaType(const AM_MEDIA_TYPE* type) {
+    return hdmiAutoObserver_ ? hdmiAutoObserver_->AcceptMediaType(type) : 0;
 }
 
 bool LatestVideoSample::TrackingActive() const {
@@ -157,9 +157,9 @@ STDMETHODIMP VideoSampleGrabberCallback::SampleCB(
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
     if (hdmiTrace_) hdmiTrace_->Record(*sample, typeHr, changed);
 #endif
+    const int announcedFps = typeHr == S_OK && changed ? sampleSlot_->AcceptHdmiMediaType(changed) : 0;
     const bool matches = (typeHr == S_FALSE && !changed) ||
-        (typeHr == S_OK && changed && (sampleSlot_->AcceptHdmiMediaType(changed) ||
-                                       video::MatchesVideoSampleFormat(changed, format_)));
+        (typeHr == S_OK && changed && (announcedFps || video::MatchesVideoSampleFormat(changed, format_)));
     if (changed) {
         CoTaskMemFree(changed->pbFormat);
         if (changed->pUnk) changed->pUnk->Release();
@@ -175,7 +175,8 @@ STDMETHODIMP VideoSampleGrabberCallback::SampleCB(
     // no allocation). Keep optional COM probes and I/O off this callback.
     sampleSlot_->Push(sample);
 #ifdef LLCV_RECORDING
-    recording::recorder.Push(true, sample);
+    if (announcedFps) announcedFps_ = announcedFps;
+    recording::recorder.Push(true, sample, announcedFps_);
 #endif
     return S_OK;
 }

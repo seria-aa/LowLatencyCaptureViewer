@@ -45,7 +45,7 @@ public:
     void RejectFormat(HRESULT failure);
     HRESULT FormatFailure() const { return formatFailure_.load(std::memory_order_acquire); }
     void SetHdmiAutoObserver(HdmiAutoInputObserver* observer) { hdmiAutoObserver_=observer; } // Before graph start.
-    bool AcceptHdmiMediaType(const AM_MEDIA_TYPE* type);
+    int AcceptHdmiMediaType(const AM_MEDIA_TYPE* type); // 0 if rejected, else the validated rate.
 
 private:
     bool TrackingActive() const;
@@ -83,6 +83,9 @@ private:
     std::atomic<ULONG> references_{1};
     LatestVideoSample* sampleSlot_ = nullptr;
     const video::VideoSampleFormat format_;
+#ifdef LLCV_RECORDING
+    int announcedFps_ = 0; // Video callback thread only; valid until the next media type.
+#endif
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
     diagnostics::HdmiTransitionTrace* hdmiTrace_=nullptr;
 #endif

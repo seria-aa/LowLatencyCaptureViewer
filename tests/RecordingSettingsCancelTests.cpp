@@ -132,17 +132,17 @@ struct HiddenLiveSettings {
 void TestOtherUiBlocks(HWND viewer,const wchar_t* liveClass,HINSTANCE instance) {
     {
         HiddenLiveSettings live(viewer,liveClass,instance);
-        g_presentationUiPending=false;
+        g_presentationUiPending.reset();
         live.Close();
         Require(!g_presentationBlocked && llcv::recording::recorder.Recording() && IsWindow(viewer),
             "closing only live settings restores output without ending playback/recording");
     }
     {
         HiddenLiveSettings live(viewer,liveClass,instance);
-        g_presentationUiPending=true;
+        g_presentationUiPending=DeferredPresentationUi::Help;
         live.Close();
         Require(g_presentationBlocked,"another pending UI request keeps exclusive output blocked");
-        g_presentationUiPending=false;RefreshPresentationUiBlock();
+        g_presentationUiPending.reset();RefreshPresentationUiBlock();
         Require(!g_presentationBlocked,"last pending UI completion releases output");
     }
     {
@@ -247,7 +247,7 @@ int main() {
             g_recordingCapabilities=llcv::recording::Capabilities{};
             (*g_recordingCapabilities)[0]={true,true,{{L"Fixture",L"test"}},{true,true},{true,true}};
             live=std::make_unique<HiddenLiveSettings>(viewer,liveClass.lpszClassName,instance);
-            g_videoOutputThreadActive=true;g_presentationUiPending=true;g_presentationBlocked=true;
+            g_videoOutputThreadActive=true;g_presentationUiPending=DeferredPresentationUi::RecordingSettings;g_presentationBlocked=true;
         }
         const auto before=subject.GetSnapshot();
         g_requestedSettingsTab=static_cast<int>(SettingsTab::GuideDiagnostics);

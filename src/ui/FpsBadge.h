@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cwchar>
 
 namespace llcv::overlay_ui {
@@ -92,5 +93,61 @@ public:
         }
         return view_.Get();
     }
+};
+
+// Render-thread only. Measure successful submissions during one source
+// cadence, including originals and midpoints, without using Tab's timer.
+class FpsBadgeCadence {
+public:
+    void Reset() { *this={}; }
+
+    FpsBadge::Rates Prepare(std::uint64_t nowUs, int detectedTenths, int sourceFps,
+                            std::uint32_t session, std::uint64_t intent) {
+        const auto original=FpsBadge::DisplayRates(detectedTenths,0,false);
+        // A fixed 60 fps capture can contain a 30 fps game and still submit
+        // 120 frames. That is not 30-to-120 interpolation of unique frames.
+        if (sourceFps<=0 || std::abs(detectedTenths-sourceFps*10)>std::max(5,sourceFps/2)) {
+            Reset();
+            return original;
+        }
+        if (sourceFps!=sourceFps_ || session!=session_ || intent!=intent_ ||
+            (started_ && nowUs-lastPresentUs_>150'000)) {
+            Reset();
+            sourceFps_=sourceFps;
+            session_=session;
+            intent_=intent;
+        }
+        return measured_>0 ? FpsBadge::DisplayRates(sourceFps*10,measured_,true) : original;
+    }
+
+    void Presented(std::uint64_t nowUs, bool generated) {
+        if (!sourceFps_) return;
+        // A blocked Present can outlast the previous segment after Prepare().
+        if (!started_ || nowUs-lastPresentUs_>150'000) {
+            started_=true;
+            startUs_=lastPresentUs_=nowUs;
+            count_=0;
+            generated_=false;
+            measured_=0;
+            return;
+        }
+        lastPresentUs_=nowUs;
+        ++count_;
+        generated_|=generated;
+        const auto elapsed=nowUs-startUs_;
+        if (elapsed<500'000) return;
+        measured_=generated_ ? count_*1'000'000.0/elapsed : 0;
+        startUs_=nowUs;
+        count_=0;
+        generated_=false;
+    }
+
+private:
+    int sourceFps_=0;
+    std::uint32_t session_=0;
+    std::uint64_t intent_=0, startUs_=0, lastPresentUs_=0;
+    unsigned count_=0;
+    double measured_=0;
+    bool started_=false, generated_=false;
 };
 }

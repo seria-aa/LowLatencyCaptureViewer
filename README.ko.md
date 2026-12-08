@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.2.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.3.md) · [English](README.en.md)
 
 <br>
 
@@ -17,13 +17,13 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.5.2 업데이트
+## 2.5.3 업데이트
 
-**FPS 자동 인식**은 HDMI 신호에 맞춰 60Hz와 120Hz를 다시 확인합니다. 60Hz에서는 30→60·60→120fps 보간, 120Hz에서는 원본 재생을 사용합니다. RIFE Vulkan도 지원 조건에서 자동 인식을 쓸 수 있습니다.
+**NVIDIA VSR**을 사용할 때도 **FPS 자동 인식**을 선택할 수 있습니다. **60 fps**를 직접 선택하면 자동 인식 없이 고정되며, VFG의 완료 대기도 사용할 수 있습니다.
 
-**F 키**는 원본 FPS를 표시하고, 보간 중에는 `60 → 120`처럼 화면 제출 FPS를 함께 보여줍니다. **NVIDIA VSR**은 다시 적용되는 동작을 개선했고, 60fps 이하의 캡처 설정을 일반 FPS와 따로 저장합니다.
+60fps 메뉴에서 30fps 게임으로 돌아오면 **F 키** 표시가 `30 → 120`으로 잘못 나오던 문제를 수정했습니다. 전체화면에서는 **F5**를 한 번만 눌러 캡처 크기의 창으로 돌아갈 수 있습니다.
 
-[2.5.2 변경 내역](docs/release-notes-v2.5.2.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.3 변경 내역](docs/release-notes-v2.5.3.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

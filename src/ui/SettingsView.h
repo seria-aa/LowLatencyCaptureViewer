@@ -1,7 +1,5 @@
 #pragma once
-#ifdef LLCV_RIFE_VULKAN_BUNDLED
 #include "settings/AppSettings.h"
-#endif
 
 #include <windows.h>
 #include <string>
@@ -18,7 +16,7 @@ namespace llcv::settings { enum class VideoPixelFormat; }
 
 namespace llcv::settings_ui {
 
-inline constexpr int kDetectGameFpsChoice = -2; // Frame-rate combo item, distinct from CB_ERR
+inline constexpr int kDetectGameFpsChoice = settings::kAutoContentRate;
 
 enum class SettingsTab : int {
     Audio = 0,
@@ -55,11 +53,6 @@ int SettingsNavigationIndex(SettingsTab tab);
 // a session-local asynchronous query, independent of capture and HWND lifetime.
 struct SettingsControls {
     // Transient UI only: never persisted, and never read by capture/recording.
-    bool frameOptionsOpen = false;
-    HWND frameOptionsButton = nullptr;
-    HWND frameOptionsTitle = nullptr;
-    HWND frameOptionsClose = nullptr;
-    HWND frameOptionsHint = nullptr;
     bool english = false;
     // Supplied once by the controller; view refresh never probes hardware.
     bool vsrGpuUnavailable = false;
@@ -101,6 +94,7 @@ struct SettingsControls {
     int sidebarWidthDip = 156;
     int footerTopDip = 590;
     std::array<int, kSettingsNavigationCount> compactPages{};
+    HWND compactReveal = nullptr; // One-shot navigation to a control, including continuation pages.
 #ifdef LLCV_RECORDING
     recording::Options recordingOptions;
     recording::Capabilities recordingCapabilities{};
@@ -160,10 +154,9 @@ struct SettingsControls {
     HWND guideReportButton = nullptr;
     bool reportPending = false;
     HWND screenshotClipboardCheck = nullptr;
-    HWND capture40Check = nullptr;
-    HWND unlistedFpsCheck = nullptr;
     HWND unlistedFpsStatus = nullptr;
-    HWND capture40Help = nullptr;
+    HWND startAudioWarning = nullptr;
+    bool captureSelectionBlocked = false;
     HWND guideLsButton = nullptr;
     HWND screenshotTitle = nullptr;
     HWND screenshotHelp = nullptr;
@@ -278,7 +271,6 @@ struct SettingsControls {
     HWND captureAudioDeviceCombo = nullptr;
     HWND pixelFormatCombo = nullptr;
     HWND frameRateCombo = nullptr;
-    bool vsrKeepsContentDetection = false;
     HWND pixelCheck = nullptr;
     HWND relativeSizeCheck = nullptr;
     HWND relativeSizeWarning = nullptr;
@@ -367,6 +359,7 @@ bool SettingsRifeCaptureOverride(const SettingsControls& state);
 bool SettingsRifeCaptureOverride(const SettingsControls& state, settings::VideoPixelFormat format);
 #endif
 void SetSettingsText(HWND control, const wchar_t* text);
+void RefreshStartAudioWarningVisibility(SettingsControls* state);
 #ifdef LLCV_INTERPOLATION_RELEASE
 void RefreshVfgDownloadControl(SettingsControls* state);
 #endif
@@ -392,9 +385,6 @@ struct SettingsAvailability {
 void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
                                      settings::VideoPixelFormat selectedFormat,
                                      SettingsAvailability availability = {});
-RECT SettingsFrameOptionsBounds(const SettingsControls* state, HWND owner);
-bool HandleFrameOptionsMessage(SettingsControls* state, HWND owner, UINT message,
-                               WPARAM wParam, LPARAM lParam);
 void TrackSettingsTooltip(HWND target, HWND tooltip, bool active);
 void AddSettingsTooltip(SettingsControls* state, HWND owner, HWND target, const wchar_t* text);
 bool IsSettingsHelpControl(const SettingsControls* state, HWND target);

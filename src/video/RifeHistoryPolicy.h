@@ -32,15 +32,4 @@ SharedFenceState CheckPreviousVulkanJob(uint64_t ticket,WorkerFree workerFree,Re
     const auto state=SharedFenceProgress(readFence(),ticket);
     return !idle&&state==SharedFenceState::Ready?SharedFenceState::Waiting:state;
 }
-
-// Comparison policy: keep normal spacing when it fits, but leave time to
-// submit the original before the next predicted capture. This is a CPU wait
-// target, not a guarantee about when the monitor scans the frame out.
-constexpr int64_t CaptureBoundedOriginalSlot(int64_t arrival,int64_t afterPresent,int fps) {
-    if(fps<=0||arrival<=0||afterPresent<arrival)return afterPresent;
-    const int64_t half=500000/fps;
-    const int64_t normal=afterPresent+half;
-    const int64_t capped=arrival+2*half-half/8;
-    return capped<afterPresent?afterPresent:capped<normal?capped:normal;
-}
 }

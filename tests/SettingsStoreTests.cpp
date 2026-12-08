@@ -896,18 +896,40 @@ int main(int argc, char** argv) {
         llcv::settings::AppSettings prefs{};
         prefs.videoFrameRate=120;
         prefs.detectGameFrameRate=true;
-        prefs.vsrCaptureFrameRate=50;
         for(bool enabled:{true,false}) {
             prefs.vsrEnabled=enabled;
-            if (!CheckSaved(path,prefs,"save separate VSR frame rate")) break;
-            const auto replay=llcv::settings::LoadFromIni(path).settings;
-            Check(replay.videoFrameRate==120 && replay.detectGameFrameRate &&
-                    replay.vsrCaptureFrameRate==50 && replay.vsrEnabled==enabled,
-                  "VSR preference and ordinary automatic FPS survive a restart independently");
+            for(int preferred:{50,60,llcv::settings::kVsrAutoContentRate,llcv::settings::kVsrAutoCaptureRate,
+                    llcv::settings::kForced30Fps,llcv::settings::kForced40Fps}) {
+                prefs.vsrCaptureFrameRate=preferred;
+                if (!CheckSaved(path,prefs,"save separate VSR frame rate")) break;
+                const auto replay=llcv::settings::LoadFromIni(path).settings;
+                Check(replay.videoFrameRate==120 && replay.detectGameFrameRate &&
+                        replay.vsrCaptureFrameRate==preferred && replay.vsrEnabled==enabled,
+                      "VSR preference and ordinary automatic FPS survive a restart independently");
+            }
         }
         WritePrivateProfileStringW(L"Video",L"VsrCaptureFrameRate",L"120",path.c_str());
         Check(llcv::settings::LoadFromIni(path).settings.vsrCaptureFrameRate==0,
               "invalid stored VSR rate is ignored");
+        for (const int forced : {llcv::settings::kForced30Fps,llcv::settings::kForced40Fps}) {
+            const int fps=llcv::settings::ForcedCaptureRate(forced);
+            prefs.videoFrameRate=fps;
+            prefs.allowUnlistedFps=fps==30;
+            prefs.capture40Fps=fps==40;
+            prefs.vsrCaptureFrameRate=fps;
+            prefs.rifeCaptureFrameRate=fps;
+            if (!CheckSaved(path,prefs,"save legacy direct request fixture")) break;
+            WritePrivateProfileStringW(L"Video",L"ForcedRatesInPicker",nullptr,path.c_str());
+            auto migrated=llcv::settings::LoadFromIni(path).settings;
+            Check(migrated.vsrCaptureFrameRate==forced && migrated.rifeCaptureFrameRate==forced &&
+                  migrated.capture40Fps==(fps==40) && migrated.allowUnlistedFps==(fps==30),
+                "legacy force flags migrate into each rate picker");
+            migrated.vsrCaptureFrameRate=50;
+            if (!CheckSaved(path,migrated,"save independent forced preferences")) break;
+            migrated=llcv::settings::LoadFromIni(path).settings;
+            Check(migrated.vsrCaptureFrameRate==50 && migrated.rifeCaptureFrameRate==forced,
+                "saving independent preferences prevents reapplying legacy overrides");
+        }
     }
     TestRoundTrip(path);
     for (const wchar_t* version : {L"1", L"0"}) {

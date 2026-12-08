@@ -7,6 +7,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include "video/RifeVulkanGraph.h"
 
 namespace llcv::rife_vulkan {
@@ -40,6 +41,9 @@ public:
         ID3D11Device*, ID3D11Texture2D*, ID3D11Texture2D*, ID3D11Fence*,
         std::filesystem::path models, Preset preset, bool hud, bool chroma, bool traceSubmission,
         std::stop_source cancel = {});
+    // After all playback owners have released their backends. Join before
+    // normal process exit; the GPU objects must outlive any unfinished work.
+    static std::thread BeginShutdownCleanup();
 
     // False while a job is queued or running. Rethrows a worker failure.
     bool Free();

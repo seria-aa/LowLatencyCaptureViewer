@@ -287,6 +287,17 @@ int wmain(int argc, wchar_t** argv) {
         Hr(MFCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_FAIL_IF_EXIST, MF_FILEFLAGS_NONE, empty.c_str(), &bytes), "empty fixture");
         Hr(bytes->Close(), "close empty fixture"); bytes.Reset();
         Check(FAILED(ValidateCompletedRecording(empty.c_str())), "empty file never called saved");
+        RecordingFilePin pin;
+        const auto renamed=directory / L"original-empty.mp4";
+        pin.PinNewFile(empty.c_str());
+        std::filesystem::rename(empty,renamed);
+        std::filesystem::copy_file(good,empty);
+        Hr(pin.DiscardCancelled(),"discard the originally pinned empty recording");
+        Check(!std::filesystem::exists(renamed) && std::filesystem::file_size(empty)==std::filesystem::file_size(good),
+              "a replacement at the same path is not a cancellation target");
+        pin.PinNewFile(empty.c_str());
+        Check(FAILED(pin.DiscardCancelled()) && std::filesystem::exists(empty),
+              "a nonempty file cannot be adopted for cleanup");
         const auto invalid = directory / L"invalid-codec.mp4";
         Check(FAILED(CreateRecordingFile(invalid.c_str(), nullptr, &bytes, &writer, static_cast<Codec>(99))), "invalid codec rejected");
         Check(!std::filesystem::exists(invalid), "invalid codec does not create a file");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "video/InterpolationTimingPolicy.h"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -13,30 +14,12 @@
 
 namespace llcv::video {
 
-constexpr bool Near120(int hz) { return hz == 119 || hz == 120; }
-constexpr bool Near60(int hz) { return hz == 59 || hz == 60; }
-constexpr int VfgAutoCaptureRate(int fps) { return Near120(fps) ? 120 : Near60(fps) ? 60 : 0; }
 constexpr bool UseAutoContentPairing(int autoCaptureRate, int connectedFps) {
     return autoCaptureRate == 60 && Near60(connectedFps);
 }
 constexpr bool SupportsVfg120Size(int width,int height) {
     return (width==1920 && height==1080) || (width==2560 && height==1440) ||
            (width==3840 && height==2160);
-}
-
-// Every automatic midpoint owns the first capture slot, including 30->60:
-// its second 120 Hz slot holds the previous image rather than accepting a late one.
-constexpr int64_t kVfgCaptureSlotUs=1'000'000/120;
-constexpr int64_t VfgAutoMidpointSlotUs(int captureFps, int sourceFps) {
-    const int rate=VfgAutoCaptureRate(captureFps);
-    return rate && (sourceFps==30 || sourceFps==60) ? 1'000'000/(std::max)(rate,2*sourceFps) : 0;
-}
-enum class Vfg120Admission { Midpoint, Expired, Cancelled };
-constexpr Vfg120Admission AdmitVfg120Midpoint(int64_t arrival,int64_t now,bool sameIntent,
-                                             int64_t slotUs=kVfgCaptureSlotUs) {
-    if(!sameIntent)return Vfg120Admission::Cancelled;
-    return arrival>0 && now>=arrival && now-arrival<slotUs
-        ? Vfg120Admission::Midpoint : Vfg120Admission::Expired;
 }
 
 // The first capture of a new original opens its display group.
@@ -174,14 +157,14 @@ public:
         originalAt_=0;
         if (AdmitVfg120Midpoint(arrival,present,true,VfgAutoMidpointSlotUs(captureFps,fps))
             !=Vfg120Admission::Midpoint) return;
-        originalAt_=present+500'000/fps;
+        originalAt_=present+HalfFrameUs(fps);
     }
     int64_t Take(const Vfg120Cadence::Plan& plan, int64_t arrival) {
         if (plan.slot==Vfg120Cadence::Slot::Hold) return 0;
         const auto target=originalAt_;
         Reset();
         if (!plan.pairedOriginal || arrival<=0 || target<=arrival) return 0;
-        return (std::min)(target, arrival+1'000'000/plan.captureRate-1'000);
+        return (std::min)(target, arrival+1'000'000/plan.captureRate-kOriginalReserveUs);
     }
 private:
     int64_t originalAt_=0;

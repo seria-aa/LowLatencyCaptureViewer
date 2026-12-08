@@ -107,6 +107,21 @@ void TestUnavailableVsrRatePreference() {
               format,nullptr,true,nullptr,false,nullptr,{1,60},nullptr,true)) &&
           fps==60 && format==VideoPixelFormat::Yuy2 && pin.attemptedRates==std::vector<int>{60},
           "automatic format fallback chooses the same highest rate as the settings picker");
+
+    const auto cappedAuto=[&] {
+        pin.attemptedRates.clear();
+        return ConfigureVideoPin(&pin,1920,1080,60,VideoPixelFormat::Nv12,bytes,stride,fps,
+            format,nullptr,false,nullptr,false,nullptr,{1,60});
+    };
+    pin.modes={{30},{50},{60},{120}};
+    Check(SUCCEEDED(cappedAuto()) && fps==60 && pin.attemptedRates==std::vector<int>{60},
+          "VSR capped Auto prefers the listed 60 fps mode");
+    pin.rejectedRate=60;
+    Check(SUCCEEDED(cappedAuto()) && fps==50 && pin.attemptedRates==std::vector<int>({60,50}),
+          "VSR capped Auto can try a lower mode when the driver rejects 60");
+    pin.modes={{120}};
+    Check(FAILED(cappedAuto()) && pin.attemptedRates.empty(),
+          "VSR capped Auto does not attempt a 120-only mode");
 }
 
 void TestPixelFormatHelpers() {
@@ -292,6 +307,18 @@ void TestChangingDriverCapabilities() {
           "successful negotiation returns to requested 120 after recovery");
     pin.modes = {{60}}; pin.rejectedRate = 60;
     Check(FAILED(configure()), "all rejected modes return failure rather than false success");
+    pin.rejectedRate=0;
+    pin.echoAcceptedFormat=true;
+    for (int fps : {24,25,30,40,48,50,60,75}) {
+        pin.modes={{0}};
+        pin.modes[0].minimumInterval=pin.modes[0].maximumInterval=(10'000'000LL+fps/2)/fps;
+        const auto rates=ProbePixelFormats(&pin,1920,1080);
+        Check(rates.size()==1 && HasRate(rates,fps),"an interval-only mode is visible exactly once");
+        Check(SUCCEEDED(configure()) && actualFps==fps,"Auto can open an interval-only mode");
+        Check(SUCCEEDED(ConfigureVideoPin(&pin,1920,1080,fps,VideoPixelFormat::Nv12,
+            bytes,stride,actualFps,actualFormat,nullptr,true)) && actualFps==fps,
+            "the listed interval is selectable without forcing");
+    }
     pin.modes.clear();
     Check(FAILED(configure()) && pin.references == 1, "empty capabilities fail without COM leak");
     std::puts("Capability replay: 1000 seeded normal/reduced/partial/failure/recovery cycles passed;");

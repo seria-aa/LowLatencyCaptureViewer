@@ -142,8 +142,20 @@ int main() {
         recovery.ObserveRequest(false, 4);
         Check(!recovery.OriginalOnly(),"disabling VFG clears the recovery delay");
         admission.Bypass();
-        Check(admission.Wait(1)==S_OK && !admission.Enabled(),
+        Check(!admission.TryResume() && admission.Wait(1)==S_OK && !admission.Enabled() &&
+              admission.Ready() && !admission.WaitHandle(),
               "fallback admission does not block ordinary VSync playback");
+        Check(SetEvent(signal) && admission.TryResume() && admission.Enabled() &&
+              admission.Ready() && !admission.WaitHandle() && admission.Poll()==S_OK &&
+              VfgPresentationBlock(Mode::VSync,60,120,admission.Enabled())==VfgBlock::None,
+              "the first real signal restores VFG and grants admission without waiting twice");
+        admission.Presented();
+        Check(!admission.TryResume() && !admission.Ready() && admission.Poll()==S_FALSE,
+              "the recovery signal admits just one presentation");
+        admission.Bypass();
+        admission.Reset();
+        Check(!admission.TryResume() && !admission.Enabled() && admission.Ready(),
+              "a removed waitable object cannot restore presentation pacing");
     }
     for (Mode mode : {Mode::AllowTearing, Mode::VSync, Mode::Compatibility,
                       Mode::ExclusiveFullscreen})
