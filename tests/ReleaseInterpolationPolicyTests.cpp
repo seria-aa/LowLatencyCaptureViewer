@@ -17,10 +17,24 @@
 #include "settings/TestProfile.h"
 #endif
 
+#include "video/PresentationPolicy.h"
+
 using namespace llcv::rife_test;
+static_assert([] {
+    using namespace llcv::presentation;
+    for (auto mode : {Mode::AllowTearing, Mode::VSync, Mode::ExclusiveFullscreen, Mode::Compatibility})
+        for (bool native : {false,true}) for (bool tearing : {false,true}) for (bool exclusive : {false,true}) {
+            const bool full=UseFullVfgResultSlot(native,mode,tearing,exclusive);
+            if (VfgResultDeadlineUs(0,8333,full)!=(native && mode==Mode::AllowTearing && tearing && !exclusive ? 8333 : 7333)) return false;
+        }
+    return true;
+}());
 static_assert(RifeAutoDeadlineUs(100000,60,8333)==CompletionDeadlineUs(100000,100400,60,false));
 static_assert(RifeAutoDeadlineUs(100000,30,16666)==115666);
 static_assert(RifeAutoDeadlineUs(100000,60,8000)==108000);
+static_assert(VfgResultDeadlineUs(100000,8333,true)==108333);
+static_assert(VfgResultDeadlineUs(100000,8333,false)==107333);
+static_assert(VfgResultDeadlineUs(100000,16666,true)==115666);
 static_assert(VfgAutoDeadlineUs(100000,0)==107333);
 static_assert(VfgAutoDeadlineUs(100000,16666)==115666);
 static_assert(llcv::video::AutoOriginalTargetUs(100000,106000,8333)==114333);

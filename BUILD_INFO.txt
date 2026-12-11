@@ -1,4 +1,8 @@
-LLCV v2.5.3 x64 (continued from the v0.14.2 rework)
+LLCV v2.5.4 x64 (continued from the v0.14.2 rework)
+
+v2.5.4 low-latency VFG timing
+- Auto-detected 60-to-120 fps VFG can use the full result slot with tearing. Original pacing and final admission are unchanged.
+- See tests/RELEASE_V2_5_4_AUDIT.md for verification.
 
 v2.5.3 FPS controls and fullscreen fixes
 - VSR distinguishes automatic capture, content detection and manual 60 fps.

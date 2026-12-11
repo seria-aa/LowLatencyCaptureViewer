@@ -228,11 +228,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.3-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.4-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.3-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.4-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.3";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.4";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -5683,7 +5683,8 @@ struct DirectD3D11Renderer {
                 const int sourceFps=nativeAutoPaced?60:captureFps;
                 fpsBadgeSourceFps=sourceFps;
                 const int64_t slotUs=nativeAutoPaced?llcv::video::VfgAutoMidpointSlotUs(captureFps,sourceFps):0;
-                auto* view=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,sourceFps,arrivalUs,0,slotUs);
+                const bool fullVfgWait=llcv::presentation::UseFullVfgResultSlot(autoNative60,mode,allowTearing,exclusiveActive);
+                auto* view=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,sourceFps,arrivalUs,0,slotUs,fullVfgWait);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
                 if(measureVfg)rifeHalf.RecordVfgPacingDecision(arrivalUs);
 #endif
