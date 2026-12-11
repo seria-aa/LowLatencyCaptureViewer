@@ -39,6 +39,10 @@ constexpr int64_t CompletionDeadlineUs(int64_t arrival, int64_t submitted, int f
 constexpr int64_t VfgAutoDeadlineUs(int64_t arrival, int64_t slotUs) {
     return arrival + (slotUs > 0 ? slotUs : video::kVfgCaptureSlotUs) - video::kOriginalReserveUs;
 }
+// Only result completion may use the full slot. Admission and original pacing keep their reserve.
+constexpr int64_t VfgResultDeadlineUs(int64_t arrival,int64_t slotUs,bool fullVfgWait) {
+    return fullVfgWait && slotUs==video::HalfFrameUs(60) ? arrival+slotUs : VfgAutoDeadlineUs(arrival,slotUs);
+}
 constexpr int64_t RifeAutoDeadlineUs(int64_t arrival,int sourceFps,int64_t slotUs) {
     // Native 60 fps has a separate pre-Present deadline and a bounded original.
     // Repeated 30 fps input still reserves time before the next capture.

@@ -1,11 +1,11 @@
 #include <windows.h>
 #include "ui/RifeShutdownResources.h"
 
-#define APP_VERSION_NUMBER 2,5,3,0
+#define APP_VERSION_NUMBER 2,5,4,0
 #ifdef LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC
-#define APP_VERSION_STRING "2.5.3-audio-recovery-diagnostic\0"
+#define APP_VERSION_STRING "2.5.4-audio-recovery-diagnostic\0"
 #else
-#define APP_VERSION_STRING "2.5.3\0"
+#define APP_VERSION_STRING "2.5.4\0"
 #endif
 
 IDI_APP_ICON ICON "../assets/LowLatencyCaptureViewer.ico"

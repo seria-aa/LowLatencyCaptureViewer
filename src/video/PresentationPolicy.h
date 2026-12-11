@@ -13,6 +13,9 @@ constexpr bool IsExclusive(Mode mode) { return mode == Mode::ExclusiveFullscreen
 constexpr bool UsesVSync(Mode mode) { return mode == Mode::VSync || mode == Mode::Compatibility; }
 constexpr bool IsCompatibility(Mode mode) { return mode == Mode::Compatibility; }
 constexpr bool UsesPresentationReadiness(Mode mode) { return mode == Mode::VSync; }
+constexpr bool UseFullVfgResultSlot(bool autoNative60, Mode mode, bool allowTearing, bool exclusiveActive) {
+    return autoNative60 && mode==Mode::AllowTearing && allowTearing && !exclusiveActive;
+}
 enum class VfgBlock { None, Compatibility, RefreshRate, SyncUnavailable, SyncRecovering, AwaitingCadence, Native120, UnstableInput, AutoDisplay };
 
 constexpr VfgBlock VfgPresentationBlock(Mode mode, int captureFps,

@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.3.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.4.md) · [English](README.en.md)
 
 <br>
 
@@ -17,13 +17,13 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.5.3 업데이트
+## 2.5.4 업데이트
 
-**NVIDIA VSR**을 사용할 때도 **FPS 자동 인식**을 선택할 수 있습니다. **60 fps**를 직접 선택하면 자동 인식 없이 고정되며, VFG의 완료 대기도 사용할 수 있습니다.
+**NVIDIA VFG:** 저지연 출력(Tearing)에서 FPS 자동 인식으로 60→120fps 보간을 할 때 중간 프레임이 빠지는 현상을 줄였습니다.
 
-60fps 메뉴에서 30fps 게임으로 돌아오면 **F 키** 표시가 `30 → 120`으로 잘못 나오던 문제를 수정했습니다. 전체화면에서는 **F5**를 한 번만 눌러 캡처 크기의 창으로 돌아갈 수 있습니다.
+원본 프레임을 제출하는 타이밍은 그대로입니다. RIFE, 수동 FPS, VSync, 독점 전체화면은 달라지지 않았습니다.
 
-[2.5.3 변경 내역](docs/release-notes-v2.5.3.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.4 변경 내역](docs/release-notes-v2.5.4.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

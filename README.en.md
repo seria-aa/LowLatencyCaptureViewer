@@ -5,7 +5,7 @@
 A low-latency Windows viewer for video and audio from HDMI capture devices.
 Use it to play console games without OBS, or listen in audio-only mode.
 
-**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.3.md) · [한국어](README.md)
+**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.4.md) · [한국어](README.md)
 
 <br>
 
@@ -17,13 +17,13 @@ Use it to play console games without OBS, or listen in audio-only mode.
 
 <br>
 
-## What's new in 2.5.3
+## What's new in 2.5.4
 
-With **NVIDIA VSR**, choose **Auto-detect FPS** to distinguish 30 and 60 fps content. Selecting **60 fps** keeps the rate fixed and lets you use VFG’s frame completion wait.
+**NVIDIA VFG:** Fewer interpolated frames are skipped when Auto-detect FPS interpolates 60 to 120 fps in low-latency output with tearing.
 
-Fixed the **F** counter showing `30 → 120` after returning from a 60 fps menu to a 30 fps game. Press **F5** once to leave fullscreen at the capture size.
+Original frame timing is unchanged. The update does not affect RIFE, fixed FPS, VSync, or exclusive fullscreen.
 
-[2.5.3 release notes](docs/release-notes-v2.5.3.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.4 release notes](docs/release-notes-v2.5.4.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 
