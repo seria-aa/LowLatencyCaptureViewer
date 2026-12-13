@@ -5,7 +5,7 @@
 A low-latency Windows viewer for video and audio from HDMI capture devices.
 Use it to play console games without OBS, or listen in audio-only mode.
 
-**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.4.md) · [한국어](README.md)
+**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.5.md) · [한국어](README.md)
 
 <br>
 
@@ -17,13 +17,13 @@ Use it to play console games without OBS, or listen in audio-only mode.
 
 <br>
 
-## What's new in 2.5.4
+## What's new in 2.5.5
 
-**NVIDIA VFG:** Fewer interpolated frames are skipped when Auto-detect FPS interpolates 60 to 120 fps in low-latency output with tearing.
+NVIDIA VFG now keeps the original video playing while it starts up. Low-latency fullscreen (F11) can reduce display latency when interpolation is off.
 
-Original frame timing is unchanged. The update does not affect RIFE, fixed FPS, VSync, or exclusive fullscreen.
+Auto-detect FPS does less work when only part of the picture changes. Resizing the window with CMAA2 → NIS enabled is also faster.
 
-[2.5.4 release notes](docs/release-notes-v2.5.4.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.5 release notes](docs/release-notes-v2.5.5.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

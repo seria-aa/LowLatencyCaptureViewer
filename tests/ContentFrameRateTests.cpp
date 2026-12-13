@@ -238,11 +238,42 @@ void TestVfgAutoCadence() {
     image[14]=1;
     Require(observe()&&!same,"one changed active byte is not a duplicate");
     Require(observe()&&same,"compare the copied new reference");
+    llcv::video::FrameReferenceCopy pending;
+    ++image[1];
+    Require(exact.Observe(image,sizeof(image),8,7,2,same,
+        llcv::video::Vfg120FrameMatch::Layout::Rgb,&pending)&&!same&&pending.dst,"schedule changed rows");
+    pending.Commit();
+    pending.Commit();
+    image[7]++;
+    Require(!pending.dst&&observe()&&same,"deferred reference ignores padding and commits once");
     Require(!exact.Observe(image,15,8,7,2,same),"reject a short frame");
     exact.Reset();
     Require(observe()&&!same,"reset clears the pixel reference");
     uint8_t bgrx[24]{};
     using Layout=llcv::video::Vfg120FrameMatch::Layout;
+    // Sparse probes can reject a repeat, but cannot accept one. Exercise
+    // the probed bytes and changes outside them, with padded input rows.
+    for(auto layout:{Layout::Rgb,Layout::Bgrx,Layout::Nv12,Layout::Yuy2,Layout::Uyvy}){
+        constexpr size_t width=68, pitch=76, height=16;
+        const auto rows=layout==Layout::Nv12?height*3/2:height;
+        std::vector<uint8_t> data(rows*pitch,80);
+        auto sample=[&]{return exact.Observe(data.data(),data.size(),pitch,width,rows,same,layout);};
+        exact.Reset();
+        Require(sample()&&!same,"prime probe input");
+        for(size_t x:{16u,32u,48u}){
+            const auto i=12*pitch+x;
+            if(layout==Layout::Bgrx)++data[i+3];
+            if(layout==Layout::Yuy2)++data[i+1];
+            if(layout==Layout::Uyvy)++data[i];
+            if(layout==Layout::Nv12)++data[height*pitch+x];
+            ++data[12*pitch+width];
+            Require(sample()&&same,"ignore X, padding and isolated chroma noise");
+            ++data[i+(layout==Layout::Uyvy)];
+            Require(sample()&&!same&&sample()&&same,"visible probe change updates the reference");
+        }
+        ++data[(height-1)*pitch+width-4+(layout==Layout::Uyvy)];
+        Require(sample()&&!same,"a single unsampled pixel still counts as motion");
+    }
     auto colour=[&]{return exact.Observe(bgrx,sizeof(bgrx),24,20,1,same,Layout::Bgrx);};
     Require(colour()&&!same,"new BGRX layout starts a new reference");
     for(int x=3;x<20;x+=4)bgrx[x]=255;

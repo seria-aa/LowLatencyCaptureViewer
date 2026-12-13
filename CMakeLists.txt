@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LowLatencyCaptureViewer VERSION 2.5.4 LANGUAGES CXX)
+project(LowLatencyCaptureViewer VERSION 2.5.5 LANGUAGES CXX)
 
 include(cmake/MsvcDependencies.cmake)
 

@@ -170,6 +170,21 @@ private:
     int64_t originalAt_=0;
 };
 
+// Borrowed until Commit; the caller keeps the capture sample alive and commits
+// before the next comparison. Skip padding exactly as in the immediate path.
+struct FrameReferenceCopy {
+    uint8_t* dst = nullptr;
+    const uint8_t* src = nullptr;
+    size_t pitch = 0, width = 0, rows = 0;
+    void Commit() noexcept {
+        if (!dst) return;
+        if (pitch == width) std::memcpy(dst, src, rows * width);
+        else for (size_t r = 0; r < rows; ++r)
+            std::memcpy(dst + r * width, src + r * pitch, width);
+        *this = {};
+    }
+};
+
 // Compare adjacent captures. Accumulating sub-threshold chroma steps against
 // an older endpoint would turn a continuous 120 Hz fade into a false 60 Hz run.
 class Vfg120FrameMatch {
@@ -178,13 +193,15 @@ public:
     void Reset() { primed_ = false; }
 
     bool Observe(const uint8_t* data, size_t size, size_t pitch, size_t rowBytes,
-                 size_t rows, bool& same, Layout layout = Layout::Rgb) {
+                 size_t rows, bool& same, Layout layout = Layout::Rgb,
+                 FrameReferenceCopy* pending = nullptr) {
         same = false;
         if (!data || !pitch || !rowBytes || !rows || pitch < rowBytes || rows > size / pitch ||
             (layout == Layout::Nv12 && (rows % 3 || rowBytes % 2)) ||
             ((layout == Layout::Bgrx || layout == Layout::Yuy2 || layout == Layout::Uyvy) && rowBytes % 4))
             return false;
-        if (primed_ && rows == rows_ && rowBytes == rowBytes_ && pitch == pitch_ && layout == layout_) {
+        if (primed_ && rows == rows_ && rowBytes == rowBytes_ && pitch == pitch_ && layout == layout_ &&
+            !VisibleChange(data, pitch, rowBytes, rows, layout)) {
             same = true;
             if (layout == Layout::Bgrx) {
                 for (size_t r = 0; r < rows && same; ++r)
@@ -198,15 +215,32 @@ public:
         if (!same) {
             try { reference_.resize(rows * rowBytes); }
             catch (const std::bad_alloc&) { Reset(); return false; }
-            if (pitch == rowBytes) std::memcpy(reference_.data(), data, rows * rowBytes);
-            else for (size_t r = 0; r < rows; ++r)
-                std::memcpy(reference_.data() + r * rowBytes, data + r * pitch, rowBytes);
+            FrameReferenceCopy copy{reference_.data(),data,pitch,rowBytes,rows};
+            if (pending) *pending = copy;
+            else copy.Commit();
         }
         rows_ = rows; rowBytes_ = rowBytes; pitch_ = pitch; layout_ = layout; primed_ = true;
         return true;
     }
 
 private:
+    // A difference can prove motion, never a repeat. Probe only visible
+    // bytes (luma for YUV), then retain the full comparison on a miss.
+    bool VisibleChange(const uint8_t* data, size_t pitch, size_t width, size_t rows, Layout layout) const {
+        const size_t height = layout == Layout::Nv12 ? rows / 3 * 2 : rows;
+        const size_t step = (width / 4) & ~size_t{3};
+        if (!step || height < 4) return false;
+        const size_t offset = layout == Layout::Uyvy ? 1 : 0;
+        for (size_t part : {2u, 3u, 1u}) {
+            const size_t y = (height / 4) * part;
+            const auto* a = data + y * pitch + offset;
+            const auto* b = reference_.data() + y * width + offset;
+            if (a[2*step] != b[2*step] || a[step] != b[step] || a[3*step] != b[3*step])
+                return true;
+        }
+        return false;
+    }
+
     bool SameYuv(const uint8_t* data, size_t pitch, size_t width, size_t rows, Layout layout) {
         const size_t yRows = layout == Layout::Nv12 ? rows / 3 * 2 : 0;
         const auto* ref = reference_.data();

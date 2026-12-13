@@ -41,7 +41,7 @@ struct InterpolationPresenter {
     bool Observe(bool active, bool observe, uint64_t revision, uint64_t generation,
                  const uint8_t* data, size_t size, size_t pitch, int width, int height,
                  settings::VideoPixelFormat format, int captureFps, int64_t arrival,
-                 uint64_t sequence, bool& same) {
+                 uint64_t sequence, bool& same, FrameReferenceCopy* pending = nullptr) {
         if (!observe && !eligible) return false;
         if (active != eligible || intent != revision || outputGeneration != generation) {
             cadence_.Reset();
@@ -66,7 +66,7 @@ struct InterpolationPresenter {
         case Format::Rgb32: rowBytes *= 4; layout = Layout::Bgrx; break;
         default: eligible = false; return false;
         }
-        if (!frames_.Observe(data, size, pitch, rowBytes, rows, same, layout)) {
+        if (!frames_.Observe(data, size, pitch, rowBytes, rows, same, layout, pending)) {
             cadence_.Reset();
             frames_.Reset();
             return false;

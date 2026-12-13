@@ -127,49 +127,49 @@ ID3D11ShaderResourceView* CmaaPipeline::Draw(ID3D11DeviceContext* c,ID3D11Shader
 
 HRESULT Pipeline::Configure(ID3D11Device* d,ID3D11VideoDevice* vd,ID3D11VideoProcessorEnumerator* e,
                             bool enabled,bool hdr,UINT w,UINT h,const RECT& r,UINT vendor,float nisSharpness,bool preserve) {
-    Reset();
-    if(!std::isfinite(nisSharpness) || nisSharpness<0 || nisSharpness>1) return E_INVALIDARG;
-    if(!Eligible(enabled,w,h,r)) return S_FALSE;
-    if(!d || !vd || !e) return E_POINTER;
-    hdr_=hdr;
-    width_=w; height_=h; destination_=r; scaledWidth_=r.right-r.left; scaledHeight_=r.bottom-r.top;
-    auto texture=[&](UINT tw,UINT th,DXGI_FORMAT format,UINT flags,ID3D11Texture2D** out) {
-        D3D11_TEXTURE2D_DESC desc{};desc.Width=tw;desc.Height=th;desc.Format=format;
-        desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;desc.BindFlags=flags;
-        return d->CreateTexture2D(&desc,nullptr,out);
-    };
-    HRESULT hr=texture(w,h,hdr?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,&input_);
-    if(FAILED(hr)) return hr;
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};ov.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
-    hr=vd->CreateVideoProcessorOutputView(input_.Get(),e,&ov,&inputOutput_);
+    if(!std::isfinite(nisSharpness) || nisSharpness<0 || nisSharpness>1) { Reset(); return E_INVALIDARG; }
+    if(!Eligible(enabled,w,h,r)) { Reset(); return S_FALSE; }
+    if(!d || !vd || !e) { Reset(); return E_POINTER; }
+
+    // Reuse only the active pipeline, never a second cached set. The working
+    // images and CMAA lists depend on the capture, not on the swap chain.
+    ComPtr<ID3D11Device> owner;
+    if(input_) input_->GetDevice(&owner);
+    preserve = preserve && !hdr;
+    if(!enabled_ || owner.Get()!=d || width_!=w || height_!=h ||
+       hdr_!=hdr || vendor_!=vendor || preserve_!=preserve) {
+        Reset();
+        width_=w; height_=h; hdr_=hdr; vendor_=vendor; preserve_=preserve;
+        const HRESULT hr=CreateSource(d);
+        if(FAILED(hr)) { Reset(); return hr; }
+    }
+    const HRESULT hr=ConfigureOutput(d,vd,e,r,nisSharpness);
+    if(FAILED(hr)) { Reset(); return hr; }
+    enabled_=true;
+    return S_OK;
+}
+
+static HRESULT CreateTexture(ID3D11Device* d,UINT tw,UINT th,DXGI_FORMAT format,UINT flags,ID3D11Texture2D** out) {
+    D3D11_TEXTURE2D_DESC desc{};desc.Width=tw;desc.Height=th;desc.Format=format;
+    desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;desc.BindFlags=flags;
+    return d->CreateTexture2D(&desc,nullptr,out);
+}
+
+HRESULT Pipeline::CreateSource(ID3D11Device* d) {
+    HRESULT hr=CreateTexture(d,width_,height_,hdr_?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,&input_);
     if(FAILED(hr)) return hr;
     hr=d->CreateShaderResourceView(input_.Get(),nullptr,&inputView_);if(FAILED(hr)) return hr;
-    hr=texture(scaledWidth_,scaledHeight_,DXGI_FORMAT_R16G16B16A16_FLOAT,
-        D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,&intermediate_);if(FAILED(hr))return hr;
-    hr=d->CreateShaderResourceView(intermediate_.Get(),nullptr,&intermediateView_);if(FAILED(hr))return hr;
-    hr=d->CreateUnorderedAccessView(intermediate_.Get(),nullptr,&intermediateUav_);if(FAILED(hr))return hr;
-    hr=d->CreatePixelShader(hdr?copyHdr:copyPixel,hdr?sizeof(copyHdr):sizeof(copyPixel),nullptr,&pixel_);if(FAILED(hr))return hr;
-    struct alignas(16) Constants { float placement[4]{}; } c;
-    c.placement[0]=float(r.left);c.placement[1]=float(r.top);
-    c.placement[2]=float(scaledWidth_);c.placement[3]=float(scaledHeight_);
-    auto buffer=[&](const void* data,UINT size,ID3D11Buffer** out) {
-        D3D11_BUFFER_DESC b{};b.ByteWidth=size;b.Usage=D3D11_USAGE_IMMUTABLE;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-        D3D11_SUBRESOURCE_DATA initial{data,0,0};return d->CreateBuffer(&b,&initial,out);
-    };
-    hr=buffer(&c,sizeof(c),&constants_);if(FAILED(hr)) return hr;
+    hr=d->CreatePixelShader(hdr_?copyHdr:copyPixel,hdr_?sizeof(copyHdr):sizeof(copyPixel),nullptr,&pixel_);if(FAILED(hr))return hr;
     D3D11_SAMPLER_DESC sam{};sam.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sam.AddressU=sam.AddressV=sam.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sam.MaxLOD=D3D11_FLOAT32_MAX;
     hr=d->CreateSamplerState(&sam,&sampler_);if(FAILED(hr)) return hr;
     D3D11_RASTERIZER_DESC raster{};raster.FillMode=D3D11_FILL_SOLID;raster.CullMode=D3D11_CULL_NONE;raster.DepthClipEnable=TRUE;
     hr=d->CreateRasterizerState(&raster,&rasterizer_);if(FAILED(hr)) return hr;
     {
-        const bool nvidia=vendor==0x10de;
-        const BYTE* code=hdr?(nvidia?nisPq128:nisPq256):(nvidia?nis128:nis256);
-        const size_t size=hdr?(nvidia?sizeof(nisPq128):sizeof(nisPq256)):(nvidia?sizeof(nis128):sizeof(nis256));
+        const bool nvidia=vendor_==0x10de;
+        const BYTE* code=hdr_?(nvidia?nisPq128:nisPq256):(nvidia?nis128:nis256);
+        const size_t size=hdr_?(nvidia?sizeof(nisPq128):sizeof(nisPq256)):(nvidia?sizeof(nis128):sizeof(nis256));
         hr=d->CreateComputeShader(code,size,nullptr,&compute_);if(FAILED(hr))return hr;
-        NISConfig config{};
-        if(!NVScalerUpdateConfig(config,nisSharpness,0,0,w,h,w,h,0,0,scaledWidth_,scaledHeight_,scaledWidth_,scaledHeight_,hdr?NISHDRMode::PQ:NISHDRMode::None)) return E_INVALIDARG;
-        hr=buffer(&config,sizeof(config),&nisConstants_);if(FAILED(hr)) return hr;
         for(int i=0;i<2;i++) {
             D3D11_TEXTURE2D_DESC desc{};desc.Width=2;desc.Height=64;desc.MipLevels=desc.ArraySize=desc.SampleDesc.Count=1;
             desc.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;desc.Usage=D3D11_USAGE_IMMUTABLE;
@@ -180,10 +180,40 @@ HRESULT Pipeline::Configure(ID3D11Device* d,ID3D11VideoDevice* vd,ID3D11VideoPro
     }
     // HDR stays in PQ: no linear-light AA textures, lists, or transfer passes.
     // Keep the saved SDR correction preference, but do not apply it in HDR.
-    hr=hdr ? d->CreateVertexShader(transferVertex,sizeof(transferVertex),nullptr,&hdrVertex_)
-           : cmaa_.Configure(d,w,h,preserve);
-    if(FAILED(hr))return hr;
-    enabled_=true;return S_OK;
+    return hdr_ ? d->CreateVertexShader(transferVertex,sizeof(transferVertex),nullptr,&hdrVertex_)
+           : cmaa_.Configure(d,width_,height_,preserve_);
+}
+
+HRESULT Pipeline::ConfigureOutput(ID3D11Device* d,ID3D11VideoDevice* vd,ID3D11VideoProcessorEnumerator* e,
+                                  const RECT& r,float nisSharpness) {
+    // A resize can replace the video processor enumerator even at identical dimensions.
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};ov.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;
+    HRESULT hr=vd->CreateVideoProcessorOutputView(input_.Get(),e,&ov,inputOutput_.ReleaseAndGetAddressOf());
+    if(FAILED(hr)) return hr;
+    const UINT dw=r.right-r.left, dh=r.bottom-r.top;
+    if(dw!=scaledWidth_ || dh!=scaledHeight_) {
+        intermediateUav_.Reset();
+        intermediateView_.Reset();
+        intermediate_.Reset();
+        scaledWidth_=dw; scaledHeight_=dh;
+        hr=CreateTexture(d,scaledWidth_,scaledHeight_,DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS,&intermediate_);if(FAILED(hr))return hr;
+        hr=d->CreateShaderResourceView(intermediate_.Get(),nullptr,&intermediateView_);if(FAILED(hr))return hr;
+        hr=d->CreateUnorderedAccessView(intermediate_.Get(),nullptr,&intermediateUav_);if(FAILED(hr))return hr;
+    }
+    destination_=r;
+    struct alignas(16) Constants { float placement[4]{}; } c;
+    c.placement[0]=float(r.left);c.placement[1]=float(r.top);
+    c.placement[2]=float(scaledWidth_);c.placement[3]=float(scaledHeight_);
+    auto buffer=[&](const void* data,UINT size,ID3D11Buffer** out) {
+        D3D11_BUFFER_DESC b{};b.ByteWidth=size;b.Usage=D3D11_USAGE_IMMUTABLE;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA initial{data,0,0};return d->CreateBuffer(&b,&initial,out);
+    };
+    hr=buffer(&c,sizeof(c),constants_.ReleaseAndGetAddressOf());if(FAILED(hr)) return hr;
+    NISConfig config{};
+    if(!NVScalerUpdateConfig(config,nisSharpness,0,0,width_,height_,width_,height_,0,0,
+        scaledWidth_,scaledHeight_,scaledWidth_,scaledHeight_,hdr_?NISHDRMode::PQ:NISHDRMode::None)) return E_INVALIDARG;
+    return buffer(&config,sizeof(config),nisConstants_.ReleaseAndGetAddressOf());
 }
 
 HRESULT Pipeline::Draw(ID3D11DeviceContext* c,ID3D11VideoContext* vc,ID3D11VideoProcessor* vp,

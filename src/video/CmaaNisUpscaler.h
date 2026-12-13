@@ -44,6 +44,8 @@ class Pipeline {
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
     bool enabled_ = false;
     bool hdr_ = false;
+    bool preserve_ = false;
+    UINT vendor_ = 0;
     CmaaPipeline cmaa_;
     UINT width_ = 0, height_ = 0, scaledWidth_ = 0, scaledHeight_ = 0;
     RECT destination_{};
@@ -58,6 +60,9 @@ class Pipeline {
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11RasterizerState> rasterizer_;
     UINT nisBlockHeight_ = 24, nisBlockWidth_ = 32;
+    HRESULT CreateSource(ID3D11Device*);
+    HRESULT ConfigureOutput(ID3D11Device*, ID3D11VideoDevice*, ID3D11VideoProcessorEnumerator*,
+                            const RECT&, float sharpness);
 public:
     void Reset();
     bool Enabled() const { return enabled_; }

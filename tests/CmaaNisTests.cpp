@@ -118,6 +118,9 @@ static double Percentile(std::vector<double> v,double p){std::sort(v.begin(),v.e
 namespace llcv::upscaling {
 // Inspect the exact embedded NIS stage without changing production state/layout.
 struct PipelineTestAccess {
+    static auto Input(const Pipeline& p) { return p.input_; }
+    static auto Intermediate(const Pipeline& p) { return p.intermediate_; }
+    static auto CmaaList(const Pipeline& p) { return p.cmaa_.indirect_; }
     static bool HasCmaaResources(Pipeline& p) {
         return p.cmaa_.linearView_ || p.cmaa_.encodedView_ || p.cmaa_.indirect_ || p.cmaa_.compute_[0];
     }
@@ -513,13 +516,31 @@ static void Regression() {
     Microsoft::WRL::ComPtr<ID3D11Device> sameDevice=r.device;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> sameUpload=r.nv12Textures[0];
     Microsoft::WRL::ComPtr<IDXGISwapChain1> sameChain=r.swapChain;
-    for(const SIZE size:{SIZE{640,360},SIZE{320,180},SIZE{160,90},SIZE{960,540},SIZE{480,270}}) {
+    using Access=llcv::upscaling::PipelineTestAccess;
+    Check(r.configureVideoOutput(w,h),"prepare resize reference");
+    for(const SIZE size:{SIZE{640,360},SIZE{640,360},SIZE{320,180},SIZE{160,90},SIZE{960,540},SIZE{480,270}}) {
+        const auto input=Access::Input(r.cmaaNisPipeline);
+        const auto list=Access::CmaaList(r.cmaaNisPipeline);
+        const auto intermediate=Access::Intermediate(r.cmaaNisPipeline);
+        const bool sameSize=r.outputWidth==UINT(size.cx)&&r.outputHeight==UINT(size.cy);
         Require(SetWindowPos(hwnd,nullptr,0,0,size.cx,size.cy,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE),"resize comparison window");
         Check(r.resizeOutput(hwnd),"resize active upscaler");
         Require(r.cmaaNisPipeline.Enabled()==Eligible(true,w,h,{0,0,size.cx,size.cy}),"resize enters/bypasses supported scale");
+        if(!r.cmaaNisPipeline.Enabled()){
+            Require(!Access::Input(r.cmaaNisPipeline)&&!Access::Intermediate(r.cmaaNisPipeline)&&
+                !Access::CmaaList(r.cmaaNisPipeline),"bypass releases working storage");
+        }else if(input){
+            Require(input.Get()==Access::Input(r.cmaaNisPipeline).Get() && list.Get()==Access::CmaaList(r.cmaaNisPipeline).Get(),
+                "same source keeps input and CMAA working storage across processor changes");
+            Require((intermediate.Get()==Access::Intermediate(r.cmaaNisPipeline).Get())==sameSize,
+                "resize replaces only mismatched NIS output storage");
+        }
         Require(r.device==sameDevice.Get() && r.nv12Textures[0]==sameUpload.Get() && r.swapChain==sameChain.Get(),"resize preserves capture upload/device/swapchain");
         Render(r,pattern,w);const auto resized=Read(r);
         Render(r,pattern,w);Require(Difference(Read(r),resized)<=1,"resized output remains stable");
+        r.cmaaNisPipeline.Reset();
+        Check(r.configureVideoOutput(w,h),"fresh resize reference");
+        Render(r,pattern,w);Require(Difference(Read(r),resized)<=1,"reuse matches a fresh pipeline");
     }
     r.reset();DestroyWindow(hwnd);
     // Odd output and an offset viewport must never leave stale borders.
