@@ -304,6 +304,31 @@ static int CheckPlaybackGpuHardware() {
 }
 
 int main(int argc, char** argv){
+    // A skipped submission still needs an exact reference. Simulate recycling
+    // the driver's memory immediately when its last sample reference drops.
+    struct Sample final : IUnknown {
+        unsigned releases = 0;
+        uint8_t pixel = 42;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void**) override { return E_NOINTERFACE; }
+        ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+        ULONG STDMETHODCALLTYPE Release() override { pixel=0; ++releases; return 0; }
+    };
+    for(bool submitted:{false,true}){
+        Sample s;
+        uint8_t saved=0;
+        {
+            CaptureReference ref;
+            ref.copy={&saved,&s.pixel,1,1,1};
+            ref.TakeSample(&s);
+            if(s.releases || saved)return 1;
+            if(submitted){
+                ref.Finish();
+                ref.Finish();
+                if(s.releases!=1 || saved!=42)return 1;
+            }
+        }
+        if(s.releases!=1 || saved!=42)return 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--playback-gpu") == 0) return CheckPlaybackGpuHardware();
     std::vector<llcv::video_gpu::Adapter> adapters{{L"intel", L"Integrated", {}}, {L"rtx", L"Discrete", {}}};
     if (llcv::video_gpu::Find(adapters, L"rtx") != &adapters[1] ||

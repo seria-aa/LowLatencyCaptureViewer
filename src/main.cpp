@@ -228,11 +228,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.4-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.5-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.4-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.5-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.4";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.5";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -5373,7 +5373,7 @@ struct DirectD3D11Renderer {
     }
 
     void ObserveVfgCadence(const BYTE* data,size_t size,size_t pitch,int64_t arrival,uint64_t sequence,
-                           VideoPixelFormat sourceFormat,bool decoded) {
+                           VideoPixelFormat sourceFormat,bool decoded,llcv::video::FrameReferenceCopy* pending=nullptr) {
         using namespace llcv::rife_test;
         using namespace llcv::video;
         const auto revision=intentChanges.load(std::memory_order_acquire);
@@ -5397,7 +5397,7 @@ struct DirectD3D11Renderer {
         bool same = false;
         if (!interpolationPresenter.Observe(eligible, observe, revision, outputConfigurationGeneration,
                 data, size, pitch, captureWidth, captureHeight, sourceFormat, captureFps,
-                arrival, sequence, same)) return;
+                arrival, sequence, same, pending)) return;
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
         if (afterDiagnosticCadence)
             afterDiagnosticCadence(same, sequence, arrival, interpolationPresenter.plan.SourceFps(), unsigned(interpolationPresenter.plan.slot));
@@ -5503,7 +5503,8 @@ struct DirectD3D11Renderer {
 
     HRESULT presentUploaded([[maybe_unused]] int64_t arrivalUs=0,ID3D11VideoProcessorInputView* generatedInput=nullptr
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-                            ,bool autoNativeMidpoint=false,bool deferFirstAdmission=false
+                            ,bool autoNativeMidpoint=false,bool deferFirstAdmission=false,
+                            llcv::rife_test::CaptureReference* reference=nullptr
 #endif
                             ) {
 #ifdef LLCV_RIFE_TEST
@@ -5632,7 +5633,7 @@ struct DirectD3D11Renderer {
                     generatedInput=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,
                         enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,
                         interpolationPresenter.plan.SourceFps(),arrivalUs,2,
-                        llcv::video::VfgAutoMidpointSlotUs(captureFps,interpolationPresenter.plan.SourceFps()));
+                        llcv::video::VfgAutoMidpointSlotUs(captureFps,interpolationPresenter.plan.SourceFps()),false,reference);
                     break;
                 case Slot::Original:
                     break;
@@ -5684,7 +5685,11 @@ struct DirectD3D11Renderer {
                 fpsBadgeSourceFps=sourceFps;
                 const int64_t slotUs=nativeAutoPaced?llcv::video::VfgAutoMidpointSlotUs(captureFps,sourceFps):0;
                 const bool fullVfgWait=llcv::presentation::UseFullVfgResultSlot(autoNative60,mode,allowTearing,exclusiveActive);
-                auto* view=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,sourceFps,arrivalUs,0,slotUs,fullVfgWait);
+                auto* view=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,sourceFps,arrivalUs,0,slotUs,fullVfgWait
+#ifdef LLCV_RIFE_OPTIONAL
+                    ,reference
+#endif
+                );
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
                 if(measureVfg)rifeHalf.RecordVfgPacingDecision(arrivalUs);
 #endif
@@ -5784,6 +5789,7 @@ struct DirectD3D11Renderer {
         }
 #endif
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+        if(reference)reference->Finish();
         if ((deferFirstAdmission && !auto60SecondSlot) ||
             (autoNativeMidpoint && ProtectAuto60OriginalSlot())) {
             const auto ready = WaitForAuto60Admission(arrivalUs, autoNativeMidpoint);
@@ -7384,6 +7390,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 continue;
             }
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+            llcv::rife_test::CaptureReference reference;
             if(compressedVideo)renderer.ObserveVfgCadence(nullptr,0,0,arrivalUs,contentSequence,configuredFormat,true);
 #endif
             if (compressedVideo) {
@@ -7448,7 +7455,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
 #endif
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
                     renderer.ObserveVfgCadence(sampleData,static_cast<size_t>((std::max)(0L, videoSample->GetActualDataLength())),
-                        stride,arrivalUs,contentSequence,configuredFormat,false);
+                        stride,arrivalUs,contentSequence,configuredFormat,false,&reference.copy);
 #endif
                     if (!contentMeasuredInCallback && SampleDiagnosticContent())
                         observe(sampleData, static_cast<size_t>((std::max)(0L, videoSample->GetActualDataLength())), stride);
@@ -7473,7 +7480,11 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                     hr = E_POINTER;
                 }
             }
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+            reference.TakeSample(videoSample);
+#else
             videoSample->Release();
+#endif
             const bool hasDecodedFrame = decodedBuffer != nullptr;
             SafeRelease(decodedBuffer);
             if (FAILED(hr)) {
@@ -7489,9 +7500,13 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
             if (compressedVideo && !hasDecodedFrame) continue;
             hr = renderer.presentUploaded(arrivalUs
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-                ,nullptr,false,deferFirstAdmission
+                ,nullptr,false,deferFirstAdmission,&reference
 #endif
             );
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+            // An early presentation failure can rebuild the matcher immediately.
+            reference.Finish();
+#endif
             if (hr == DXGI_STATUS_OCCLUDED) {
                 continue;
             }
@@ -11498,6 +11513,30 @@ static LRESULT CALLBACK VideoHostSubclassProc(
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+// UI thread only. Promote only our active borderless fullscreen viewer; Windows
+// still decides if the swap chain qualifies for independent flip.
+static constexpr UINT WM_REFRESH_FULLSCREEN_ORDER = WM_APP + 98;
+static bool g_ownsFullscreenTopmost = false;
+
+static void UpdateFullscreenOrder(HWND hwnd, bool release = false) {
+    if (!g_ownsFullscreenTopmost && (release || !g_fullscreen || g_settings.audioOnly)) return;
+    // Key off the user's request, never a transient busy/late status.
+    bool interpolating = false;
+#ifdef LLCV_RIFE_TEST
+    interpolating = llcv::rife_test::requested.load(std::memory_order_acquire);
+#endif
+    const bool promote = !release && llcv::presentation::PreferIndependentFlip(
+        g_settings.presentationMode, g_fullscreen.load(),
+        g_presentationActive.load() && GetForegroundWindow() == hwnd,
+        IsIconic(hwnd) != FALSE, !IsWindowEnabled(hwnd) || !IsWindowVisible(hwnd), interpolating);
+    if (promote == g_ownsFullscreenTopmost) return;
+    // Don't undo an external always-on-top choice when leaving fullscreen.
+    if (promote && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)) return;
+    if (SetWindowPos(hwnd, promote ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER))
+        g_ownsFullscreenTopmost = promote;
+}
+
 static void ToggleFullscreen(HWND hwnd, bool automaticStartup = false,
                              bool updateOutput = true, bool exclusiveReleased = false) {
     if (g_settings.audioOnly) return;
@@ -11529,9 +11568,11 @@ static void ToggleFullscreen(HWND hwnd, bool automaticStartup = false,
                      SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
         BeginFullscreenCursorTracking(hwnd);
         g_autoFullscreen = automaticStartup;
+        UpdateFullscreenOrder(hwnd);
     } else {
         EndFullscreenCursorTracking(hwnd);
         g_fullscreen.store(false, std::memory_order_release);
+        UpdateFullscreenOrder(hwnd, true);
         SetWindowLongPtrW(hwnd, GWL_STYLE, g_prevStyle);
         SetWindowPlacement(hwnd, &g_prevPlacement);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
@@ -11633,6 +11674,7 @@ static void RestoreOneToOneWindow(HWND hwnd, bool exclusiveReleased = false) {
         if (fullscreen) {
             EndFullscreenCursorTracking(hwnd);
             g_fullscreen.store(false,std::memory_order_release);
+            UpdateFullscreenOrder(hwnd, true);
             g_fullscreenSourceSize.store(false,std::memory_order_release);
             g_autoFullscreen=false;
             SetWindowLongPtrW(hwnd,GWL_STYLE,windowedStyle);
@@ -12507,6 +12549,7 @@ static bool HandleViewerShortcut(HWND hwnd, WPARAM key, LPARAM flags, unsigned m
         if (!(flags & (LPARAM{1} << 30))) {
             const bool enabled = !llcv::rife_test::requested.load();
             llcv::rife_test::Request(enabled);
+            UpdateFullscreenOrder(hwnd);
             ShowTransientHud(enabled ? TransientHudContent::RifePending : TransientHudContent::RifeOff);
 #ifdef LLCV_INTERPOLATION_RELEASE
             g_settings.vfgPlaybackEnabled = enabled;
@@ -12576,6 +12619,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return TRUE;
 
     case WM_CREATE:
+        g_ownsFullscreenTopmost = false;
         g_presentationActive.store(false, std::memory_order_release);
         g_presentationMinimized.store(false, std::memory_order_release);
         g_presentationBlocked.store(false, std::memory_order_release);
@@ -12626,6 +12670,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_SIZE:
         if (g_presentationMinimized.exchange(wParam == SIZE_MINIMIZED,
                 std::memory_order_acq_rel) != (wParam == SIZE_MINIMIZED)) {
+            UpdateFullscreenOrder(hwnd, wParam == SIZE_MINIMIZED);
             NotifyPresentationChange();
             if (wParam != SIZE_MINIMIZED) NotifyVsrOutputResumed();
         }
@@ -12792,9 +12837,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         if (g_presentationActive.exchange(LOWORD(wParam) != WA_INACTIVE,
                 std::memory_order_acq_rel) != (LOWORD(wParam) != WA_INACTIVE))
             NotifyPresentationChange();
+        if (LOWORD(wParam) == WA_INACTIVE) UpdateFullscreenOrder(hwnd, true);
+        else if (g_fullscreen) PostMessageW(hwnd, WM_REFRESH_FULLSCREEN_ORDER, 0, 0);
+        break;
+
+    case WM_ENABLE:
+        UpdateFullscreenOrder(hwnd, !wParam);
+        break;
+
+    case WM_REFRESH_FULLSCREEN_ORDER:
+        // Recheck after activation settles, including rapid Alt+Tab or F11 exit.
+        UpdateFullscreenOrder(hwnd);
+        return 0;
+
+    case WM_SHOWWINDOW:
+        if (!wParam) UpdateFullscreenOrder(hwnd, true);
         break;
 
     case WM_ACTIVATEAPP:
+        if (!wParam) UpdateFullscreenOrder(hwnd, true);
         UpdateBackgroundAudioMute(wParam != FALSE);
         return 0;
 

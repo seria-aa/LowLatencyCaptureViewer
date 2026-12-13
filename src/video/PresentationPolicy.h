@@ -10,6 +10,11 @@ namespace llcv::presentation {
 using Mode = settings::PresentationMode;
 
 constexpr bool IsExclusive(Mode mode) { return mode == Mode::ExclusiveFullscreen; }
+constexpr bool PreferIndependentFlip(Mode mode, bool fullscreen, bool foreground,
+                                     bool minimized, bool blocked, bool interpolating) {
+    // Forcing topmost can cost interpolation headroom, especially on 30 -> 60 transitions.
+    return mode == Mode::AllowTearing && fullscreen && foreground && !minimized && !blocked && !interpolating;
+}
 constexpr bool UsesVSync(Mode mode) { return mode == Mode::VSync || mode == Mode::Compatibility; }
 constexpr bool IsCompatibility(Mode mode) { return mode == Mode::Compatibility; }
 constexpr bool UsesPresentationReadiness(Mode mode) { return mode == Mode::VSync; }

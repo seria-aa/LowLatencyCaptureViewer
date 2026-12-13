@@ -11,6 +11,7 @@
 #include <string_view>
 #include "video/RifeHistoryPolicy.h"
 #include "video/InterpolationTimingPolicy.h"
+#include "video/Vfg120Cadence.h"
 #include "video/VfgGpuProbe.h"
 #ifdef LLCV_INTERPOLATION_RELEASE
 #include "video/VfgRuntimeInstall.h"
@@ -260,6 +261,27 @@ inline bool vfgTryCapturePacing=false;
 enum class VfgInputTrial { Default, Fixed, Reuse };
 inline VfgInputTrial vfgInputTrial=VfgInputTrial::Default;
 #endif
+// A stack-scoped transfer; submitted work never retains CPU sample pointers.
+// Early returns (including a skipped pair) still advance the exact reference.
+struct CaptureReference {
+    video::FrameReferenceCopy copy;
+private:
+    IUnknown* sample = nullptr;
+public:
+    CaptureReference() = default;
+    CaptureReference(const CaptureReference&) = delete;
+    CaptureReference& operator=(const CaptureReference&) = delete;
+    // Consume the caller's existing reference, without an extra AddRef.
+    void TakeSample(IUnknown* input) noexcept {
+        if (copy.dst) sample = input;
+        else input->Release();
+    }
+    void Finish() noexcept {
+        copy.Commit();
+        if (sample) { sample->Release(); sample = nullptr; }
+    }
+    ~CaptureReference() { Finish(); }
+};
 class Half {
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -291,14 +313,15 @@ public:
     ID3D11VideoProcessorInputView* Submit(ID3D11Device*,ID3D11DeviceContext*,
         ID3D11VideoDevice*,ID3D11VideoContext*,ID3D11VideoProcessor*,
         ID3D11VideoProcessorEnumerator*,ID3D11Texture2D*,int width,int height,int fps,int64_t arrivalUs,
-        unsigned vfg120Multiplier = 0, int64_t vfgAutoSlotUs = 0, bool fullVfgWait = false);
+        unsigned vfg120Multiplier = 0, int64_t vfgAutoSlotUs = 0, bool fullVfgWait = false,
+        CaptureReference* reference = nullptr);
 #ifdef LLCV_RIFE_OPTIONAL
     void DiscardAutoPair();
     void WaitAutoOriginal(int64_t target);
     ID3D11VideoProcessorInputView* TakeVfgSecondThird(ID3D11VideoProcessorEnumerator*);
 #endif
     void ScheduleOriginalSlot(int fps,int64_t arrival);
-    void WaitOriginalSlot(int fps);
+    void WaitOriginalSlot(int fps, bool precise = false);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
     void BeginVfgPacingSample(int64_t arrival,int width,int height,int fps) noexcept;
     void RecordVfgPacingDecision(int64_t arrival);

@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -56,29 +57,34 @@ std::filesystem::path VfgDirectory(){
 #endif
     return RuntimeFolder().parent_path()/L"vfg";
 }
-void PrepareOptionalRuntime(Scale scale,int width){
-    auto root=RuntimeFolder();
-    auto require=[](bool ok,const wchar_t* detail){
-        if(!ok){fallbackDetail.store(detail);throw std::runtime_error("Frame interpolation component unavailable (see Tab)");}
-    };
-    if(!IsVfg(scale)){
-    for(const auto* f:{L"cudart64_12.dll",L"nvinfer_10.dll",L"LLCV_RifeGridSample.dll",L"LLCV_RifeTrajectory.dll",L"LLCV_RifeLiveTransfer.dll"})
-        require(std::filesystem::is_regular_file(root/f),f);
-    require(std::filesystem::is_regular_file(root/L"models"/L"fhd"/ScaleFile(scale,width)),ScaleFile(scale,width));
+void RequireComponent(bool ok,const wchar_t* detail){
+    if(!ok){
+        fallbackDetail.store(detail);
+        throw std::runtime_error("Frame interpolation component unavailable (see Tab)");
     }
-    auto runtimeDirectory=root;
-    if(IsVfg(scale)){
-        const auto vfg=VfgDirectory();
-        for(const auto* f:{L"NVVideoEffects.dll",L"nvVFXVideoFrameGeneration.dll",L"NVCVImage.dll",L"nvngxruntime.dll"})
-            require(std::filesystem::is_regular_file(vfg/f),f);
-        if(std::filesystem::is_regular_file(vfg/L"cudart64_12.dll"))runtimeDirectory=vfg;
-    }
+}
+void LoadCudaModules(const std::filesystem::path& runtimeDirectory){
     // Keep these two modules loaded for the lifetime of the delay-import IAT.
+    static std::mutex moduleMutex;
+    std::lock_guard lock(moduleMutex);
     static HMODULE driver=nullptr,cudart=nullptr;
     if(!driver)driver=LoadLibraryExW(L"nvcuda.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    require(driver!=nullptr,L"NVIDIA driver");
+    RequireComponent(driver!=nullptr,L"NVIDIA driver");
     if(!cudart)cudart=LoadLibraryExW((runtimeDirectory/L"cudart64_12.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-    require(cudart!=nullptr,L"cudart64_12.dll");
+    RequireComponent(cudart!=nullptr,L"cudart64_12.dll");
+}
+void PrepareOptionalRuntime(Scale scale,int width){
+    const auto root=RuntimeFolder();
+    for(const auto* f:{L"cudart64_12.dll",L"nvinfer_10.dll",L"LLCV_RifeGridSample.dll",L"LLCV_RifeTrajectory.dll",L"LLCV_RifeLiveTransfer.dll"})
+        RequireComponent(std::filesystem::is_regular_file(root/f),f);
+    RequireComponent(std::filesystem::is_regular_file(root/L"models"/L"fhd"/ScaleFile(scale,width)),ScaleFile(scale,width));
+    LoadCudaModules(root);
+}
+std::filesystem::path CheckedVfgDirectory(){
+    const auto vfg=VfgDirectory();
+    for(const auto* f:{L"NVVideoEffects.dll",L"nvVFXVideoFrameGeneration.dll",L"NVCVImage.dll",L"nvngxruntime.dll"})
+        RequireComponent(std::filesystem::is_regular_file(vfg/f),f);
+    return vfg;
 }
 #endif
 }
@@ -297,30 +303,48 @@ struct Half::Impl {
         cudaResourceDesc surface{};surface.resType=cudaResourceTypeArray;surface.res.array.array=image.array;Cu(cudaCreateSurfaceObject(&image.surface,&surface),"RIFE surface");
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view{};view.ViewDimension=D3D11_VPOV_DIMENSION_TEXTURE2D;Hr(vd->CreateVideoProcessorOutputView(image.texture.Get(),nativeEnum.Get(),&view,&image.output),"RIFE native output");
     }
-    void Initialize(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* videoDevice,ID3D11VideoContext* videoContext,int width,int height,int fps,Scale initialScale) {
-        Check(SupportsInput(initialScale,width,height),"Unsupported interpolation input size");W=UINT(width);H=UINT(height);
-        Hr(d->QueryInterface(IID_PPV_ARGS(&device)),"RIFE D3D11.4 device");Hr(c->QueryInterface(IID_PPV_ARGS(&context)),"RIFE D3D11.4 context");vd=videoDevice;vc=videoContext;Hr(vc.As(&vc1),"RIFE video context1");
-        Ptr<IDXGIDevice> dxgi;Ptr<IDXGIAdapter> adapter;Hr(device.As(&dxgi),"RIFE DXGI device");Hr(dxgi->GetAdapter(&adapter),"RIFE adapter");DXGI_ADAPTER_DESC identity{};Hr(adapter->GetDesc(&identity),"RIFE adapter identity");Check(identity.VendorId==0x10de,"RIFE test needs NVIDIA GPU");
-        Check(cuInit(0)==CUDA_SUCCESS,"RIFE CUDA init");int count=0,selected=-1;Cu(cudaGetDeviceCount(&count),"CUDA count");for(int i=0;i<count;++i){cudaDeviceProp prop{};Cu(cudaGetDeviceProperties(&prop,i),"CUDA identity");if(!memcmp(prop.luid,&identity.AdapterLuid,8))selected=i;}Check(selected>=0,"RIFE graphics/CUDA mismatch");Cu(cudaSetDevice(selected),"RIFE CUDA device");Check(cuCtxGetCurrent(&cudaContext)==CUDA_SUCCESS&&cudaContext,"RIFE CUDA context");
+    // No immediate-context commands here. The VFG loader owns these resources
+    // until the render thread observes completion through vfgLoading.get().
+    int InitializeCudaResources(LUID luid,Scale initialScale) {
+        int count=0,selected=-1;
+        Cu(cudaGetDeviceCount(&count),"CUDA count");
+        for(int i=0;i<count;++i){
+            cudaDeviceProp prop{};
+            Cu(cudaGetDeviceProperties(&prop,i),"CUDA identity");
+            if(!memcmp(prop.luid,&luid,sizeof(luid)))selected=i;
+        }
+        Check(selected>=0,"RIFE graphics/CUDA mismatch");
+        Cu(cudaSetDevice(selected),"RIFE CUDA device");
+        Check(cuCtxGetCurrent(&cudaContext)==CUDA_SUCCESS&&cudaContext,"RIFE CUDA context");
         Cu(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"Interpolation stream");
         if(!IsVfg(initialScale)){Cu(cudaMalloc(&input,size_t(W)*H*7*4),"RIFE input");Cu(cudaMalloc(&output,size_t(W)*H*3*4),"RIFE output");}
         Cu(cudaEventCreate(&gpuBegin),"RIFE timing begin");Cu(cudaEventCreate(&gpuEnd),"RIFE timing end");
+        for(int i=0;i<3;++i)ImageInit(images[i]);
+        Hr(device->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&fence)),"RIFE fence");HANDLE handle=nullptr;Hr(fence->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&handle),"RIFE fence handle");cudaExternalSemaphoreHandleDesc sem{};sem.type=cudaExternalSemaphoreHandleTypeD3D11Fence;sem.handle.win32.handle=handle;const auto imported=cudaImportExternalSemaphore(&semaphore,&sem);CloseHandle(handle);Cu(imported,"RIFE fence import");
+        complete=CreateEventW(nullptr,FALSE,FALSE,nullptr);timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);Check(complete&&timer,"RIFE timer/event");
+        return selected;
+    }
+    void Initialize(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* videoDevice,ID3D11VideoContext* videoContext,int width,int height,int fps,Scale initialScale,
+                    [[maybe_unused]] const std::filesystem::path& vfgDirectory={}) {
+        Check(SupportsInput(initialScale,width,height),"Unsupported interpolation input size");W=UINT(width);H=UINT(height);
+        Hr(d->QueryInterface(IID_PPV_ARGS(&device)),"RIFE D3D11.4 device");Hr(c->QueryInterface(IID_PPV_ARGS(&context)),"RIFE D3D11.4 context");vd=videoDevice;vc=videoContext;Hr(vc.As(&vc1),"RIFE video context1");
+        Ptr<IDXGIDevice> dxgi;Ptr<IDXGIAdapter> adapter;Hr(device.As(&dxgi),"RIFE DXGI device");Hr(dxgi->GetAdapter(&adapter),"RIFE adapter");DXGI_ADAPTER_DESC identity{};Hr(adapter->GetDesc(&identity),"RIFE adapter identity");Check(identity.VendorId==0x10de,"RIFE test needs NVIDIA GPU");
+        // Keep DXGI and video-context state on the render thread.
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};content.InputFrameFormat=D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;content.InputFrameRate={UINT(fps),1};content.OutputFrameRate=content.InputFrameRate;content.InputWidth=content.OutputWidth=W;content.InputHeight=content.OutputHeight=H;content.Usage=D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         Hr(vd->CreateVideoProcessorEnumerator(&content,&nativeEnum),"RIFE native enumerator");Hr(vd->CreateVideoProcessor(nativeEnum.Get(),0,&native),"RIFE native processor");
         RECT rect{0,0,LONG(W),LONG(H)};vc->VideoProcessorSetStreamAutoProcessingMode(native.Get(),0,FALSE);vc->VideoProcessorSetStreamFrameFormat(native.Get(),0,D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);vc->VideoProcessorSetStreamSourceRect(native.Get(),0,TRUE,&rect);vc->VideoProcessorSetStreamDestRect(native.Get(),0,TRUE,&rect);vc->VideoProcessorSetOutputTargetRect(native.Get(),TRUE,&rect);
         vc1->VideoProcessorSetOutputColorSpace1(native.Get(),DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-        for(int i=0;i<3;++i)ImageInit(images[i]);
-        Hr(device->CreateFence(0,D3D11_FENCE_FLAG_SHARED,IID_PPV_ARGS(&fence)),"RIFE fence");HANDLE handle=nullptr;Hr(fence->CreateSharedHandle(nullptr,GENERIC_ALL,nullptr,&handle),"RIFE fence handle");cudaExternalSemaphoreHandleDesc sem{};sem.type=cudaExternalSemaphoreHandleTypeD3D11Fence;sem.handle.win32.handle=handle;const auto imported=cudaImportExternalSemaphore(&semaphore,&sem);CloseHandle(handle);Cu(imported,"RIFE fence import");
-        complete=CreateEventW(nullptr,FALSE,FALSE,nullptr);timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);Check(complete&&timer,"RIFE timer/event");
-        auto root=RuntimeFolder();
 #ifdef LLCV_RIFE_OPTIONAL
         if(IsVfg(initialScale)){
+            Check(!(d->GetCreationFlags()&D3D11_CREATE_DEVICE_SINGLETHREADED),"VFG requires a multithreaded device");
             vfg=std::make_unique<VfgLive>();
-            const auto directory=VfgDirectory();
-            vfgLoading=std::async(std::launch::async,[this,directory,selected,initialScale]{
-                CudaContextScope current(cudaContext);
-                Check(bool(current),"VFG loader context activation");
+            vfgLoading=std::async(std::launch::async,[this,directory=vfgDirectory,luid=identity.AdapterLuid,initialScale]{
                 const auto begin=Now();
+                LoadCudaModules(std::filesystem::is_regular_file(directory/L"cudart64_12.dll") ? directory : RuntimeFolder());
+                Check(cuInit(0)==CUDA_SUCCESS,"VFG CUDA initialization");
+                CudaContextScope caller;
+                Check(bool(caller),"VFG loader context");
+                const auto selected=InitializeCudaResources(luid,initialScale);
                 vfg->Init(directory,selected,W,H,initialScale==Scale::VfgMedium,stream);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
                 if(vfgInputTrial!=VfgInputTrial::Default)
@@ -332,6 +356,11 @@ struct Half::Impl {
             scale=initialScale;activeScale.store(scale);return;
         }
 #endif
+        Check(cuInit(0)==CUDA_SUCCESS,"RIFE CUDA initialization");
+        CudaContextScope caller;
+        Check(bool(caller),"RIFE caller context");
+        InitializeCudaResources(identity.AdapterLuid,initialScale);
+        auto root=RuntimeFolder();
         auto load=[&](const wchar_t* name){auto value=LoadLibraryExW((root/name).c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);Check(value!=nullptr,"RIFE runtime file missing");return value;};
         trtDll=load(L"nvinfer_10.dll");using Factory=void*(*)(void*,int32_t)noexcept;runtime.reset(static_cast<nvinfer1::IRuntime*>(Bind<Factory>(trtDll,"createInferRuntime_INTERNAL")(&logger,NV_TENSORRT_VERSION)));Check(bool(runtime),"RIFE runtime version");
         warpDll=load(L"LLCV_RifeGridSample.dll");warpRegistered=Bind<bool(*)()>(warpDll,"RegisterRifeGridSample")();Check(warpRegistered,"RIFE warp registration");
@@ -361,7 +390,7 @@ struct Half::Impl {
         trace.init(stream);
 #endif
     }
-    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,[[maybe_unused]] unsigned vfg120Multiplier, int64_t vfgAutoSlotUs, bool fullVfgWait) {
+    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,[[maybe_unused]] unsigned vfg120Multiplier, int64_t vfgAutoSlotUs, bool fullVfgWait, CaptureReference* reference) {
         bool paced120=false;
 #ifdef LLCV_RIFE_OPTIONAL
         vfgSecondTicket=0;
@@ -474,6 +503,7 @@ struct Half::Impl {
         if(protect){Cu(pathStep(path,input,output,pairPreviousArrival,arrival,resetPath,stream),"RIFE trajectory correction");resetPath=false;}
 #endif
         Cu(unpack(output,images[2].surface,W,H,stream),"RIFE output unpack");}Cu(cudaEventRecord(gpuEnd,stream),"RIFE timing finish");timingPending=true;cudaExternalSemaphoreSignalParams signal{};signal.params.fence.value=ticket;Cu(cudaSignalExternalSemaphoresAsync(&semaphore,&signal,1,stream),"RIFE output signal");
+        if(reference)reference->Finish();
         // Quality comparison explicitly trades responsiveness for seeing the
         // selected model. It still has one job and a bounded, cancellable wait.
         const auto deadline=autoPaced?VfgResultDeadlineUs(arrival,vfgAutoSlotUs,fullVfgWait):CompletionDeadlineUs(arrival,Now(),fps,quality);
@@ -543,8 +573,10 @@ struct Half::Impl {
     }
     ~Impl(){
 #ifdef LLCV_RIFE_OPTIONAL
-        if(vfgLoading.valid())vfgLoading.wait(); // Loader owns the effect and borrows this stream.
+        if(vfgLoading.valid())vfgLoading.wait();
 #endif
+        // A failed module load must not trigger a CUDA delay import during cleanup.
+        if(!cudaContext)return;
         CudaContextScope current(cudaContext);
         if(stream)cudaStreamSynchronize(stream);
 #ifdef LLCV_RIFE_OPTIONAL
@@ -677,7 +709,7 @@ struct Half::VulkanFast {
         }
         return state==SharedFenceState::Ready;
     }
-    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,int64_t autoSlotUs){
+    ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,int64_t autoSlotUs,CaptureReference* reference){
         ++inputAttempts;
         const auto fenceValue=[&]{return fence->GetCompletedValue();};
         if(ticket&&!FenceReady(CheckPreviousVulkanJob(ticket,[&]{return backend->Free();},fenceValue))){
@@ -738,6 +770,7 @@ struct Half::VulkanFast {
         const auto kind=CanGeneratePair(step.pairReady,admitted,deadline)
             ?rife_vulkan::JobKind::Generate:rife_vulkan::JobKind::HistoryOnly;
         backend->Enqueue(available,ticket,arrival,rgbCopy&&mirror&&flipY,kind,deadline);
+        if(reference)reference->Finish();
         if(!step.pairReady){history=true;++seeds;Record(arrival,submitted,submitted,0,4,ticket);status=Status::Pending;return nullptr;}
         history=true;++pairs;
         const auto miss=[&](int64_t decided){
@@ -977,7 +1010,7 @@ void Half::Invalidate(){
     flyHighFailed_=false;
 #endif
 failed_=false;}
-ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* vd,ID3D11VideoContext* vc,ID3D11VideoProcessor* processor,ID3D11VideoProcessorEnumerator* owner,ID3D11Texture2D* source,int width,int height,int fps,int64_t arrival,unsigned vfg120Multiplier,int64_t vfgAutoSlotUs,bool fullVfgWait){
+ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext* c,ID3D11VideoDevice* vd,ID3D11VideoContext* vc,ID3D11VideoProcessor* processor,ID3D11VideoProcessorEnumerator* owner,ID3D11Texture2D* source,int width,int height,int fps,int64_t arrival,unsigned vfg120Multiplier,int64_t vfgAutoSlotUs,bool fullVfgWait,CaptureReference* reference){
 #ifdef LLCV_FLYHIGH_TEST
     if(IsFlyHigh()){
         impl_.reset();failed_=false;
@@ -1007,7 +1040,7 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
                 vulkanFast_=std::make_unique<VulkanFast>();vulkanFast_->Initialize(d,c,vd,vc,width,height,fps);
             }
             if(!vulkanFast_->PollBackend()){status=Status::Pending;return nullptr;}
-            return vulkanFast_->Submit(source,processor,owner,fps,arrival,vfgAutoSlotUs);
+            return vulkanFast_->Submit(source,processor,owner,fps,arrival,vfgAutoSlotUs,reference);
         }catch(const std::exception& e){
 #ifdef LLCV_RIFE_OPTIONAL
             fallbackDetail.store(L"Vulkan runtime error");
@@ -1060,24 +1093,31 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
 #endif
             }
         }
-        if(!impl_||impl_->scale!=selected){
-            fallbackDetail.store(L"");PrepareOptionalRuntime(selected,width);
-        }
 #endif
-        // A live owner already initialized the driver. Still preserve the caller's context per submission.
-        if(!impl_)Check(cuInit(0)==CUDA_SUCCESS,"RIFE CUDA initialization");
-        CudaContextScope caller;Check(bool(caller),"RIFE caller context");
         if(impl_&&(impl_->W!=UINT(width)||impl_->H!=UINT(height)))impl_.reset();
 #ifdef LLCV_RIFE_OPTIONAL
         if(impl_&&impl_->scale!=selected&&(IsVfg(impl_->scale)||IsVfg(selected)))impl_.reset();
+        if(!impl_||impl_->scale!=selected){
+            fallbackDetail.store(L"");
+            if(!IsVfg(selected))PrepareOptionalRuntime(selected,width);
+        }
 #endif
         if(!impl_){
+#ifdef LLCV_RIFE_OPTIONAL
+            // Keep missing-component errors synchronous and latch them before
+            // touching the graphics device. Driver loading itself is asynchronous.
+            const auto directory=IsVfg(selected)?CheckedVfgDirectory():std::filesystem::path{};
+#endif
             impl_=std::make_unique<Impl>();
 #if defined(LLCV_INTERPOLATION_RELEASE) && defined(LLCV_RIFE_OPTIONAL)
             impl_->vfgLoadIntent=attemptIntent;
             impl_->vfgLoadUnverified=initializingWithoutVerifiedRuntime;
 #endif
-            impl_->Initialize(d,c,vd,vc,width,height,fps,selected);
+            impl_->Initialize(d,c,vd,vc,width,height,fps,selected
+#ifdef LLCV_RIFE_OPTIONAL
+                ,directory
+#endif
+            );
             return nullptr;
         }
         CudaContextScope current(impl_->cudaContext);Check(bool(current),"RIFE context activation");
@@ -1086,7 +1126,7 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
             if(impl_->Idle())impl_->LoadModel(selected);
             return nullptr;
         }
-        return impl_->Submit(source,processor,owner,fps,arrival,vfg120Multiplier,vfgAutoSlotUs,fullVfgWait);
+        return impl_->Submit(source,processor,owner,fps,arrival,vfg120Multiplier,vfgAutoSlotUs,fullVfgWait,reference);
     }catch(const std::exception& e){
 #ifdef LLCV_RIFE_OPTIONAL
         if(!*fallbackDetail.load()){
@@ -1121,7 +1161,7 @@ void Half::WaitAutoOriginal(int64_t target){
 #endif
     if(!impl_ || !impl_->vfg || target<=Now())return;
     impl_->originalAt=target;
-    WaitOriginalSlot(120);
+    WaitOriginalSlot(120,true);
 }
 ID3D11VideoProcessorInputView* Half::TakeVfgSecondThird(ID3D11VideoProcessorEnumerator* owner){
     if(!impl_||!impl_->vfgSecondTicket)return nullptr;
@@ -1180,7 +1220,7 @@ void Half::RecordPresent(int64_t arrival,bool interpolated,int64_t begin,int64_t
     else {row.originalPresentBegin=begin;row.originalPresentEnd=end;}
 }
 #endif
-void Half::WaitOriginalSlot(int fps){
+void Half::WaitOriginalSlot(int fps,bool precise){
 #ifdef LLCV_FLYHIGH_TEST
     if(flyHigh_){flyHigh_->WaitOriginalSlot(fps);return;}
 #endif
@@ -1188,11 +1228,25 @@ void Half::WaitOriginalSlot(int fps){
     if(vulkanFast_){vulkanFast_->WaitOriginalSlot(fps);return;}
 #endif
     if(!impl_||fps<=0||!requested.load())return;
+#ifdef LLCV_RIFE_OPTIONAL
+    if(impl_->vfgLoading.valid())return;
+#endif
     // Original-frame scaling/OSD has already been queued. Let it run while
     // waiting for its display slot, instead of adding it after a full delay.
     impl_->context->Flush();const auto remaining=impl_->originalAt-Now();
     if(remaining<=0)return;
-    LARGE_INTEGER due{};due.QuadPart=-LONGLONG(remaining*10);
-    if(SetWaitableTimer(impl_->timer,&due,0,nullptr,nullptr,FALSE))WaitForSingleObject(impl_->timer,DWORD((remaining+999)/1000+10));
+    // Automatic VFG only: compensate for timer wake-up jitter, without
+    // moving the original's target or extending the midpoint deadline.
+    constexpr int64_t tailUs=350;
+    const auto coarse=remaining-(precise?tailUs:0);
+    if(coarse>0){
+        LARGE_INTEGER due{};due.QuadPart=-LONGLONG(coarse*10);
+        if(!SetWaitableTimer(impl_->timer,&due,0,nullptr,nullptr,FALSE))return;
+        if(WaitForSingleObject(impl_->timer,DWORD((remaining+999)/1000+10))!=WAIT_OBJECT_0)return;
+    }
+    if(precise){
+        const auto until=(std::min)(impl_->originalAt,Now()+tailUs);
+        while(Now()<until&&requested.load(std::memory_order_relaxed))YieldProcessor();
+    }
 }
 }

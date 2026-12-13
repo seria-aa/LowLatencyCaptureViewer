@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.4.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.5.md) · [English](README.en.md)
 
 <br>
 
@@ -17,13 +17,13 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.5.4 업데이트
+## 2.5.5 업데이트
 
-**NVIDIA VFG:** 저지연 출력(Tearing)에서 FPS 자동 인식으로 60→120fps 보간을 할 때 중간 프레임이 빠지는 현상을 줄였습니다.
+NVIDIA VFG를 준비하는 동안에도 원본 영상이 계속 재생됩니다. 프레임 보간을 끄고 저지연 모드에서 전체화면(F11)을 사용하면 PC 환경에 따라 표시 지연이 줄어듭니다.
 
-원본 프레임을 제출하는 타이밍은 그대로입니다. RIFE, 수동 FPS, VSync, 독점 전체화면은 달라지지 않았습니다.
+FPS 자동 인식에서 화면 일부만 움직일 때의 처리 부담을 줄였습니다. CMAA2 → NIS 사용 중 창 크기를 바꿀 때도 더 빠르게 반응합니다.
 
-[2.5.4 변경 내역](docs/release-notes-v2.5.4.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.5 변경 내역](docs/release-notes-v2.5.5.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 
