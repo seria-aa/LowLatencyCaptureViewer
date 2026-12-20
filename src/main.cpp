@@ -231,11 +231,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.6-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.7-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.6-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.7-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.6";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.7";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -460,6 +460,7 @@ static std::atomic<int64_t> g_videoAppLatencyUs{-1};
 static std::atomic<int> g_videoConfiguredFps{0};
 static std::atomic<llcv::presentation_ui::PlaybackOutput> g_videoOutputState{};
 static std::atomic<bool> g_directVideoActive{false};
+static std::atomic<bool> g_videoInputMissing{false};
 static std::atomic<HRESULT> g_captureFailureHr{S_OK};
 enum class CaptureStartFailure { Other, Audio, Combined };
 static std::atomic<CaptureStartFailure> g_captureStartFailure{CaptureStartFailure::Other};
@@ -6443,8 +6444,9 @@ static bool AudioOnlyCaptureLoop() {
 // Input arrival is independent of successful presentation (e.g. an occluded window).
 static bool StartupInputWaitExpired(
     bool receivedAnyFrame, std::chrono::steady_clock::time_point now,
-    std::chrono::steady_clock::time_point deadline) {
-    return !receivedAnyFrame && now >= deadline;
+    std::chrono::steady_clock::time_point deadline, bool restoringInput = false) {
+    // A session that already played may simply be waiting for the console to wake.
+    return !restoringInput && !receivedAnyFrame && now >= deadline;
 }
 
 static HRESULT ValidateCaptureLayout(const wchar_t* stage, const AM_MEDIA_TYPE* media,
@@ -6477,7 +6479,8 @@ struct AutoFpsCaptureRetry {
 static bool CanReconnectHdmiCapture() {
     if (!g_running.load(std::memory_order_acquire) || g_presentationClosing.load(std::memory_order_acquire)) return false;
 #ifdef LLCV_RECORDING
-    if (llcv::recording::recorder.Busy()) return false;
+    // Saving can finish before the UI timer posts the final WM_CLOSE.
+    if (llcv::recording::recorder.Busy() || llcv::recording::ControlsClosing()) return false;
 #endif
     return true;
 }
@@ -6508,18 +6511,30 @@ static bool RequestHdmiCaptureRate(AutoFpsCaptureRetry& retry,
 // the DirectShow graph. Only accepting the video-only prompt opts out of audio.
 struct CapturePlaybackSession {
     llcv::capture::CaptureStartup startup;
+    llcv::capture::VideoInputRecovery recovery;
     bool videoOnlyAccepted = false;
     template<class Connect> HRESULT ConnectAudio(Connect&& connect) const {
         return videoOnlyAccepted ? S_FALSE : connect();
     }
-    ~CapturePlaybackSession() { g_screenshots.Stop(); }
+    ~CapturePlaybackSession() {
+        g_videoInputMissing.store(false);
+#ifdef LLCV_RECORDING
+        // A close or failed reopen may precede the first successful Present.
+        {
+            const std::lock_guard lock(g_hdmiRecordingGate);
+            g_hdmiReconnecting = false;
+        }
+#endif
+        g_screenshots.Stop();
+    }
 };
 
 static bool CaptureRenderOnce(CapturePlaybackSession& playback,
                                  const std::wstring& videoId, const std::wstring& audioId,
                                  bool internalOnly, llcv::capture::CaptureOpen& opening,
                                  HWND host, bool smokeVideoOverride, VideoPixelFormat wantedFormat,
-                                 AutoFpsCaptureRetry* retry, DirectD3D11Renderer* retained=nullptr) {
+                                 AutoFpsCaptureRetry* retry, DirectD3D11Renderer* retained=nullptr,
+                                 bool restoringInput=false) {
     g_contentSample.store(0, std::memory_order_relaxed);
     auto preset = CurrentCapturePreset();
     g_hdrFailureDetail.store(nullptr, std::memory_order_release);
@@ -6661,7 +6676,7 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
         };
         hr=negotiateCapture();
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-        if (g_rifeCaptureOverride.load(std::memory_order_acquire) && (!retry || !retry->adaptive) &&
+        if (!restoringInput && g_rifeCaptureOverride.load(std::memory_order_acquire) && (!retry || !retry->adaptive) &&
             (FAILED(hr) || !llcv::interpolation::RifeCaptureRateSupported(configuredFps))) {
             fwprintf(stderr,L"[rife-vulkan] FHD input unavailable (0x%08X, %d fps); retrying saved capture settings.\n",
                      static_cast<unsigned>(hr),configuredFps);
@@ -6923,7 +6938,7 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
                 if (g_vfgCadencePattern) telemetry={}; // Keep the injected picture visible to diagnostics.
 #endif
                 hdmiObserver=std::make_unique<llcv::capture::HdmiAutoInputObserver>(
-                    sampleFormat,retry->rejectedRate,telemetry);
+                    sampleFormat,retry->rejectedRate,telemetry,restoringInput);
                 latest.SetHdmiAutoObserver(hdmiObserver.get());
             } catch (const std::bad_alloc&) {
                 fwprintf(stderr,L"[hdmi-auto] could not allocate a probe; keeping the connected capture rate\n");
@@ -7035,9 +7050,9 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
                                                          : L"start combined video and audio capture graph";
         // A driver can deliver its first PCM packet inside Run.
         const auto pcmStart = GetTickCount64();
+        opening.internalAudio = !audioCapture;
         hr = control->Run();
         if (FAILED(hr)) {
-            opening.internalAudio = !audioCapture;
             if (!playback.videoOnlyAccepted)
                 g_captureStartFailure.store(CaptureStartFailure::Combined);
             if (opening.internalAudio || !opening.audioId.empty()) opening.DriverFailure(hr);
@@ -7154,6 +7169,7 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
         DeferredVideoDiagnostics deferredDiagnostics;
         bool frameReady = false;
         bool observedReadyInput = false;
+        bool waitingForInput = g_videoInputMissing.load();
         std::chrono::steady_clock::time_point admissionPendingSince{};
         const auto firstFrameStart = std::chrono::steady_clock::now();
         const auto firstFrameDeadline = firstFrameStart + std::chrono::seconds(10);
@@ -7262,7 +7278,7 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
             }
             if (!observedReadyInput &&
                 StartupInputWaitExpired(receivedAnyFrame, std::chrono::steady_clock::now(),
-                                        firstFrameDeadline)) {
+                                        firstFrameDeadline, restoringInput)) {
                 fwprintf(
                     stderr,
                     L"[video] no valid %s input within 10 seconds; rejected samples=%llu expected bytes=%lu.\n",
@@ -7272,6 +7288,35 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
                 if (retry && retry->adaptive) retry->requested=true;
                 initialized = false;
                 break;
+            }
+            // No pixel comparison: even a completely still game publishes
+            // valid samples. Never reopen for a delayed Present or VSync wait.
+            if (receivedAnyFrame && !frameReady && !smokeVideoOverride && !g_unattendedStart.load() &&
+                resources.events.LastWaitReason() == llcv::capture::CaptureGraphEvents::WaitReason::Timeout) {
+                using Recovery = llcv::capture::VideoInputRecovery;
+                const auto nowUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                const auto missing = latest.MissingForUs(nowUs);
+                if (!waitingForInput && missing >= Recovery::WarnUs) {
+                    waitingForInput = true;
+                    g_videoInputMissing.store(true);
+                    fwprintf(stderr, L"[video] waiting for input: gap=%lld ms, rejected samples=%llu\n",
+                             missing/1000, static_cast<unsigned long long>(latest.RejectedSamples()));
+                } else if (missing >= Recovery::ReopenUs) {
+#ifdef LLCV_RECORDING
+                    const std::lock_guard lock(g_hdmiRecordingGate);
+#endif
+                    if (playback.recovery.Request(latest.MissingForUs(nowUs), opening,
+                            playback.videoOnlyAccepted, CanReconnectHdmiCapture() &&
+                            !g_captureAudioRejected.load() && SUCCEEDED(renderer.deviceRemovedReason()))) {
+#ifdef LLCV_RECORDING
+                        g_hdmiReconnecting = true;
+#endif
+                        g_directVideoActive.store(false);
+                        fwprintf(stderr,L"[video] input missing for %lld ms; reopening same device once\n",missing/1000);
+                        break;
+                    }
+                }
             }
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
             std::chrono::steady_clock::time_point diagnosticAdmissionStart{};
@@ -7334,6 +7379,11 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
             }
             if (!videoSample) {
                 continue;
+            }
+            if (waitingForInput) {
+                waitingForInput = false;
+                g_videoInputMissing.store(false);
+                fwprintf(stderr, L"[video] capture input resumed\n");
             }
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
             if (DirectD3D11Renderer::afterDiagnosticAdmission) {
@@ -7574,7 +7624,7 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
             if (!presentedAnyFrame) {
                 presentedAnyFrame = true;
 #ifdef LLCV_RECORDING
-                if (retry && retry->adaptive) {
+                {
                     const std::lock_guard lock(g_hdmiRecordingGate);
                     g_hdmiReconnecting=false;
                 }
@@ -7586,14 +7636,14 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
             }
         }
         g_videoPcmStartedMs.store(0, std::memory_order_release);
-        const bool reconnect=retry && retry->nextRate;
+        const bool reconnect=(retry && retry->nextRate) || playback.recovery.Pending();
         const auto closeStart=reconnect?GetTickCount64():0;
         deferredDiagnostics.End(!reconnect);
         powerRequest.Reset();
         const auto stopStart=reconnect?GetTickCount64():0;
         const auto stopResult=control->Stop();
         graphStoppedForReconnect=reconnect && stopResult==S_OK;
-        if (reconnect) fwprintf(stderr,L"[hdmi-auto] before graph stop=%llu ms · graph Stop=%llu ms (0x%08X)\n",
+        if (retry && retry->nextRate) fwprintf(stderr,L"[hdmi-auto] before graph stop=%llu ms · graph Stop=%llu ms (0x%08X)\n",
             stopStart-closeStart,GetTickCount64()-stopStart,static_cast<unsigned>(stopResult));
     } while (false);
 
@@ -7662,8 +7712,19 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
     return playback.startup.Run(g_settings.captureDeviceId, g_settings.captureAudioDeviceId,
         [&](const std::wstring& video, const std::wstring& audio, bool internalOnly,
             llcv::capture::CaptureOpen& opening) {
-            return CaptureRenderOnce(playback, video, audio, internalOnly, opening,
-                                     host, smokeVideoOverride, wantedFormat, retry, retained);
+            const bool started = CaptureRenderOnce(playback, video, audio, internalOnly, opening,
+                                                   host, smokeVideoOverride, wantedFormat, retry, retained);
+            if (!playback.recovery.TakeRequest() || !started || !CanReconnectHdmiCapture())
+                return started;
+            // The old graph and callbacks have been released. Do not run
+            // automatic device selection or HDMI mode fallback on a failed reopen.
+            g_videoConfiguredFps.store(0, std::memory_order_release);
+            llcv::capture::CaptureOpen restored;
+            const bool ok = CaptureRenderOnce(playback, opening.videoId, opening.audioId,
+                opening.internalAudio, restored, host, smokeVideoOverride, wantedFormat,
+                retry, retained, true);
+            if (!ok && retry) retry->requested = false;
+            return ok;
         }, [&] {
             // Leave mode rejection to HDMI rate negotiation. Never replay a
             // user's response to a prompt or restart after the first packet.
@@ -12687,6 +12748,35 @@ static bool HandleViewerShortcut(HWND hwnd, WPARAM key, LPARAM flags, unsigned m
     return true;
 }
 
+// The normal HUD needs a new frame to draw. Keep this notice on the
+// windowed video host so it also disappears when the host is destroyed.
+static void UpdateVideoInputNotice(HWND host) {
+    if (!host) return;
+    constexpr int noticeId = 1;
+    auto notice = GetDlgItem(host, noticeId);
+    if (!g_videoInputMissing.load() || !IsWindowVisible(host)) {
+        if (notice) DestroyWindow(notice);
+        return;
+    }
+    if (!notice) {
+        std::wstring message = IsEnglishUi() ? L"Waiting for video signal…" : L"영상 신호 대기 중…";
+        if (const auto binding = g_settings.shortcuts[static_cast<size_t>(keys::Action::Settings)]) {
+            message += IsEnglishUi() ? L"    Settings: " : L"    설정: ";
+            message += keys::Label(binding);
+        }
+        notice = CreateWindowExW(WS_EX_TRANSPARENT, L"STATIC", message.c_str(),
+            WS_CHILD | WS_VISIBLE | SS_CENTER | SS_CENTERIMAGE, 0, 0, 0, 0,
+            host, reinterpret_cast<HMENU>(static_cast<INT_PTR>(noticeId)), GetModuleHandleW(nullptr), nullptr);
+        if (notice) SendMessageW(notice, WM_SETFONT,
+            reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), FALSE);
+    }
+    RECT area{};
+    if (notice && GetClientRect(host, &area)) {
+        const int width = (std::min)(area.right, 340L);
+        SetWindowPos(notice, HWND_TOP, (area.right-width)/2, 12, width, 32, SWP_NOACTIVATE);
+    }
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_POWERBROADCAST:
@@ -12857,6 +12947,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (wParam == 1) {
+            if (!g_settings.audioOnly) UpdateVideoInputNotice(g_videoHost);
             // This timer is UI-owned. Never rebuild a playing/recording graph
             // just because a source stopped delivering audio packets.
             static bool audioMissing = false;

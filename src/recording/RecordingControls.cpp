@@ -4,12 +4,13 @@
 #include "ui/SettingsFonts.h"
 #include <commctrl.h>
 #include <shellapi.h>
+#include <atomic>
 #include <filesystem>
 #include <new>
 
 namespace llcv::recording {
 namespace {
-bool controlsClosing=false;
+std::atomic<bool> controlsClosing{false};
 constexpr int kIndicatorId=2090;
 constexpr wchar_t kIndicatorClass[]=L"LLCVRecordingIndicator";
 struct Indicator {

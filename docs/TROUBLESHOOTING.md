@@ -74,10 +74,14 @@ in the capture-card utility.
 
 ## Playback stops or input disappears
 
+If valid video samples stop arriving during playback, the windowed viewer
+shows a waiting notice after two seconds. After five seconds, the app tries
+to reopen the same devices once per playback session if it can identify them.
+It does not reconnect while recording or treat repeated frames as signal loss.
+
 If the capture device reports a disconnect or input-path error, playback stops
 and the app shows restart guidance before returning to settings. Reconnect the
 device, close other capture applications if needed, then select **Start** again.
-The app does not repeatedly rescan devices or automatically restart capture.
 
 If the source explicitly completes all capture streams, playback ends normally,
 sleep-prevention requests are released, and settings reopen. This is distinct

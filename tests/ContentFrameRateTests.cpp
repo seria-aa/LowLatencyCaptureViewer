@@ -803,6 +803,24 @@ void CheckHdmiReconnectionPolicy() {
     Require(!afterRejectedDowngrade.WantsPicture(5'600'000) &&
         replay(afterRejectedDowngrade,2,5'750'000)==60,"120 Hz rechecks lower cadence after a settled gap");
 
+    Probe reopened(60,0,true);
+    reopened.OnFrame(at(0),0);
+    reopened.OnFrame(at(0)+Probe::kResumeSettleUs-1,0);
+    Require(!reopened.RequestedRate(),"first packet of a rebuilt graph must not trigger an immediate switch");
+    reopened.OnFrame(at(0)+Probe::kResumeSettleUs,0);
+    Require(reopened.RequestedRate()==120,"a rebuilt 60 Hz graph preserves the previous signal loss");
+    Probe again(60,0,true);
+    again.OnFrame(at(0),0);
+    again.OnFrame(at(60),at(60));
+    Require(!again.RequestedRate(),"an isolated resumed packet cannot satisfy the settling window");
+    again.OnFrame(at(60)+Probe::kResumeSettleUs,at(60));
+    Require(again.RequestedRate()==120,"wait for a stable return after a second interruption");
+    Probe high(120,60,true);
+    Require(replay(high,1,at(0))==0 && high.DetectedRate()==120,
+        "native 120 stays original after a rebuild");
+    Probe low(120,60,true);
+    Require(replay(low,4,at(0))==60 && low.DetectedRate()==30,
+        "a fresh signal permits a new 30 fps lock after an earlier rejected downgrade");
     Probe lower(60);
     lower.OnFrame(1'000'000,0);
     lower.OnFrame(1'800'000,1'800'000);

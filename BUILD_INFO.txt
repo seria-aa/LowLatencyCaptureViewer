@@ -1,4 +1,8 @@
-LLCV v2.5.6 x64 (continued from the v0.14.2 rework)
+LLCV v2.5.7 x64 (continued from the v0.14.2 rework)
+
+v2.5.7 video input recovery
+- Show a waiting notice after two seconds without valid video and try to reopen the same devices once after five seconds, outside recording.
+- See tests/RELEASE_V2_5_7_AUDIT.md for verification.
 
 v2.5.6 stereo downmix and interpolation after still scenes
 - Stereo (automatic) folds known 5.1/7.1 PCM layouts to stereo for playback and recording. Shared 5.1 output remains opt-in.

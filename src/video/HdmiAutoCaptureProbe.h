@@ -13,9 +13,10 @@ public:
     static constexpr int64_t kResumeSettleUs = 220'000;
     static constexpr int64_t kStableCadenceUs = 1'200'000;
 
-    explicit HdmiAutoCaptureProbe(int connectedFps, int rejectedRate = 0)
+    explicit HdmiAutoCaptureProbe(int connectedFps, int rejectedRate = 0, bool afterSignalLoss = false)
         : rate_(VfgAutoCaptureRate(connectedFps)), announcedRate_(rate_),
-          rejectedRate_(rejectedRate), probing_(rate_==120 && rejectedRate_!=60) {}
+          rejectedRate_(rejectedRate), probing_(rate_==120 && rejectedRate_!=60),
+          afterSignalLoss_(afterSignalLoss) {}
 
     bool AnnounceRate(int fps) {
         const int rate=VfgAutoCaptureRate(fps);
@@ -32,7 +33,13 @@ public:
     }
 
     void OnFrame(int64_t arrival, int64_t signalResume) {
-        if (!firstArrival_) firstArrival_=arrival;
+        // Rebuilding a silent graph discards its last callback timestamp.
+        // Carry the known interruption across that boundary, but never infer
+        // a gap from a normal 120 -> 60 rate change or a fallback.
+        if (!firstArrival_) {
+            firstArrival_=arrival;
+            if (afterSignalLoss_) signalResume=arrival;
+        }
         lastArrival_=arrival;
         // A restored graph may repeat the rejected announcement at startup.
         // Unlock only on a new, settled return to the connected rate or a gap.
@@ -46,7 +53,7 @@ public:
         }
         if (signalResume && signalResume<=arrival && signalResume!=seenResume_) {
             seenResume_=signalResume;
-            if (signalResume-firstArrival_>=kInitialGraceUs) {
+            if (afterSignalLoss_ || signalResume-firstArrival_>=kInitialGraceUs) {
                 rejectedRate_=0;
                 watchingReturn_=false;
                 ResetObservation();
@@ -92,6 +99,7 @@ private:
     const int rate_;
     int announcedRate_,rejectedRate_;
     bool probing_,watchingReturn_=false;
+    const bool afterSignalLoss_;
     int candidate_=0,detected_=0,requestedRate_=0;
     int64_t firstArrival_=0,lastArrival_=0,seenResume_=0,pendingResume_=0,notBefore_=0,candidateSince_=0,returnSince_=0;
     Vfg120Cadence cadence_;

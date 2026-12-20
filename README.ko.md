@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.6.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.7.md) · [English](README.en.md)
 
 <br>
 
@@ -17,17 +17,11 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.5.6 업데이트
+## 2.5.7 업데이트
 
-기본 설정인 ‘스테레오 (자동)’에서는 5.1·7.1 PCM의 센터 채널 대사도 좌우 스피커로 들을 수 있습니다. 녹화에도 같은 소리가 들어갑니다. 스테레오 입력은 그대로 재생합니다.
+재생 중 캡처보드에서 영상이 들어오지 않으면 2초 뒤 창 모드에서 안내가 표시됩니다. 5초 이상 끊기면 같은 장치로 한 번만 다시 연결을 시도합니다. 녹화 중이거나 정지 화면이 계속 들어올 때는 재연결하지 않습니다.
 
-60Hz 캡처에서 FPS 자동 인식을 사용할 때, 정지 화면이 풀린 뒤 이전과 같은 30fps나 60fps로 돌아오면 보간이 더 빨리 시작됩니다.
-
-캡처 시작 중 일부 연결 오류가 발생하면 같은 장치로 한 번 더 시도합니다. 영상은 나오지만 오디오 데이터가 들어오지 않으면 화면에 안내가 표시됩니다.
-
-픽셀 포맷과 프레임을 모두 자동으로 설정하면 60fps까지는 더 높은 FPS를 지원하는 포맷을 우선 선택합니다.
-
-[2.5.6 변경 내역](docs/release-notes-v2.5.6.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.5.7 변경 내역](docs/release-notes-v2.5.7.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

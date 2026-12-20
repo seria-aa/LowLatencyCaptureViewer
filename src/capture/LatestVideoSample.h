@@ -37,6 +37,9 @@ public:
     LatestVideoSample& operator=(const LatestVideoSample&) = delete;
 
     void Push(IMediaSample* sample);
+    // Only queried on missing input. A queued sample means the consumer,
+    // not the source, may be behind. Startup has its own deadline.
+    int64_t MissingForUs(int64_t nowUs);
     IMediaSample* TakeLatest(int64_t& arrivalMicroseconds, uint64_t* sequence = nullptr);
     // Only after slow output reconfiguration: refresh without waiting/queueing.
     void RefreshAfterOutputReset(IMediaSample*& current, int64_t& arrivalMicroseconds,
