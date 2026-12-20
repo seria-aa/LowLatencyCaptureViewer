@@ -111,7 +111,7 @@ static void TestVfgRecoveryOsd() {
     };
     Require(observe(Status::Active) == Status::Active, "initial VFG ON notice appears");
     for (auto temporary : {VfgBlock::SyncRecovering, VfgBlock::AwaitingCadence,
-            VfgBlock::UnstableInput, VfgBlock::Native120}) {
+            VfgBlock::UnstableInput, VfgBlock::Native120, VfgBlock::Still}) {
         Require(!observe(Status::Unsupported, temporary) && !observe(Status::Active),
                 "temporary VFG playback neither reports unavailable nor announces recovery");
     }
@@ -130,10 +130,16 @@ static void TestVfgRecoveryOsd() {
     for (auto language : {UiLanguage::Korean, UiLanguage::English}) {
         g_settings.uiLanguage = language;
         const bool en = IsEnglishUi();
+        g_vfgPresentationBlock = VfgBlock::SyncRecovering;
         status = Status::Unsupported;
         const auto text = BuildRuntimeOsdText(1920, 1080);
         Require(text.find(en ? L"Original · VSync recovering" : L"원본 재생 · VSync 복구 중") != std::wstring::npos,
                 "Tab distinguishes temporary VSync recovery from an unsupported mode");
+        g_vfgPresentationBlock = VfgBlock::Still;
+        const auto paused = BuildRuntimeOsdText(1920, 1080);
+        Require(paused.find(en ? L"Still picture · original" : L"정지 화면 · 원본 재생") != std::wstring::npos &&
+                paused.find(StateLabel(true, Status::Unsupported, en)) == std::wstring::npos,
+                "still pictures are not unsupported interpolation modes");
         status = Status::Failed;
         const auto error = BuildRuntimeOsdText(1920, 1080);
         Require(error.find(StateLabel(true, Status::Failed, en)) != std::wstring::npos,

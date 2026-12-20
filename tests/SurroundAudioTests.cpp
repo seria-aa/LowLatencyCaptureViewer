@@ -48,7 +48,7 @@ static void FormatsAndMapping() {
             Check(capture_audio::Classify(media.type, true).supported == expected,
                 "only explicit 5.1/7.1 speaker masks are accepted");
             Check(capture_audio::Classify(media.type).supported == (channels <= 2),
-                "stereo default must not select multichannel");
+                "stereo fallback pin must not select multichannel");
             ++cases;
         }
     }
@@ -69,6 +69,16 @@ static void FormatsAndMapping() {
             for (size_t c = 0; c < 6; ++c) Check(output[c + 1] ==
                 (c == destination ? (channels == 8 && c >= 4 ? 7071 : 10000) : 0),
                 "each source channel reaches only its designated speaker");
+
+            auto stereo = result.format;
+            stereo.path = capture_audio::Path::DownmixToStereo;
+            int16_t left{}, right{};
+            capture_audio::ConvertFrame(bytes.data(), stereo, left, right);
+            const int level = sourceChannel < 2 ? 10000 : sourceChannel == 3 ? 0 :
+                              channels == 8 && sourceChannel >= 4 ? 5000 : 7070;
+            Check(left == (sourceChannel % 2 == 0 ? level : 0) &&
+                  right == (sourceChannel % 2 || sourceChannel == 2 ? level : 0),
+                  "stereo downmix uses the actual PCM stride for every speaker");
         }
         media.wave.Format.nSamplesPerSec = 44100;
         Check(!capture_audio::Classify(media.type, true).supported, "reject changed sample rate");
@@ -87,6 +97,11 @@ static void FormatsAndMapping() {
     capture_audio::ConvertSurroundFrame(reinterpret_cast<const BYTE*>(samples), fp.format, out);
     Check(out[0] == 16384 && out[1] == -16384 && out[2] == 0 && out[3] == 0 &&
           out[4] == INT16_MAX && out[5] == INT16_MIN, "float finite conversion/clamp");
+    auto stereoFloat = fp.format;
+    stereoFloat.path = capture_audio::Path::DownmixToStereo;
+    const float center[] = {0.f, 0.f, -0.5f, 1.f, NAN, INFINITY};
+    capture_audio::ConvertFrame(reinterpret_cast<const BYTE*>(center), stereoFloat, out[0], out[1]);
+    Check(out[0] == -11584 && out[1] == -11584, "negative float dialogue, no LFE or non-finite leakage");
     Media eight(8, 0x63f);
     const auto fmt = capture_audio::Classify(eight.type, true).format;
     const int16_t maximum[] = {1, 2, 3, 4, INT16_MAX, INT16_MIN, INT16_MAX, INT16_MIN};
@@ -374,6 +389,47 @@ static void StereoCallbackBoundaries() {
 }
 
 int main() {
+    for (WORD channels : {WORD{6}, WORD{8}}) {
+        Media media(channels, channels==6 ? 0x3f : 0x63f);
+        auto format = capture_audio::Classify(media.type,true).format;
+        format.path = capture_audio::Path::DownmixToStereo;
+        audio::PcmRing ring(16);
+        auto* cb = new capture::AudioSampleGrabberCallback(format,ring,{});
+        AudioSample sample;
+        sample.bytes = format.blockAlign;
+        sample.changed = &media;
+        for(int c=0;c<channels;++c) {
+            sample.samples.fill(0);
+            sample.samples[c]=30000;
+            int16_t out[2]{};
+            Check(cb->SampleCB(0,&sample)==S_OK && ring.Pop(out,1)==1 && !ring.AvailableFrames(),
+                  "each input frame is immediately available as one stereo frame");
+            if(c<2) Check(out[c]==30000 && !out[1-c],"unity gain for front speakers");
+            else if(c==2) Check(out[0]==out[1] && out[0]==21211,"dialogue reaches both ears at -3 dB");
+            else if(c==3) Check(!out[0]&&!out[1],"LFE not doubled");
+            else Check(out[c%2]>0&&!out[1-c%2],"side routing");
+        }
+        for(int v=-32768;v<=32767;++v) {
+            sample.samples={static_cast<int16_t>(v),static_cast<int16_t>(-1-v)};
+            int16_t out[2]{};
+            capture_audio::ConvertFrame(reinterpret_cast<const BYTE*>(sample.samples.data()),format,out[0],out[1]);
+            Check(out[0]==v && out[1]==-1-v,"all 16-bit front-only values survive unchanged");
+        }
+        sample.samples={24000,12000,0,0,24000,12000};
+        int16_t limited[2]{};
+        Check(cb->SampleCB(0,&sample)==S_OK && ring.Pop(limited,1)==1 &&
+              limited[0]==32767 && limited[1]==16384,"sum overload preserves stereo balance");
+        for(int16_t peak:{int16_t{32767},int16_t{-32768}}) {
+            sample.samples.fill(peak);
+            int16_t out[2]{};
+            Check(cb->SampleCB(0,&sample)==S_OK && ring.Pop(out,1)==1 &&
+                  out[0]==peak && out[1]==peak,"full-scale downmix has no overflow");
+        }
+        Media other(6,0x60f);
+        sample.changed=&other;
+        Check(cb->SampleCB(0,&sample)==VFW_E_TYPE_NOT_ACCEPTED,"downmix rejects changed channel layout");
+        cb->Release();
+    }
     StereoCallbackBoundaries();
     FormatsAndMapping(); RingAndResampler(); Gain(); CaptureCallback(); SessionAndConcurrency();
     std::puts("Surround audio tests passed (no capture or playback hardware used).");

@@ -1,4 +1,9 @@
-LLCV v2.5.5 x64 (continued from the v0.14.2 rework)
+LLCV v2.5.6 x64 (continued from the v0.14.2 rework)
+
+v2.5.6 stereo downmix and interpolation after still scenes
+- Stereo (automatic) folds known 5.1/7.1 PCM layouts to stereo for playback and recording. Shared 5.1 output remains opt-in.
+- Auto-detect FPS resumes interpolation sooner after a still scene at the same 30/60 fps on 60 Hz capture.
+- See tests/RELEASE_V2_5_6_AUDIT.md for verification.
 
 v2.5.5 fullscreen playback and interpolation
 - Low-latency F11 playback can use Independent Flip when interpolation is off.

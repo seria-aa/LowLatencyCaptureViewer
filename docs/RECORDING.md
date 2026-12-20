@@ -5,6 +5,7 @@
 [README](../README.en.md) · [Documentation](INDEX.md) · [한국어](RECORDING.ko.md)
 
 Records NV12/YUY2/MJPEG/RGB SDR video with 48 kHz, 16-bit stereo PCM input to MP4.
+**Stereo (automatic)** also records 6/8-channel PCM as stereo, including center dialogue.
 MJPEG input is decoded on the recording worker and saved with the selected H.264, HEVC or AV1 encoder.
 MJPEG recording adds decoding work and can increase CPU usage.
 Recordings use the same color interpretation as playback and screenshots. **Video → SDR color range**

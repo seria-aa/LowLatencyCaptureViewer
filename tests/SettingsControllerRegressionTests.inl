@@ -14,6 +14,7 @@ static void TestUnsupportedVideoModeStatus() {
     state.pixelFormatCombo = control(L"COMBOBOX", CBS_DROPDOWNLIST);
     state.frameRateCombo = control(L"COMBOBOX", CBS_DROPDOWNLIST);
     state.videoCapabilityStatus = control(L"STATIC", 0);
+    state.unlistedFpsStatus = control(L"STATIC", 0);
     state.startButton = control(L"BUTTON", BS_PUSHBUTTON);
     state.audioOnlyCheck = control(L"BUTTON", BS_AUTOCHECKBOX);
     for (const auto& preset : kVideoPresets)
@@ -30,6 +31,8 @@ static void TestUnsupportedVideoModeStatus() {
             }
             if (stage == 2) result.status = E_FAIL;
             if (stage == 3) result.formats = {{VideoPixelFormat::Nv12, 60}};
+            if (stage == 4) result.formats = {{VideoPixelFormat::Yuy2, 10}, {VideoPixelFormat::Mjpeg, 60}};
+            if (stage == 5) result.formats = {{VideoPixelFormat::Mjpeg, 60}};
             return result;
         }, [] {});
     const auto refresh = [&] {
@@ -62,6 +65,15 @@ static void TestUnsupportedVideoModeStatus() {
     stage = 3; refresh();
     Require(IsWindowEnabled(state.startButton) && IsWindowEnabled(state.pixelFormatCombo) &&
             IsWindowEnabled(state.frameRateCombo), "supported refresh restores controls");
+    for (int mode : {4, 5}) {
+        stage = mode; refresh();
+        wchar_t hint[128]{};
+        GetWindowTextW(state.unlistedFpsStatus, hint, 128);
+        Require(wcsstr(hint,L"MJPEG") && !!IsWindowEnabled(state.startButton)==(mode==4),
+                "slow or absent raw modes suggest MJPEG without implicitly enabling it");
+    }
+    stage = 3; refresh();
+    Require(!GetWindowTextLengthW(state.unlistedFpsStatus), "MJPEG suggestion clears on 60 fps device");
     state.videoModeCache.reset(); DestroyWindow(owner); g_settings = saved;
 }
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
@@ -171,6 +183,26 @@ static void TestAutoFpsRenderPairSelection() {
         Require(plan.SourceFps()==(pairs?60/repeats:0),"render path follows the detected original rate");
         if(pairs) Require(plan.slot==(repeats==1?Slot::Native:Slot::Original) &&
             plan.pairedOriginal==(repeats==2), "60 Hz auto pairs only a new frame, then presents the original");
+        // Both fixtures end on light. Hold it, then resume with dark.
+        for(int i=80;i<112+4*repeats;++i){
+            const int j=i-112;
+            const auto& frame=j<0 || (j/repeats)%2 ? light : dark;
+            llcv::video::FrameReferenceCopy copy;
+            renderer.ObserveVfgCadence(frame.data(),frame.size(),w,1'000'000+i*1'000'000LL/capture,
+                i+1,VideoPixelFormat::Nv12,false,&copy);
+            copy.Commit();
+            if(!pairs) Require(!renderer.interpolationPresenter.eligible && !plan.SourceFps(),
+                "manual, disabled and 120 Hz paths do not resume auto interpolation");
+            else if(i>=92 && j<0) Require(plan.slot==Slot::Still && !plan.SourceFps(),
+                "a stationary input has no interpolation work");
+            else if(j==repeats) Require(plan.slot==Slot::Prime && !plan.SourceFps() &&
+                plan.InputFps()==60/repeats,"prime without reporting a detected frame rate");
+            else if(j>repeats && j<2*repeats) Require(plan.slot==Slot::Original &&
+                !plan.SourceFps() && !plan.pairedOriginal,"keep the fresh endpoint without a wait");
+            else if(j==2*repeats) Require(plan.slot==(repeats==1?Slot::Native:Slot::Start) &&
+                plan.SourceFps()==60/repeats,
+                "both providers resume from a fresh pair");
+        }
     };
     for(const auto provider : {
         Scale::VfgMedium,
@@ -236,6 +268,15 @@ static void TestHdmiProbeWithoutRenderConsumption() {
     Require(native.DetectedRate()==120 && !native.RequestedRate(4'490'000) &&
             (overlaySample.load()>>48)==8 && overlayRate()==1200,
         "FPS telemetry keeps measuring native 120 after the initial probe ends");
+    for(int i=420;i<1140;++i){
+        // Pause, a 30 fps menu and 60 fps loading animation, then native 120.
+        const int repeat=i<660?0:i<840?4:i<1020?2:1;
+        if(repeat) std::memset(pixels,(i/repeat)%2?96:32,bytes);
+        const auto now=1'000'000+i*1'000'000LL/120;
+        native.Observe(*sample.Get(),bytes,now);
+        Require(native.DetectedRate()==120 && !native.RequestedRate(now),
+                "a still or slow scene cannot reopen an established 120 Hz connection");
+    }
     sample.Reset();
     allocator->Decommit();
 }
@@ -1163,8 +1204,10 @@ static void TestSettingsShortcutStatusRefresh() {
     state.audioCombo=child(L"COMBOBOX",CBS_DROPDOWNLIST);
     for(const auto* mode:{L"Shared",L"Exclusive",L"ASIO"}) SendMessageW(state.audioCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(mode));
     SendMessageW(state.audioCombo,CB_SETCURSEL,0,0);
-    state.surround51Check=child(L"BUTTON",BS_AUTOCHECKBOX);
-    SendMessageW(state.surround51Check,BM_SETCHECK,BST_CHECKED,0);
+    state.captureAudioFormatCombo=child(L"COMBOBOX",CBS_DROPDOWNLIST);
+    for(const auto* format:{L"Stereo",L"5.1"})
+        SendMessageW(state.captureAudioFormatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(format));
+    SendMessageW(state.captureAudioFormatCombo,CB_SETCURSEL,1,0);
     state.audioStatus=child(L"STATIC",SS_LEFT);
     state.guideVideoHint=child(L"STATIC",SS_LEFT);
     for(auto& key:state.guideKeys) key=child(L"BUTTON",BS_PUSHBUTTON);
@@ -1186,7 +1229,7 @@ static void TestSettingsShortcutStatusRefresh() {
         text().find(L"Ctrl+D")==std::wstring::npos,"reset updates both binding and 5.1 hint");
     for(int mode:{1,2,0}) {
         SendMessageW(state.audioCombo,CB_SETCURSEL,mode,0);
-        SendMessageW(state.surround51Check,BM_SETCHECK,BST_UNCHECKED,0);
+        SendMessageW(state.captureAudioFormatCombo,CB_SETCURSEL,0,0);
         SetWindowTextW(state.audioStatus,L"Exclusive result must survive");
         UpdateAudioClient3Status(&state);
         const auto previous=text();
@@ -1550,6 +1593,15 @@ static void TestSettingsAudioIdentityAndRefresh() {
     state.captureAudioDevices={{L"mic-B",L"Mic B"}};
     llcv::settings_ui::PopulateCaptureDevicePicker(state.captureDeviceCombo,state.captureDevices,L"capture-B",false,false);
     llcv::settings_ui::PopulateCaptureDevicePicker(state.captureAudioDeviceCombo,state.captureAudioDevices,L"mic-B",true,false);
+    state.activeTab=SettingsTab::VideoWindow;
+    state.captureAudioProbe.state=InternalCaptureAudioState::Available;
+    SendMessageW(state.captureAudioDeviceCombo,CB_SETCURSEL,0,0);
+    StartCaptureAudioProbe(&state,hwnd);
+    Require((GetWindowLongPtrW(state.captureAudioDeviceCombo,GWL_STYLE)&WS_VISIBLE) &&
+            !(GetWindowLongPtrW(state.captureAudioStatus,GWL_STYLE)&WS_VISIBLE) &&
+            SelectedCaptureAudioDeviceId(&state).empty() && !state.captureAudioProbeCache,
+            "automatic internal audio leaves manual picker available without a second device open");
+    SendMessageW(state.captureAudioDeviceCombo,CB_SETCURSEL,1,0);
     SettingsDeviceInventory changed;
     changed.videoInputs={{L"capture-A",L"Card A"},{L"capture-B",L"Card B"},{L"capture-new",L"New card"}};
     changed.audioInputs={{L"mic-new",L"New mic"},{L"mic-B",L"Mic B"}};

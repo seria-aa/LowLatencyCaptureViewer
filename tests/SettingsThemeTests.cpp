@@ -540,7 +540,7 @@ void CheckActualTabOrder() {
 #ifdef LLCV_DOLBY_CAPTURE
                 expected.push_back(c.surroundHelp);
 #endif
-                if (!exclusive) expected.push_back(c.surround51Check);
+                if (!exclusive) expected.push_back(c.captureAudioFormatCombo);
                 expected.insert(expected.end(), {c.driftCombo, c.driftHelp, c.pcmQueueCombo, c.pcmQueueHelp});
                 break;
             case SettingsTab::Window:
@@ -935,12 +935,12 @@ void CheckDisabledLabelPixels() {
             Check(IsWindowEnabled(c.surroundHelp), "capture audio help remains available in all output modes");
             for (auto item : {static_cast<WPARAM>(-1), static_cast<WPARAM>(0)}) {
                 const auto height = SendMessageW(c.audioOutputCombo, CB_GETITEMHEIGHT, item, 0);
-                Check(height > 0 && SendMessageW(c.surround51Check, CB_GETITEMHEIGHT, item, 0) == height,
+                Check(height > 0 && SendMessageW(c.captureAudioFormatCombo, CB_GETITEMHEIGHT, item, 0) == height,
                     "capture audio format matches standard combo face and option heights");
             }
 #endif
             Check(IsWindowEnabled(c.surround51Hint) == (mode == 0) &&
-                  IsWindowEnabled(c.surround51Check) == (mode == 0),
+                  IsWindowEnabled(c.captureAudioFormatCombo) == (mode == 0),
                 "ASIO/Exclusive/Shared transitions preserve actual surround availability");
             Check(GetWindowLongPtrW(c.surround51Hint, GWL_STYLE) & WS_VISIBLE,
                 "unavailable surround explanation stays visible");

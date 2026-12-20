@@ -13,7 +13,7 @@ use its assigned key instead.
 
 ## Capture audio selection
 
-Automatic selection first looks for a 48 kHz stereo PCM audio pin inside the
+Automatic selection first looks for a 48 kHz PCM audio pin inside the
 selected video capture filter. If a USB device exposes audio as a separate
 DirectShow input, the viewer tries to match it by name. Select the corresponding
 audio input manually when automatic matching is not correct.
@@ -31,8 +31,14 @@ clock, but may be useful for separate USB video and audio paths.
 
 ## Console LPCM 5.1 (since v1.2.10)
 
-Select **WASAPI Shared**, then enable **Console LPCM 5.1** in the Audio tab.
-It defaults off and has no effect in Exclusive or ASIO mode.
+**Stereo (automatic)** is the default. Stereo input passes through unchanged.
+If the device offers 6- or 8-channel PCM with a known layout, LLCV tries it first.
+It mixes center dialogue into both sides and surround into the corresponding side,
+excluding LFE. Recordings use the same stereo mix. If multichannel connection fails,
+LLCV retries with stereo. If the device only exposes two channels and dialogue is missing,
+set the console to stereo too.
+
+Choose **Console LPCM 5.1** for 5.1 speakers only. This requires WASAPI Shared.
 
 - Set the console to **5.1 LPCM**. Dolby/DTS bitstream decoding and virtual surround
   are not supported.

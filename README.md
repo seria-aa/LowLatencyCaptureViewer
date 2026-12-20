@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.5.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.6.md) · [English](README.en.md)
 
 <br>
 
@@ -17,13 +17,17 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.5.5 업데이트
+## 2.5.6 업데이트
 
-NVIDIA VFG를 준비하는 동안에도 원본 영상이 계속 재생됩니다. 프레임 보간을 끄고 저지연 모드에서 전체화면(F11)을 사용하면 PC 환경에 따라 표시 지연이 줄어듭니다.
+기본 설정인 ‘스테레오 (자동)’에서는 5.1·7.1 PCM의 센터 채널 대사도 좌우 스피커로 들을 수 있습니다. 녹화에도 같은 소리가 들어갑니다. 스테레오 입력은 그대로 재생합니다.
 
-FPS 자동 인식에서 화면 일부만 움직일 때의 처리 부담을 줄였습니다. CMAA2 → NIS 사용 중 창 크기를 바꿀 때도 더 빠르게 반응합니다.
+60Hz 캡처에서 FPS 자동 인식을 사용할 때, 정지 화면이 풀린 뒤 이전과 같은 30fps나 60fps로 돌아오면 보간이 더 빨리 시작됩니다.
 
-[2.5.5 변경 내역](docs/release-notes-v2.5.5.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+캡처 시작 중 일부 연결 오류가 발생하면 같은 장치로 한 번 더 시도합니다. 영상은 나오지만 오디오 데이터가 들어오지 않으면 화면에 안내가 표시됩니다.
+
+픽셀 포맷과 프레임을 모두 자동으로 설정하면 60fps까지는 더 높은 FPS를 지원하는 포맷을 우선 선택합니다.
+
+[2.5.6 변경 내역](docs/release-notes-v2.5.6.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 
@@ -79,7 +83,7 @@ Windows 10/11 x64와 캡처보드 드라이버가 필요합니다.
 - 다크·라이트 테마, 전체화면, 창 크기 고정, 음량 조절·재생 음소거, 한국어·영어
 
 HDR10은 호환 장치와 HDR 디스플레이가, ASIO는 전용 드라이버가 필요합니다.
-LPCM 5.1은 다채널 캡처·Shared 출력 전용입니다.
+5.1 출력에는 다채널 캡처와 WASAPI Shared가 필요합니다.
 
 VSR 동작은 GPU·드라이버에 따라 다르며 지연이 늘 수 있습니다. HDR 스크린샷은 SDR로 저장됩니다.
 [기능별 지원 조건](docs/USAGE.ko.md#호환성-및-사용-조건)을 확인하세요.

@@ -2,6 +2,7 @@
 #include "capture/AdaptiveCaptureSession.h"
 #include "video/HdmiAutoCaptureProbe.h"
 #include "video/Vfg120Cadence.h"
+#include "video/InterpolationPresenter.h"
 
 #include <algorithm>
 #include <chrono>
@@ -624,6 +625,130 @@ void Check60HzDetection() {
         }
     }
 }
+void CheckOriginalRepeats() {
+    using F=VideoPixelFormat;
+    for(auto f:{F::Nv12,F::Yuy2,F::Uyvy,F::Rgb24,F::Rgb32}) {
+        llcv::video::OriginalRepeats repeats;
+        constexpr unsigned pitch=72;
+        std::array<uint8_t,pitch*12> image{};
+        const unsigned width=f==F::Nv12?16:f==F::Rgb24?48:f==F::Rgb32?64:32;
+        const unsigned rows=f==F::Nv12?12:8;
+        auto next=[&](int n) {
+            llcv::video::FrameReferenceCopy copy;
+            bool skip=repeats.Observe(image.data(),image.size(),pitch,16,8,f,n,n*16667LL,copy);
+            copy.Commit();
+            if(!skip) repeats.Presented(n*16667LL);
+            return skip;
+        };
+        Require(!next(1) && next(2),"only a confirmed repeat may be omitted");
+        ++image[width]; // row padding
+        if(f==F::Rgb32) ++image[3];
+        Require(next(3),"ignore padding and X, not visible bytes");
+        ++image[(rows-1)*pitch+width-(f==F::Rgb32?2:1)];
+        Require(!next(4) && next(5),"single visible code change, including NV12 chroma");
+        Require(!next(7),"missed capture must refresh");
+        for(int i=8;i<22;++i) Require(next(i),"static frame held");
+        Require(!next(22),"refresh during prolonged still");
+        repeats.Reset();
+        Require(!next(23),"no stale reference across a mode change");
+        for(int i=24;i<624;++i) {
+            const bool fresh=i<224 || i>=424 || !(i%2);
+            if(fresh) ++image[0];
+            Require(next(i)!=fresh,"no rate lock or delayed submission at a 60/30 boundary");
+        }
+    }
+}
+
+void CheckStillResume() {
+    using llcv::video::Vfg120Cadence;
+    using Slot=Vfg120Cadence::Slot;
+    for(int before:{30,60}) for(int after:{30,60}) for(int hold:{13,180,3600}) {
+        Vfg120Cadence cadence;
+        int i=0;
+        auto next=[&](bool same){
+            ++i;
+            return cadence.Observe(same,1'000'000+i*1'000'000LL/60,i,60);
+        };
+        for(int j=0;j<90;++j) next(j%(60/before)!=0);
+        for(int j=0;j<hold;++j){
+            const auto p=next(true);
+            Require(p.slot!=Slot::Native && p.slot!=Slot::Start,"no generation while still");
+            if(j>=11) Require(p.slot==Slot::Still&&!p.SourceFps()&&!p.pairedOriginal,
+                "paused playback must not claim the old rate or schedule a wait");
+        }
+        const int repeat=60/after, seed=(before==after?1:10)*repeat;
+        for(int j=0;j<72;++j){
+            const auto p=next(j%repeat!=0);
+            if(j<seed) Require(!p.SourceFps(),"no speculative rate while checking the new cadence");
+            else if(j==seed) Require(p.InputFps()==after &&
+                (before==after ? p.slot==Slot::Prime && !p.SourceFps() : p.slot==Slot::Seed && p.SourceFps()==after),
+                "only matching rates prepare early and only as an unconfirmed endpoint");
+            else if(j<seed+repeat) Require(p.slot==Slot::Original && !p.pairedOriginal &&
+                p.SourceFps()==(before==after?0:after),"hold no slot for an ungenerated midpoint");
+            else Require(p.SourceFps()==after && p.slot==(repeat==1?Slot::Native:
+                         j%repeat ? Slot::Original : Slot::Start),"uninterrupted resumed cadence");
+        }
+        if(hold==180) std::printf("%d -> still -> %d: first generation request %.1f ms\n",
+            before,after,(seed+repeat)*1000./60);
+    }
+    // At 59.94 Hz, a brief animation can look like the old cadence and
+    // disappear, change rate or lose a capture just after the seed.
+    for(int repeat:{1,2}) for(int skip:{0,1,30}){
+        Vfg120Cadence cadence;
+        int i=0;
+        const auto next=[&](bool same){
+            ++i;
+            return cadence.Observe(same,1'000'000+i*1'001'000LL/60,i,59);
+        };
+        for(int j=0;j<90;++j) next(j%repeat!=0);
+        for(int j=0;j<60;++j) next(true);
+        for(int j=0;j<=repeat;++j){
+            const auto p=next(j%repeat!=0);
+            Require(!p.SourceFps() && p.slot==(j==repeat?Slot::Prime:Slot::Unlocked),
+                "a short animation can seed but never generate from the paused image");
+        }
+        i+=skip;
+        if(!skip && repeat==1) next(true); // 60 -> 30; 30 -> 60 changes on the next capture
+        const int resumed=skip ? repeat : 3-repeat;
+        for(int j=0;j<8*resumed;++j){
+            const auto p=next(j%resumed!=0);
+            Require(!p.SourceFps() && !p.pairedOriginal,
+                "a contradictory interval, dropped capture or signal gap cancels fast resume");
+        }
+    }
+    // Enumerate every change/repeat pattern before the ordinary ten-vote
+    // detector can lock. Only a continuous prefix of the old rate may pair.
+    for(int repeat:{1,2}){
+        Vfg120Cadence paused;
+        auto tick=[](int i){return 1'000'000+i*1'000'000LL/60;};
+        for(int i=0;i<180;++i) paused.Observe(i>=60 || i%repeat!=0,tick(i),i+1,60);
+        for(unsigned mask=0;mask<1024;++mask){
+            auto c=paused;
+            bool matches=true;
+            int first=-1;
+            for(int j=0;j<10;++j){
+                const bool changed=(mask & (1u<<j))!=0;
+                const auto p=c.Observe(!changed,tick(180+j),181+j,60);
+                // Leading repeats just extend the pause.
+                if(first<0 && changed) first=j;
+                if(first<0) continue;
+                const int elapsed=j-first;
+                matches &= changed==(elapsed%repeat==0);
+                const bool generate=p.slot==Slot::Start || p.slot==Slot::Native;
+                Require(generate==(matches && changed && elapsed>=2*repeat),
+                    "irregular resume never generates before two complete matching intervals");
+                if(elapsed<2*repeat) Require(!p.SourceFps() && !p.pairedOriginal,
+                    "no speculative FPS display or original-frame timer");
+            }
+        }
+    }
+    Vfg120Cadence cold;
+    for(int j=0;j<68;++j){
+        const auto p=cold.Observe(j>0 && j<60,1'000'000+j*16'667LL,j+1,60);
+        Require(!p.SourceFps(),"a stationary startup has no previous rate to resume");
+    }
+}
+
 void CheckHdmiReconnectionPolicy() {
     using Probe=llcv::video::HdmiAutoCaptureProbe;
     const auto replay=[](Probe& probe, int repeats, int64_t start, uint64_t firstSequence=1) {
@@ -762,6 +887,8 @@ int main(int argc, char** argv) {
     CheckHighResolutionDetection(2560,1440);
     CheckHighResolutionDetection(3840,2160);
     Check60HzDetection();
+    CheckOriginalRepeats();
+    CheckStillResume();
     CheckHdmiReconnectionPolicy();
     TestVfgAutoCadence();
     std::puts("ContentFrameRateTests passed");

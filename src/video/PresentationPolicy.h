@@ -21,7 +21,7 @@ constexpr bool UsesPresentationReadiness(Mode mode) { return mode == Mode::VSync
 constexpr bool UseFullVfgResultSlot(bool autoNative60, Mode mode, bool allowTearing, bool exclusiveActive) {
     return autoNative60 && mode==Mode::AllowTearing && allowTearing && !exclusiveActive;
 }
-enum class VfgBlock { None, Compatibility, RefreshRate, SyncUnavailable, SyncRecovering, AwaitingCadence, Native120, UnstableInput, AutoDisplay };
+enum class VfgBlock { None, Compatibility, RefreshRate, SyncUnavailable, SyncRecovering, AwaitingCadence, Native120, UnstableInput, AutoDisplay, Still };
 
 constexpr VfgBlock VfgPresentationBlock(Mode mode, int captureFps,
                                         unsigned refreshHz, bool hasReadiness, bool autoRate=false) {
@@ -115,6 +115,8 @@ constexpr const wchar_t* VfgBlockText(VfgBlock reason, bool en) {
         return en ? L"Retrying VSync after a missed display slot" : L"VSync 표시 기한 초과 · 재시도 대기 중";
     case VfgBlock::AwaitingCadence:
         return en ? L"No stable frame cadence: passthrough" : L"일정한 프레임 패턴 없음 · 원본 재생";
+    case VfgBlock::Still:
+        return en ? L"Still picture · original" : L"정지 화면 · 원본 재생";
     case VfgBlock::Native120:
         return en ? L"120 Hz capture: passthrough" : L"120Hz 캡처 · 원본 재생";
     case VfgBlock::UnstableInput:

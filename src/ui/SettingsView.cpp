@@ -575,10 +575,11 @@ void LayoutSettingsControls(SettingsControls* state, UINT dpi) {
 #ifdef LLCV_DOLBY_CAPTURE
     place(state->surround51Hint,600,336,340,20);
     place(state->surroundHelp,952,334,24,24);
-    place(state->surround51Check,600,364,376,160);
-    SendMessageW(state->surround51Check,CB_SETMINVISIBLE,3,0);
+    place(state->captureAudioFormatCombo,600,364,376,160);
+    SendMessageW(state->captureAudioFormatCombo,CB_SETMINVISIBLE,3,0);
 #else
-    place(state->surround51Check, 600, 336, 376, 32);
+    place(state->captureAudioFormatCombo, 600, 336, 376, 160);
+    SendMessageW(state->captureAudioFormatCombo, CB_SETMINVISIBLE, 2, 0);
     place(state->surround51Hint, 600, 376, 376, 88);
 #endif
     place(state->audioStabilitySection, 184, 488, 792, 20);
@@ -781,9 +782,7 @@ void LayoutSettingsControls(SettingsControls* state, UINT dpi) {
     place(state->screenshotFolderButton, 794, 360, 182, 30);
     place(state->screenshotHelp, 600, 408, 376, 18);
     for (HWND combo : {state->audioCombo, state->audioOutputCombo,
-#ifdef LLCV_DOLBY_CAPTURE
-                        state->surround51Check,
-#endif
+                        state->captureAudioFormatCombo,
                         state->bufferCombo, state->volumeHudCombo,
                         state->driftCombo, state->pcmQueueCombo,
                         state->captureDeviceCombo, state->captureAudioDeviceCombo,
@@ -1051,7 +1050,15 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
 #ifdef LLCV_DOLBY_CAPTURE
     SetSettingsControlVisible(state->surroundHelp,audio);
 #endif
-    SetSettingsControlVisible(state->surround51Check, audio, shared);
+    if (!shared && state->suspendedSharedChannels == CB_ERR) {
+        state->suspendedSharedChannels = state->SharedChannelChoice();
+        if (state->suspendedSharedChannels > 0)
+            SendMessageW(state->captureAudioFormatCombo, CB_SETCURSEL, 0, 0);
+    } else if (shared && state->suspendedSharedChannels != CB_ERR) {
+        SendMessageW(state->captureAudioFormatCombo, CB_SETCURSEL, state->suspendedSharedChannels, 0);
+        state->suspendedSharedChannels = CB_ERR;
+    }
+    SetSettingsControlVisible(state->captureAudioFormatCombo, audio, shared);
     SetSettingsControlVisible(state->surround51Hint, audio, shared);
 #ifdef LLCV_INTERPOLATION_RELEASE
     SetSettingsControlVisible(state->playbackGpuLabel, video);

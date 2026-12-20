@@ -139,9 +139,10 @@ bool Recorder::Start(const std::wstring& path,const Options* options) {
         (video_.interlace & 1)) {
         Fail(UnsupportedVideoRecording,Operation::Input);phase_=Phase::Failed;return false;
     }
-    if (audio_.channels!=2 || audio_.containerBits!=16 ||
-        audio_.validBits!=16 ||
-        audio_.encoding!=capture_audio::Encoding::IntegerPcm || audio_.blockAlign!=4) {
+    const bool stereo = audio_.channels==2 && audio_.containerBits==16 && audio_.validBits==16 &&
+        audio_.encoding==capture_audio::Encoding::IntegerPcm && audio_.blockAlign==4;
+    const bool downmix = audio_.path==capture_audio::Path::DownmixToStereo;
+    if (downmix ? !capture_audio::ValidDownmixInput(audio_) : !stereo) {
         Fail(UnsupportedAudioRecording,Operation::Input);phase_=Phase::Failed;return false;
     }
     try {
@@ -222,7 +223,17 @@ void Recorder::PushAudioChunks(const BYTE* data, long length, LONGLONG start, ui
         BYTE* target=nullptr;Check(packet.buffer->Lock(&target,nullptr,nullptr));
         const size_t zeros=offset<silenceBytes?(std::min)(silenceBytes-offset,size_t(bytes)):0;
         if(zeros)std::memset(target,0,zeros);
-        if(bytes>zeros)std::memcpy(target+zeros,data+(offset+zeros-silenceBytes),bytes-zeros);
+        if(bytes>zeros) {
+            const size_t sourceOffset=offset+zeros-silenceBytes;
+            if(audio_.path==capture_audio::Path::DownmixToStereo) {
+                const BYTE* source=data+(sourceOffset/4)*audio_.blockAlign;
+                for(size_t pos=zeros;pos<bytes;pos+=4,source+=audio_.blockAlign) {
+                    int16_t pair[2];
+                    capture_audio::ConvertFrame(source,audio_,pair[0],pair[1]);
+                    std::memcpy(target+pos,pair,sizeof(pair));
+                }
+            } else std::memcpy(target+zeros,data+sourceOffset,bytes-zeros);
+        }
         Check(packet.buffer->Unlock());Check(packet.buffer->SetCurrentLength(bytes));
         packet.time=start+static_cast<LONGLONG>(offset/4)*10000000/48000;
         packet.duration=static_cast<LONGLONG>(bytes/4)*10000000/48000;
@@ -244,6 +255,8 @@ void Recorder::Push(bool video, IMediaSample* sample, int announcedVideoFps) noe
     const auto pauseGeneration=pauseGeneration_.load(std::memory_order_acquire);
     LONGLONG start=0,end=0; BYTE* data=nullptr;
     size_t missingAudioFrames=0;
+    const bool downmix=!video && audio_.path==capture_audio::Path::DownmixToStereo;
+    const int audioStride=downmix ? audio_.blockAlign : 4;
     const HRESULT timeHr=arrivalClock_?S_OK:(sample?sample->GetTime(&start,&end):E_POINTER);
     // A deferred HDMI reconnect changes the input clock, not the encoder rate.
     if(video && announcedVideoFps>0 && announcedVideoFps!=videoLimiter_.inputFps) {
@@ -256,7 +269,7 @@ void Recorder::Push(bool video, IMediaSample* sample, int announcedVideoFps) noe
         // The timestamp describes the start of the delivered packet/frame.
         // Both streams use one clock; never mix driver time and arrival time.
         const LONGLONG duration=video?10000000LL/videoLimiter_.inputFps:
-            (sample?static_cast<LONGLONG>(sample->GetActualDataLength()/4)*10000000/48000:0);
+            (sample?static_cast<LONGLONG>(sample->GetActualDataLength()/audioStride)*10000000/48000:0);
         end=start;start-=duration;
         // An early first 60 Hz packet can overlap the last 120 Hz timestamp.
         // Correct only this packet, without shifting the common clock.
@@ -288,7 +301,7 @@ void Recorder::Push(bool video, IMediaSample* sample, int announcedVideoFps) noe
                 previousAudioSourceEnd_=source+duration;
             }else previousAudioSourceEnd_=-1;
             audioFrames_+=missingAudioFrames;
-            audioFrames_+=static_cast<uint64_t>((std::max)(0L,sample->GetActualDataLength())/4);
+            audioFrames_+=static_cast<uint64_t>((std::max)(0L,sample->GetActualDataLength())/audioStride);
             end=start+duration;
         }
     }
@@ -305,6 +318,13 @@ void Recorder::Push(bool video, IMediaSample* sample, int announcedVideoFps) noe
     if (length<=0 || length>sample->GetSize()) { Fail(E_INVALIDARG,Operation::Input); return; }
     if(video && !videoLimiter_.Accept(start))return;
     try {
+        // Write stereo directly to the reserved recording buffers. The queue
+        // and its timestamps always count output bytes, not input channels.
+        if(downmix) {
+            if(length%audioStride){Fail(E_INVALIDARG,Operation::Input);return;}
+            PushAudioChunks(data,(length/audioStride)*4,start,pauseGeneration,missingAudioFrames*4);
+            return;
+        }
         // Some capture endpoints deliver >100 ms at once. Split only that
         // uncommon case; normal callback storage and publication stay unchanged.
         if(!video && (missingAudioFrames || length>static_cast<long>(kAudioBufferBytes))){
