@@ -11,7 +11,7 @@
 namespace llcv::capture_audio {
 
 enum class Encoding { IntegerPcm, FloatPcm };
-enum class Path { Direct16BitStereo, ConvertTo16BitStereo, ConvertToSurround51 };
+enum class Path { Direct16BitStereo, ConvertTo16BitStereo, ConvertToSurround51, DownmixToStereo };
 enum class Rejection {
     None,
     NotAudio,
@@ -34,6 +34,14 @@ struct Format {
     uint32_t channelMask = 0;
 };
 
+constexpr bool ValidDownmixInput(const Format& f) noexcept {
+    return ((f.channels == 6 && (f.channelMask == 0x3f || f.channelMask == 0x60f)) ||
+            (f.channels == 8 && f.channelMask == 0x63f)) &&
+           (f.containerBits == 16 || f.containerBits == 24 || f.containerBits == 32) &&
+           (f.encoding != Encoding::FloatPcm || f.containerBits == 32) &&
+           f.blockAlign == f.channels * (f.containerBits / 8);
+}
+
 struct Classification {
     bool supported = false;
     Format format{};
@@ -55,6 +63,7 @@ AM_MEDIA_TYPE* SelectSupportedType(
 // Finds a pin that actually advertises the requested format (not Audio Mixer
 // merely because it is the first audio pin). Returns an owned pin reference.
 HRESULT FindSurroundPin(IBaseFilter* filter, IPin** output);
+HRESULT FindStereoPin(IBaseFilter* filter, IPin** output, const wchar_t* preferredName);
 bool MatchesSurroundFormat(const AM_MEDIA_TYPE& mediaType, const Format& expected) noexcept;
 bool MatchesFormat(const AM_MEDIA_TYPE& mediaType, const Format& expected) noexcept;
 HRESULT VerifySurroundConnection(IPin* input, const Format& expected);

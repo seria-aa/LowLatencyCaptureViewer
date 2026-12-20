@@ -372,42 +372,34 @@ void CreateSettingsDialogControls(SettingsControls* state, HWND hwnd,
     SendMessageW(state->audioOnlyCheck, BM_SETCHECK,
                  initial.settings.audioOnly ? BST_CHECKED : BST_UNCHECKED, 0);
 
+    state->captureAudioFormatCombo = CreateWindowExW(0, L"COMBOBOX", L"", kSettingsDropdownStyle,
+        580, 244, 320, 160, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_SURROUND51)), instance, nullptr);
+    for (auto label : {initial.english ? L"Stereo (automatic)" : L"스테레오 (자동)",
+                       initial.english ? L"Console LPCM 5.1" : L"콘솔 LPCM 5.1"})
+        SendMessageW(state->captureAudioFormatCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+    int audioFormatChoice = initial.settings.consoleSurround51 ? 1 : 0;
 #ifdef LLCV_DOLBY_CAPTURE
-    state->surround51Check=CreateWindowExW(0,L"COMBOBOX",L"",kSettingsDropdownStyle,580,244,320,140,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_SURROUND51)),instance,nullptr);
-    for(auto label:{initial.english?L"Stereo":L"스테레오",L"LPCM 5.1",L"Dolby Digital 5.1 (AC-3 / E-AC-3)"})
-        SendMessageW(state->surround51Check,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
-    SendMessageW(state->surround51Check,CB_SETCURSEL,initial.settings.consoleSurround51?(initial.settings.dolbyCapture?2:1):0,0);
-#else
-    state->surround51Check = CreateWindowExW(
-#ifdef LLCV_RIFE_OPTIONAL
-        0,L"BUTTON",initial.english?L"Console surround (5.1)":L"콘솔 서라운드 (5.1)",
-#else
-        0, L"BUTTON", initial.english ? L"Console LPCM 5.1" : L"콘솔 LPCM 5.1",
+    SendMessageW(state->captureAudioFormatCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Dolby Digital 5.1 (AC-3 / E-AC-3)"));
+    if (initial.settings.dolbyCapture && initial.settings.consoleSurround51) audioFormatChoice = 2;
 #endif
-        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
-        580, 244, 320, 28, hwnd,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SETTINGS_SURROUND51)),
-        instance, nullptr);
-    SendMessageW(state->surround51Check, BM_SETCHECK,
-        initial.settings.consoleSurround51 ? BST_CHECKED : BST_UNCHECKED, 0);
-#endif
+    SendMessageW(state->captureAudioFormatCombo, CB_SETCURSEL, audioFormatChoice, 0);
 #ifdef LLCV_DOLBY_CAPTURE
     state->surroundHelp=CreateWindowExW(0,L"BUTTON",L"?",WS_CHILD|WS_TABSTOP|BS_PUSHBUTTON,0,0,24,24,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SURROUND_FORMAT_HELP)),instance,nullptr);
-    state->surround51Hint=makeLabel(initial.english?L"Capture audio format":L"캡처 오디오 형식",600,336);
+    state->surround51Hint=makeLabel(initial.english?L"Playback channels":L"재생 채널",600,336);
 #else
     state->surround51Hint = CreateWindowExW(
 #if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
         0,L"STATIC",initial.english?L"WASAPI Shared · 48 kHz\r\n5.1/7.1 LPCM or direct Dolby Digital (AC-3).\r\nAC-3 needs an installed 5.1 decoder.\r\nWindows downmixes on stereo outputs.":L"WASAPI Shared · 48 kHz\r\n5.1/7.1 LPCM 또는 직접 AC-3 입력을 사용합니다.\r\nAC-3는 5.1 디코더 설치가 필요합니다.\r\n스테레오 출력은 Windows가 다운믹스합니다.",
 #else
         0, L"STATIC", initial.english
-        ? L"Shared only · needs 6/8-channel PCM capture.\r\n"
-          L"Set console and Windows output to 5.1 LPCM.\r\n"
-          L"Windows downmixes on stereo outputs.\r\n"
-          L"No Dolby/DTS or virtual surround."
-        : L"Shared 전용 · 6/8채널 PCM 캡처가 필요합니다.\r\n"
-          L"콘솔과 Windows 출력을 5.1 LPCM으로 설정하세요.\r\n"
-          L"스테레오 출력은 Windows가 다운믹스합니다.\r\n"
-          L"Dolby/DTS와 가상 서라운드는 지원하지 않습니다.",
+        ? L"Stereo plays two channels unchanged.\r\n"
+          L"With 5.1 or 7.1 PCM, dialogue goes to both sides.\r\n"
+          L"For 5.1 speakers, select Console LPCM 5.1.\r\n"
+          L"Requires WASAPI Shared and 5.1 PCM capture."
+        : L"스테레오 입력은 그대로 재생합니다.\r\n"
+          L"다채널 PCM은 대사를 좌우에 섞어 재생합니다.\r\n"
+          L"5.1 스피커를 쓸 때만 콘솔 LPCM 5.1을 선택합니다.\r\n"
+          L"5.1 출력은 WASAPI Shared에서만 지원합니다.",
 #endif
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         580, 280, 320, 100, hwnd, nullptr, instance, nullptr);
@@ -1139,11 +1131,9 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
 
     // Long localized options retain their complete accessible labels and wrap
     // naturally in the narrower two-column layout.
-    for (HWND checkbox : {state->volumeBoostCheck, state->surround51Check,
+    for (HWND checkbox : {state->volumeBoostCheck,
                           state->forceHdr10Check, state->saveLogCheck}) {
-#ifdef LLCV_DOLBY_CAPTURE
-        if(checkbox==state->surround51Check)continue;
-#endif
+
         SetWindowLongPtrW(checkbox, GWL_STYLE,
             GetWindowLongPtrW(checkbox, GWL_STYLE) | BS_MULTILINE);
     }
@@ -1221,9 +1211,9 @@ for(auto scale:llcv::rife_test::Scales){const auto index=SendMessageW(state->rif
         state->volumeBoostCheck, state->volumeBoostHelp, state->muteBackgroundCheck,
         state->audioOnlyCheck,
 #ifdef LLCV_DOLBY_CAPTURE
-        state->surround51Hint,state->surroundHelp,state->surround51Check,
+        state->surround51Hint,state->surroundHelp,state->captureAudioFormatCombo,
 #else
-        state->surround51Check,state->surround51Hint,
+        state->captureAudioFormatCombo,state->surround51Hint,
 #endif
         state->audioStabilitySection,
         state->driftLabel, state->driftCombo, state->driftHelp,

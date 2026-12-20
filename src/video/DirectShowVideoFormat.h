@@ -40,6 +40,7 @@ struct VideoCapabilityDiagnostics {
 const wchar_t* PixelFormatName(VideoPixelFormat format);
 bool IsCompressedVideoFormat(VideoPixelFormat format);
 bool IsAutoSelectableVideoFormat(VideoPixelFormat format);
+int FasterMjpegRate(const std::vector<PixelFormatSupport>& modes);
 VideoPixelFormat PixelFormatFromSubtype(const GUID& subtype);
 
 // topDown reports the DIB row direction, but only RGB24/RGB32 genuinely vary: their

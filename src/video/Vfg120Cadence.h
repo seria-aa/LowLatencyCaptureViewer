@@ -25,13 +25,15 @@ constexpr bool SupportsVfg120Size(int width,int height) {
 // The first capture of a new original opens its display group.
 class Vfg120Cadence {
 public:
-    enum class Slot { Unlocked, UnstableInput, Native, Seed, Start, Original, Hold };
+    enum class Slot { Unlocked, UnstableInput, Native, Seed, Start, Original, Hold, Still, Prime };
     struct Plan {
         Slot slot = Slot::Unlocked;
         unsigned repeats = 0;
         bool pairedOriginal = false;
         int captureRate = 120;
-        constexpr int SourceFps() const { return repeats ? captureRate / static_cast<int>(repeats) : 0; }
+        // A speculative endpoint needs a timebase, but is not a detected FPS.
+        constexpr int InputFps() const { return repeats ? captureRate / static_cast<int>(repeats) : 0; }
+        constexpr int SourceFps() const { return slot == Slot::Prime ? 0 : InputFps(); }
     };
 
     void Reset() { *this = {}; }
@@ -88,7 +90,7 @@ public:
         if (!contiguous) {
             // Never count the gap as a repeat. Keep the rate estimate, not
             // the endpoint: the first identifiable change must seed a new pair.
-            if (!locked_) ForgetContent();
+            if (!locked_ || resumeRepeat_) ForgetContent();
             run_ = 1;
             haveBoundary_ = pacedGroup_ = false;
             return {Slot::Original, locked_, false, rate};
@@ -97,33 +99,59 @@ public:
     }
 
 private:
+    static constexpr unsigned kStillRun = 13;
+    static constexpr unsigned kLockVotes = 10;
+
     Plan ObservePicture(bool same, bool allowLock) {
         if (same) {
-            if (run_ < 13 && ++run_ == 13) { ForgetContent(); run_=13; }
+            if (run_ < kStillRun && ++run_ == kStillRun) {
+                // Carry only a rate hint, never votes or a pre-pause endpoint.
+                // The 120 Hz HDMI probe must always use full acquisition.
+                const auto hint = captureRate_ == 60 && !misses_ ? locked_ : 0;
+                ForgetContent();
+                resumeRepeat_ = hint;
+                run_ = kStillRun;
+            }
+            if (captureRate_ == 60 && run_ == kStillRun) return {Slot::Still, 0, false, captureRate_};
+            // Keep the primed 30 fps endpoint through its one expected duplicate.
+            // Never pace this capture: no midpoint has been submitted yet.
+            if (resumeMatches_ == 1 && run_ <= resumeRepeat_)
+                return {Slot::Original, 0, false, captureRate_};
             if (!locked_) return {};
             if (pacedGroup_ && locked_ == 4 && (run_ == 2 || run_ == 4))
                 return {Slot::Hold, locked_, false, captureRate_};
             return {Slot::Original, locked_, pacedGroup_ && run_==1+locked_/2, captureRate_};
         }
         const unsigned length = haveBoundary_ ? run_ : 0;
-        const auto prior = locked_;
+        const auto prior = resumeMatches_ == 1 ? resumeRepeat_ : locked_;
         if (length) {
             runs_[voteIndex_] = length;
             voteIndex_ = (voteIndex_ + 1) % runs_.size();
-            if (locked_) {
+            if (resumeRepeat_) {
+                // The first matching interval only primes. The second can
+                // generate. Require consecutive matches until full confidence.
+                if (length != resumeRepeat_) {
+                    locked_ = resumeRepeat_ = resumeMatches_ = 0;
+                } else {
+                    ++resumeMatches_;
+                    if (resumeMatches_ >= 2) locked_ = length;
+                    if (resumeMatches_ == kLockVotes) resumeRepeat_ = resumeMatches_ = 0;
+                }
+            } else if (locked_) {
                 misses_ = length == locked_ ? 0 : misses_ + 1;
                 if (misses_ >= 2 || std::count(runs_.begin(), runs_.end(), locked_) < 8) {
                     locked_ = 0;
                     misses_ = 0;
                 }
             }
-            if (allowLock && !locked_ && (length == 1 || length == 2 || (length == 4 && captureRate_==120)) &&
-                std::count(runs_.begin(), runs_.end(), length) >= 10)
+            if (allowLock && !locked_ && !resumeRepeat_ && (length == 1 || length == 2 || (length == 4 && captureRate_==120)) &&
+                std::count(runs_.begin(), runs_.end(), length) >= kLockVotes)
                 locked_ = length;
         }
         haveBoundary_ = true;
         run_ = 1;
         pacedGroup_ = locked_ > 1 && length == locked_ && prior == locked_;
+        if (resumeMatches_ == 1) return {Slot::Prime, resumeRepeat_, false, captureRate_};
         if (!locked_) return {};
         if (locked_ == 1) {
             if(captureRate_==60&&(length!=1||prior!=1))return {Slot::Seed,locked_,false,captureRate_};
@@ -133,7 +161,7 @@ private:
     }
 
     void ForgetContent() {
-        runs_ = {}; voteIndex_ = 0; run_ = 1; locked_ = misses_ = 0;
+        runs_ = {}; voteIndex_ = 0; run_ = 1; locked_ = misses_ = resumeRepeat_ = resumeMatches_ = 0;
         haveBoundary_ = pacedGroup_ = false;
     }
     struct Stamp { uint64_t sequence = 0; int64_t arrival = 0; };
@@ -143,6 +171,7 @@ private:
     int64_t arrival_ = 0;
     uint64_t sequence_ = 0;
     unsigned run_ = 1, locked_ = 0, misses_ = 0;
+    unsigned resumeRepeat_ = 0, resumeMatches_ = 0;
     bool haveBoundary_ = false, pacedGroup_ = false, interrupted_ = false;
     int captureRate_ = 120;
 };

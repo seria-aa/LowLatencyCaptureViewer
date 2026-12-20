@@ -5,6 +5,44 @@
 
 namespace llcv::video {
 
+// Exact original-only comparison. Never infer a duplicate from the detected
+// cadence: a game can start producing unique images on any capture.
+class OriginalRepeats {
+    Vfg120FrameMatch frames_;
+    uint64_t sequence_ = 0;
+    int64_t lastPresent_ = 0;
+public:
+    void Reset() { frames_.Reset(); sequence_=0; lastPresent_=0; }
+    void Presented(int64_t arrival) { lastPresent_=arrival; }
+
+    bool Observe(const uint8_t* data, size_t size, size_t pitch, size_t width, size_t height,
+                 settings::VideoPixelFormat format, uint64_t sequence, int64_t arrival,
+                 FrameReferenceCopy& copy) {
+        using Format=settings::VideoPixelFormat;
+        using Layout=Vfg120FrameMatch::Layout;
+        // Compare YUV byte-for-byte, without the cadence detector's noise tolerance.
+        Layout layout=Layout::Rgb;
+        switch (format) {
+        case Format::Nv12: height+=height/2; break;
+        case Format::Yuy2: case Format::Uyvy: width*=2; break;
+        case Format::Rgb24: width*=3; break;
+        case Format::Rgb32: width*=4; layout=Layout::Bgrx; break;
+        default: Reset(); return false;
+        }
+        bool same=false;
+        if (!frames_.Observe(data,size,pitch,width,height,same,layout,&copy)) {
+            Reset();
+            return false;
+        }
+        // Refresh periodically even during long freezes (occlusion/device checks).
+        const bool skip=same && sequence==sequence_+1 && lastPresent_>0 &&
+                        arrival>lastPresent_ && arrival-lastPresent_<250'000;
+        sequence_=sequence;
+        if (!skip) lastPresent_=0;
+        return skip;
+    }
+};
+
 // Per-renderer state. The negotiated capture rate belongs to the capture
 // session and survives both a display transition and a GPU reset.
 struct InterpolationPresenter {

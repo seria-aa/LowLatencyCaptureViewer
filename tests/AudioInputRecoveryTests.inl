@@ -96,6 +96,15 @@ static int TestAudioInputRecovery() {
     format.path = llcv::capture_audio::Path::Direct16BitStereo;
     auto* callback = CreateAudioSampleCallback(format);
     const auto started = GetTickCount64();
+    const auto previousVideoStart = g_videoPcmStartedMs.exchange(0);
+    Require(!CaptureAudioMissing(), "no video audio warning in video-only or inactive sessions");
+    if (started > 11000) {
+        g_videoPcmStartedMs = started - 11000;
+        g_audioLastCaptureCallbackMs = started - 11001;
+        Require(CaptureAudioMissing(), "old audio packets cannot hide a new startup timeout");
+        g_audioLastCaptureCallbackMs = started - 6000;
+        Require(CaptureAudioMissing(), "a stopped PCM stream is reported without restarting capture");
+    }
     for (bool muted : {false, true}) {
         g_playbackMuted = muted; g_backgroundAudioMuted = muted;
         g_audioLastCaptureCallbackMs = 0;
@@ -111,8 +120,10 @@ static int TestAudioInputRecovery() {
                 "silent valid PCM signals life even when muted and diagnostics are warming up");
         Require(AudioInputWatchdog(started).Check(GetTickCount64(), g_audioLastCaptureCallbackMs) == Timeout::None,
                 "production callback feeds the exact timestamp used by the watchdog");
+        Require(!CaptureAudioMissing(), "receiving silent PCM clears the video audio warning");
     }
     callback->Release();
+    g_videoPcmStartedMs = previousVideoStart;
     g_ring.Clear();
     g_audioTrackingStartMs = savedTracking; g_audioLastCaptureCallbackMs = savedLast;
     g_captureAudioRejected = savedRejected;

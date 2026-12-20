@@ -115,7 +115,7 @@ static constexpr Member kMembers[] = {
     {&SettingsControls::volumeHudCombo, "volumeHudCombo"},
     {&SettingsControls::muteBackgroundCheck, "muteBackgroundCheck"},
     {&SettingsControls::audioOnlyCheck, "audioOnlyCheck"},
-    {&SettingsControls::surround51Check, "surround51Check"},
+    {&SettingsControls::captureAudioFormatCombo, "captureAudioFormatCombo"},
     {&SettingsControls::surround51Hint, "surround51Hint"},
     {&SettingsControls::forceHdr10Check, "forceHdr10Check"},
     {&SettingsControls::forceHdr10Help, "forceHdr10Help"},
@@ -1023,7 +1023,7 @@ static void TestActualControlCreation() {
     {&SettingsControls::forceHdr10Help, 2034},
     {&SettingsControls::hdrChromaCombo, 2044},
     {&SettingsControls::hdrChromaHelp, 2045},
-    {&SettingsControls::surround51Check, 2046},
+    {&SettingsControls::captureAudioFormatCombo, 2046},
     {&SettingsControls::mjpegColorCombo, 2041},
     {&SettingsControls::mjpegColorHelp, 2042},
     {&SettingsControls::sdrRangeCombo, 2079},
@@ -1072,6 +1072,7 @@ static void TestActualControlCreation() {
         settings.muteWhenBackground = !settings.pixelPerfect;
         settings.audioOnly = !settings.relativeWindowSize;
         settings.consoleSurround51 = profile % 2 != 0;
+
         settings.saveLog = !settings.borderlessWindow;
         settings.screenshotClipboard = profile % 2 != 0;
         settings.cmaaPreserve = profile % 2 != 0;
@@ -1116,6 +1117,8 @@ static void TestActualControlCreation() {
         const int audio = settings.audioMode == AudioMode::Asio && available ? 2 :
                           settings.audioMode == AudioMode::WasapiExclusive ? 1 : 0;
         Check(selection(state.audioCombo) == audio, "initial audio mode with unavailable-ASIO fallback");
+        Check(selection(state.captureAudioFormatCombo) == (settings.consoleSurround51 ? 1 : 0),
+              "restore the saved Shared choice before applying output mode constraints");
         const int drift = settings.driftCorrection == DriftCorrectionMode::Resample ? 2 :
                           settings.driftCorrection == DriftCorrectionMode::Auto ? 1 : 0;
         Check(selection(state.driftCombo) == drift, "initial clock correction");
@@ -1234,6 +1237,8 @@ static void TestActualControlCreation() {
               "HDR chroma choices retain stable values and initial selection");
         Check(selection(state.captureDeviceCombo) == (noDevices ? 0 : 1 + profile % 2), "video device restored");
         Check(selection(state.captureAudioDeviceCombo) == (noDevices ? 0 : 2 - profile % 2), "capture audio device restored");
+        Check(state.SharedChannelChoice() == (settings.consoleSurround51 ? 1 : 0),
+              "unrelated video changes retain the saved Shared choice");
         const struct { HWND handle; bool expected; } checks[] = {
             {state.volumeBoostCheck, settings.allowVolumeBoost},
             {state.pixelCheck, settings.pixelPerfect},
@@ -1244,7 +1249,7 @@ static void TestActualControlCreation() {
             {state.forceHdr10Check, settings.forceHdr10},
             {state.muteBackgroundCheck, settings.muteWhenBackground},
             {state.audioOnlyCheck, settings.audioOnly},
-            {state.surround51Check, settings.consoleSurround51},
+
             {state.saveLogCheck, settings.saveLog},
             {state.screenshotClipboardCheck, settings.screenshotClipboard},
             {state.showConsoleCheck, settings.showDiagnosticConsole},
@@ -1448,9 +1453,12 @@ static void TestActualControlCreation() {
             VideoPixelFormat::Nv12);
         // Missing ASIO drivers intentionally fall back to Shared in the dialog.
         const bool surroundEnabled = state.activeTab == SettingsTab::Audio && audio == 0;
-        Check((IsWindowEnabled(state.surround51Check) != FALSE) == surroundEnabled &&
+        Check((IsWindowEnabled(state.captureAudioFormatCombo) != FALSE) == surroundEnabled &&
               (IsWindowEnabled(state.surround51Hint) != FALSE) == surroundEnabled,
               "5.1 option cannot be enabled in ASIO/Exclusive or hidden tabs");
+        Check(selection(state.captureAudioFormatCombo) == (audio == 0 && settings.consoleSurround51 ? 1 : 0) &&
+              state.SharedChannelChoice() == (settings.consoleSurround51 ? 1 : 0),
+              "non-Shared output shows stereo without changing the saved Shared choice");
         const RECT boost = ClientRectOf(parent, state.volumeBoostCheck);
         const RECT button = ClientRectOf(parent, state.volumeBoostHelp);
         Check(button.left > boost.right, "real checkbox/help hit targets do not overlap");
@@ -1594,7 +1602,7 @@ static void TestCompactWorkAreas() {
                             std::pair{state.sdrRangeLabel,state.sdrRangeCombo},
                             std::pair{state.driftLabel,state.driftCombo},std::pair{state.pcmQueueLabel,state.pcmQueueCombo}})
                             Check(Visible(pair.first)==Visible(pair.second),"pagination preserves complete labeled fields");
-                        if(Visible(state.surround51Hint)&&!Visible(state.surround51Check))
+                        if(Visible(state.surround51Hint)&&!Visible(state.captureAudioFormatCombo))
                             Check(state.compactPageNames[page].find(L"5.1")!=std::wstring::npos,
                                 "standalone surround explanation retains its option context");
                     }
@@ -1606,7 +1614,7 @@ static void TestCompactWorkAreas() {
             state.presentationCombo,state.displayMonitorCombo,state.scalingCombo,state.pixelCheck,
             state.upscalerCombo,state.displayResolutionCombo,state.screenshotClipboardCheck,state.screenshotFolderButton,
             state.audioCombo,state.audioOutputCombo,state.bufferCombo,state.exclusiveTestButton,
-            state.volumeHudCombo,state.volumeBoostCheck,state.muteBackgroundCheck,state.audioOnlyCheck,state.surround51Check,
+            state.volumeHudCombo,state.volumeBoostCheck,state.muteBackgroundCheck,state.audioOnlyCheck,state.captureAudioFormatCombo,
             state.driftCombo,state.pcmQueueCombo,state.relativeSizeCheck,state.borderlessCheck,state.roundedCornersCheck,
             state.windowSnapCheck,state.fullscreenCursorCombo,state.saveLogCheck,state.showConsoleCheck,state.guideLogFolderButton,state.guideReportButton,
             state.languageCombo,state.themeCombo,state.skipStartupCheck,state.preventSleepCheck,state.checkForUpdatesCheck,state.updateNowButton,state.releaseNotesButton})
@@ -1782,7 +1790,7 @@ int main(int argc, char** argv) {
             Check(IsSettingsHelpControl(&state, state.volumeBoostHelp) &&
                   !IsSettingsHelpControl(&state, state.volumeBoostCheck), "help routing distinct from option toggle");
             ExpectVisible(state.exclusiveTestButton, audio && exclusive);
-            Check(Visible(state.surround51Check) == audio && Visible(state.surround51Hint) == audio,
+            Check(Visible(state.captureAudioFormatCombo) == audio && Visible(state.surround51Hint) == audio,
                 "surround settings only visible on audio tab");
             ExpectVisible(state.forceHdr10Check, video && format == VideoPixelFormat::P010);
             for (HWND control : {state.hdrChromaLabel, state.hdrChromaCombo, state.hdrChromaHelp})

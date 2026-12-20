@@ -1076,11 +1076,12 @@ static void TestSettingsAudioTransitions() {
             const bool exclusive = i % 2 == 0;
             selectMode(exclusive ? 1 : 0);
             Require(button.enables == 0, "running scan button never transiently enables during mode change");
-            Require(IsWindowEnabled(state.surround51Check) == !exclusive &&
+            Require(IsWindowEnabled(state.captureAudioFormatCombo) == !exclusive &&
                     IsWindowEnabled(state.surround51Hint) == !exclusive,
                     "surround state follows final output mode");
-            Require(SendMessageW(state.surround51Check,BM_GETCHECK,0,0) == BST_CHECKED,
-                    "mode changes retain surround preference");
+            Require(SendMessageW(state.captureAudioFormatCombo,CB_GETCURSEL,0,0) == (exclusive ? 0 : 1) &&
+                    state.SharedChannelChoice() == 1,
+                    "show actual output channels and retain the Shared preference");
             Require(status.textWrites <= 1, "one final status per mode change");
             Require(owner.directDraws == 0, "no visible direct text draws mid-transition");
             Require(!state.exclusiveProbeThread.joinable() && state.exclusiveScanRunning,
@@ -1119,7 +1120,7 @@ static void TestSettingsAudioTransitions() {
                 state.selectedBufferMs == oldBuffer,
                 "late Exclusive results never repaint or modify Shared choices");
         selectMode(2);
-        Require(!IsWindowEnabled(state.bufferCombo) && !IsWindowEnabled(state.surround51Check),
+        Require(!IsWindowEnabled(state.bufferCombo) && !IsWindowEnabled(state.captureAudioFormatCombo),
                 "ASIO keeps its driver-owned buffer and disabled surround controls");
         output = {}; buffer = {}; status = {};
         SendMessageW(hwnd, WM_EXCLUSIVE_ENDPOINT_PROBE_COMPLETE, 0, 0);

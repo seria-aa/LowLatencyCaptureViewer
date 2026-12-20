@@ -13,6 +13,10 @@ use its assigned key instead.
 
 ## Capture initialization fails
 
+`0x80004005` alone does not identify a video or audio failure. Check the startup
+stage in the error dialog. LLCV retries the same device once for certain failures
+while opening or starting capture. This retry does not interrupt ongoing playback.
+
 Close every application that may already hold the capture device, including
 OBS Studio, vendor utilities, browsers, video-call software, and virtual-camera
 tools. Some drivers report a resource error rather than explicitly saying that
@@ -33,7 +37,7 @@ already owns the device, or when a driver rejects the requested allocation.
 
 `0x80070490` means an expected element was not found. Common causes are an
 unavailable requested mode, a missing compatible capture pin, or no compatible
-48 kHz mono/stereo uncompressed PCM or 32-bit float audio path. The stage and
+48 kHz uncompressed PCM or 32-bit float audio path. The stage and
 pin diagnostics in the log are more useful than the code by itself.
 
 <br>
@@ -104,13 +108,21 @@ Exclusive endpoint tests.
 
 ## Video works but audio does not
 
+The missing capture audio warning means LLCV received no audio data for the
+first 10 seconds or the stream stopped for at least 5 seconds. Valid silence
+does not trigger it. Check the capture audio input in Video.
+
 First check the speaker button's mute state and master/L/R volume. Press **M**
 (default) to unmute. If background auto-mute is enabled, activate the LLCV window.
 
 Some USB devices expose video and audio as separate DirectShow filters. Choose
 the matching USB audio input manually under **Capture audio device**. The audio
-input must provide 48 kHz mono/stereo uncompressed PCM or 32-bit float. 16-bit
+input must provide 48 kHz uncompressed PCM or 32-bit float. 16-bit
 stereo PCM remains the direct, conversion-free path.
+
+If effects are audible but dialogue is missing, select **Stereo (automatic)** in Audio.
+With a supported 5.1 or 7.1 PCM layout, LLCV mixes center dialogue into both speakers.
+If the device only sends two channels to the PC, set the console to stereo too.
 
 If audio breaks up only after a long session and separate filters are selected,
 observe the PCM trend in the Tab overlay and try clock-drift correction. For

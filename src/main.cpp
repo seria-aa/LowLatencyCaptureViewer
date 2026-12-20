@@ -53,6 +53,8 @@
 #include "capture/DolbyGrabber.h"
 #include "veyra/source/AverMediaVendorAudio.h"
 #endif
+#include "capture/AudioPacketMonitor.h"
+#include "capture/CaptureStartup.h"
 #ifdef LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC
 #include "capture/AudioInputRecovery.h"
 #endif
@@ -64,6 +66,7 @@
 #include "diagnostics/ContentFrameRateMonitor.h"
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
 #include "diagnostics/HdmiTransitionTrace.h"
+#include <fstream>
 #endif
 #include "video/CaptureRatePolicy.h"
 #include "capture/HdmiAutoInputObserver.h"
@@ -184,7 +187,7 @@ static constexpr llcv::rife_test::Status InterpolationNoticeStatus(
     // backend failures even if the last presentation reason is temporary.
     if (frame == Status::Unsupported &&
         (block == VfgBlock::SyncRecovering || block == VfgBlock::AwaitingCadence ||
-         block == VfgBlock::UnstableInput || block == VfgBlock::Native120))
+         block == VfgBlock::UnstableInput || block == VfgBlock::Native120 || block == VfgBlock::Still))
         return Status::Late;
     return frame;
 }
@@ -228,11 +231,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.5-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.6-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.5-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.6-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.5";
+constexpr wchar_t kAppVersionLabel[] = L"v2.5.6";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -458,6 +461,8 @@ static std::atomic<int> g_videoConfiguredFps{0};
 static std::atomic<llcv::presentation_ui::PlaybackOutput> g_videoOutputState{};
 static std::atomic<bool> g_directVideoActive{false};
 static std::atomic<HRESULT> g_captureFailureHr{S_OK};
+enum class CaptureStartFailure { Other, Audio, Combined };
+static std::atomic<CaptureStartFailure> g_captureStartFailure{CaptureStartFailure::Other};
 static constexpr HRESULT kSettingsProbeTimeout = MAKE_HRESULT(SEVERITY_ERROR, FACILITY_ITF, 0x631);
 static std::atomic<bool> g_audioStartupProbeTimeout{false};
 static std::atomic<const wchar_t*> g_captureFailureStage{nullptr}; // Static stage literals only.
@@ -494,6 +499,13 @@ static std::atomic<uint64_t> g_audioMonitorStartMs{0};
 static std::atomic<uint64_t> g_audioLastUnderrunMs{0};
 static std::atomic<uint64_t> g_audioLastOverrunMs{0};
 static std::atomic<uint64_t> g_audioLastCaptureCallbackMs{0};
+static std::atomic<uint64_t> g_videoPcmStartedMs{0};
+static bool CaptureAudioMissing() {
+    using Monitor = llcv::capture::AudioPacketMonitor;
+    const auto start = g_videoPcmStartedMs.load(std::memory_order_acquire);
+    return start && Monitor(start).Check(GetTickCount64(), g_audioLastCaptureCallbackMs.load(
+        std::memory_order_acquire)) != Monitor::Timeout::None;
+}
 static std::atomic<uint64_t> g_audioLatePacketUnderruns{0};
 static std::atomic<uint64_t> g_audioResamplerUnderruns{0};
 static std::atomic<UINT32> g_audioMinimumPreRenderFrames{UINT32_MAX};
@@ -507,7 +519,7 @@ static std::atomic<bool> g_playbackMuted{false};
 static std::atomic<uint64_t> g_volumeHudUntilMs{0};
 enum class TransientHudContent { Volume, OneToOne, OneToOneUnavailable,
     ScreenshotPending, ScreenshotBusy, ScreenshotSaved, ScreenshotCopied,
-    ScreenshotClipboardFailed, ScreenshotFailed, ScreenshotTimeout
+    ScreenshotClipboardFailed, ScreenshotFailed, ScreenshotTimeout, NoCaptureAudio
 #ifdef LLCV_VSR_FEATURE
     , VsrPending, VsrOn, VsrOff, VsrUnavailable, VsrRgb24RateUnavailable, VsrRateNeedsSettings, VsrRejected, VsrFailed
     , CmaaNisPending, CmaaNisOn, CmaaNisOff, CmaaNisScaleBypass, CmaaNisFailed
@@ -629,6 +641,11 @@ static std::atomic<uint64_t> g_contentSample{0};
 static bool g_contentBaselineSmoke = false; // Set before playback for isolated A/B only.
 static std::filesystem::path g_hdmiTransitionTrace;
 static bool g_hdmiAdaptiveSmoke=false;
+static std::filesystem::path g_originalTrace;
+static bool g_originalBaseline=false;
+struct OriginalTiming { uint64_t sequence; int64_t arrival, begin, end; };
+static std::vector<OriginalTiming> g_originalRows;
+static int64_t g_originalBegin=0;
 static bool g_vfgCadenceSmoke = false;
 static bool g_vfgCadenceStall = false; // Isolated patterned smoke only.
 static bool g_vfgCadenceReject120 = false;
@@ -1438,6 +1455,7 @@ static bool OnPcmRingOverrun(void*, size_t droppedFrames) {
 static PcmRing g_ring{kRingFrames, &g_audioRingFrames,
                       OnPcmRingOverrun, nullptr};
 static bool Surround51Active() { return g_ring.Channels() == 6; }
+static std::atomic<unsigned> g_downmixInputChannels{0};
 #ifdef LLCV_DOLBY_CAPTURE
 static bool DolbyActive(){return Surround51Active()&&g_settings.dolbyCapture;}
 static bool DeliverDolby(const veyra::source::VendorPcmBlock& block){
@@ -1484,7 +1502,9 @@ static bool ConfirmVideoOnlyStart(HWND owner, const wchar_t* stage, HRESULT fail
           L"영상만 시작할까요?\n\n소리가 나지 않으며, 오디오와 함께 다시 시작하기 전까지 녹화할 수 없습니다. "
           L"아니요를 누르면 설정으로 돌아갑니다.",
         stage, static_cast<unsigned>(failure), HrText(failure).c_str(),
-        !surround ? L"" : IsEnglishUi()
+        !surround ? (IsEnglishUi()
+            ? L"Check the capture audio device. If it only supports stereo, set the console to stereo too.\n"
+            : L"캡처 오디오 장치를 확인하세요. 2채널만 지원하는 장치라면 콘솔도 스테레오로 설정하세요.\n") : IsEnglishUi()
 #ifdef LLCV_DOLBY_CAPTURE
             ? L"No valid 48 kHz surround input. For Dolby, select Dolby Digital 5.1 on the console. AVerMedia vendor capture requires the installed Multichannel Audio component."
             : L"48 kHz 서라운드 입력이 없습니다. Dolby 모드에서는 콘솔 출력을 Dolby Digital 5.1로 설정하세요. AVerMedia 전용 경로는 공식 Multichannel Audio 설치가 필요합니다.");
@@ -1492,8 +1512,8 @@ static bool ConfirmVideoOnlyStart(HWND owner, const wchar_t* stage, HRESULT fail
             ? L"Requires 48 kHz surround PCM, or a direct AC-3 device and a 5.1 decoder. PCM-labelled bitstreams are unsupported."
             : L"48 kHz 멀티채널 PCM 또는 AC-3를 직접 제공하는 장치와 5.1 디코더가 필요합니다. PCM으로 표시되는 압축 신호는 지원하지 않습니다.");
 #else
-            ? L"\nConsole LPCM 5.1 needs a 48 kHz 5.1/7.1 PCM capture input; Dolby/DTS bitstreams are not supported.\n"
-            : L"\n콘솔 LPCM 5.1에는 48 kHz 5.1/7.1 PCM 캡처 입력이 필요하며 Dolby/DTS 비트스트림은 지원하지 않습니다.\n");
+            ? L"5.1 requires 48 kHz 6/8-channel PCM capture. For stereo, select Stereo (automatic) in Audio.\n"
+            : L"5.1 출력에는 48 kHz 6·8채널 PCM 캡처가 필요합니다. 스테레오로 들으려면 오디오에서 ‘스테레오 (자동)’을 선택하세요.\n");
 #endif
     const auto answer = llcv::capture::AfterVideoOnlyPrompt(MessageBoxW(owner, message, L"LLCV",
         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1 | MB_SETFOREGROUND) == IDYES);
@@ -1537,18 +1557,18 @@ static ISampleGrabberCB* CreateAudioSampleCallback(
 static HRESULT FindCaptureFilter(
     const std::wstring& selectedId, IBaseFilter** output,
     std::wstring* selectedName = nullptr, std::wstring* selectedDevicePath = nullptr,
-    llcv::capture::LogCallback log = LogModuleMessage) {
+    llcv::capture::LogCallback log = LogModuleMessage, std::wstring* resolvedId = nullptr) {
     return llcv::capture::FindVideoCaptureFilter(
         selectedId, kCaptureName, output, selectedName,
-        log, selectedDevicePath);
+        log, selectedDevicePath, resolvedId);
 }
 
 static HRESULT FindCaptureAudioFilter(
     const std::wstring& selectedId, const std::wstring& videoName,
-    IBaseFilter** output, std::wstring* selectedName = nullptr) {
+    IBaseFilter** output, std::wstring* selectedName = nullptr, std::wstring* resolvedId = nullptr) {
     return llcv::capture::FindCaptureAudioFilter(
         selectedId, videoName, output, selectedName,
-        LogModuleMessage);
+        LogModuleMessage, resolvedId);
 }
 
 static HRESULT FindOutputPinByName(
@@ -4736,7 +4756,11 @@ struct DirectD3D11Renderer {
                 wcscpy_s(volumeText, keys::Expand(IsEnglishUi() ? en : ko,g_settings.shortcuts).c_str());
             } else
 #endif
-            if (hudContent >= TransientHudContent::ScreenshotPending) {
+            if (hudContent == TransientHudContent::NoCaptureAudio) {
+                wcscpy_s(volumeText, IsEnglishUi()
+                    ? L"No audio input\nCheck audio device"
+                    : L"오디오 입력 없음\n캡처 오디오 장치 확인");
+            } else if (hudContent >= TransientHudContent::ScreenshotPending) {
                 const wchar_t* ko = L"스크린샷 실패\n진단 로그 확인";
                 const wchar_t* en = L"Screenshot failed\nCheck diagnostic log";
                 switch (hudContent) {
@@ -5035,6 +5059,20 @@ struct DirectD3D11Renderer {
         return hr;
     }
 
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    int lastOriginalBadge = -1;
+    bool CanReuseOriginal() {
+        if (!captureFramePresented || occluded || lastOriginalBadge < 0 ||
+            g_osdVisible.load() || g_audioOsdVisible.load() || g_playbackMuted.load() ||
+            GetTickCount64() < g_volumeHudUntilMs.load()) return false;
+#ifdef LLCV_RECORDING
+        if (FAILED(recordingIndicator.Refresh()) || recordingIndicator.Visible()) return false;
+#endif
+        const int badge = g_fpsOsdVisible.load() ?
+            1 + llcv::overlay_ui::FpsBadge::DisplayRate(FpsBadgeContentRateTenths(GetTickCount64()) / 10.0) : 0;
+        return badge == lastOriginalBadge;
+    }
+#endif
     HRESULT drawOverlayQuads() {
         HRESULT hr = S_OK;
         bool recordingVisible = false;
@@ -5048,6 +5086,7 @@ struct DirectD3D11Renderer {
         const bool wasSampling=fpsBadgeSampling;
         fpsBadgeSampling=!osdVisible && g_fpsOsdVisible.load(std::memory_order_acquire);
         ID3D11ShaderResourceView* fpsView=nullptr;
+        [[maybe_unused]] int badgeRate = 0;
         if (fpsBadgeSampling) {
             int source=0;
             uint64_t intent=0;
@@ -5055,9 +5094,10 @@ struct DirectD3D11Renderer {
             if (llcv::rife_test::requested.load(std::memory_order_acquire)) source=fpsBadgeSourceFps;
             intent=llcv::rife_test::intentChanges.load(std::memory_order_acquire);
 #endif
-            fpsView=fpsBadge.Refresh(device,d2dFactory,dwriteFactory,overlayFonts,hdrOutput,IsEnglishUi(),
-                fpsBadgeCadence.Prepare(FpsBadgeClockUs(),FpsBadgeContentRateTenths(GetTickCount64()),
-                    source,g_contentSession.load(std::memory_order_acquire),intent));
+            const auto rates=fpsBadgeCadence.Prepare(FpsBadgeClockUs(),FpsBadgeContentRateTenths(GetTickCount64()),
+                    source,g_contentSession.load(std::memory_order_acquire),intent);
+            fpsView=fpsBadge.Refresh(device,d2dFactory,dwriteFactory,overlayFonts,hdrOutput,IsEnglishUi(),rates);
+            badgeRate = rates.submitted ? -1 : 1 + rates.detected;
         } else if (wasSampling) {
             fpsBadgeCadence.Reset();
         }
@@ -5080,6 +5120,10 @@ struct DirectD3D11Renderer {
                 hr = S_OK;
             }
         }
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+        lastOriginalBadge = (osdVisible || volumeVisible || audioVisible || recordingVisible || muteVisible)
+            ? -1 : badgeRate;
+#endif
         if (!osdVisible && !fpsView && !volumeVisible && !audioVisible && !recordingVisible && !muteVisible) return S_OK;
         hr = refreshOverlayLayouts(osdVisible, volumeVisible, audioVisible);
         if (FAILED(hr)) return hr;
@@ -5615,6 +5659,11 @@ struct DirectD3D11Renderer {
 #endif
                 g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::None,std::memory_order_relaxed);
                 switch(interpolationPresenter.plan.slot){
+                case Slot::Still:
+                    rifeHalf.DiscardAutoPair();
+                    g_vfgPresentationBlock.store(llcv::presentation::VfgBlock::Still,std::memory_order_relaxed);
+                    if (status.load()!=Status::Failed) status=Status::Unsupported;
+                    break;
                 case Slot::Unlocked:
                 case Slot::UnstableInput:
                 case Slot::Native:
@@ -5625,16 +5674,19 @@ struct DirectD3D11Renderer {
                         std::memory_order_relaxed);
                     status=Status::Unsupported;
                     break;
+                case Slot::Prime:
                 case Slot::Seed:
                     // Cache just this endpoint. Never bridge an unknown or long run.
                     rifeHalf.DiscardAutoPair();
                     [[fallthrough]];
-                case Slot::Start:
+                case Slot::Start: {
+                    const int inputFps=interpolationPresenter.plan.InputFps();
                     generatedInput=rifeHalf.Submit(device,context,videoDevice,videoContext,processor,
                         enumerator,nv12Textures[activeUploadSurface],captureWidth,captureHeight,
-                        interpolationPresenter.plan.SourceFps(),arrivalUs,2,
-                        llcv::video::VfgAutoMidpointSlotUs(captureFps,interpolationPresenter.plan.SourceFps()),false,reference);
+                        inputFps,arrivalUs,2,
+                        llcv::video::VfgAutoMidpointSlotUs(captureFps,inputFps),false,reference);
                     break;
+                }
                 case Slot::Original:
                     break;
                 }
@@ -5898,6 +5950,9 @@ struct DirectD3D11Renderer {
         const auto auto60OriginalSlack=trackAuto60Original && !generatedInput
             ? arrivalUs + 2*llcv::video::VfgAutoMidpointSlotUs(captureFps,60) - presentClock() : 0;
 #endif
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+        if (!g_originalTrace.empty()) g_originalBegin=presentClock();
+#endif
         hr = swapChain->Present(syncInterval, flags);
         if (hr==S_OK && fpsBadgeSampling)
             fpsBadgeCadence.Presented(FpsBadgeClockUs(),generatedInput!=nullptr);
@@ -5973,7 +6028,184 @@ struct DirectD3D11Renderer {
     }
 };
 
+// A pin advertising PCM is not proof that it can be connected. Only the
+// automatic route may fall back, and only after removing the partial branch.
+struct PcmInputPlan {
+    bool surround;
+    bool downmix = false;
+
+    template<class Multi, class Stereo>
+    HRESULT FindPin(bool allowMulti, Multi multi, Stereo stereo) {
+        if (surround) return multi();
+        downmix = allowMulti && SUCCEEDED(multi());
+        return downmix ? S_OK : stereo();
+    }
+    template<class Attempt, class Cleanup>
+    HRESULT Connect(Attempt attempt, Cleanup cleanup) {
+        const HRESULT hr = attempt(true);
+        if (SUCCEEDED(hr) || !downmix) return hr;
+        const HRESULT removed = cleanup(hr);
+        if (FAILED(removed)) return removed;
+        downmix = false;
+        return attempt(false);
+    }
+};
+
+// Audio-only and video playback must negotiate the same input. The channel
+// count in the ring describes output, not the capture device's pin layout.
+static HRESULT ConnectPcmCapture(llcv::capture::DirectShowGraphResources& resources,
+                                 llcv::capture_audio::Format& selectedAudioFormat,
+                                 const wchar_t*& initializationStage,
+                                 const std::wstring& audioId, std::wstring* resolvedId = nullptr,
+                                 bool internalOnly = false) {
+    auto* graph = resources.graph;
+    auto* capture = resources.capture;
+    auto*& audioCapture = resources.audioCapture;
+    auto*& audioPin = resources.audioPin;
+    auto*& audioGrabberFilter = resources.audioGrabberFilter;
+    auto*& audioGrabber = resources.audioGrabber;
+    auto*& audioNullRenderer = resources.audioNullRenderer;
+    auto*& audioGrabberIn = resources.audioGrabberInput;
+    auto*& audioGrabberOut = resources.audioGrabberOutput;
+    auto*& audioNullIn = resources.audioNullInput;
+    auto*& audioCallback = resources.audioCallback;
+    auto*& selectedAudioType = resources.selectedAudioType;
+    PcmInputPlan plan{Surround51Active()};
+    const auto attempt = [&](bool preferMulti) -> HRESULT {
+        if (resolvedId) resolvedId->clear();
+        const auto findPin = [&](IBaseFilter* source) -> HRESULT {
+            // A driver's stereo pin may only carry HDMI front L/R.
+            return plan.FindPin(preferMulti,
+                [&] { return SurroundPin(source, &audioPin); },
+                [&] { return llcv::capture_audio::FindStereoPin(source, &audioPin,
+                            source == capture ? kAudioPinName : nullptr); });
+        };
+        g_activeCaptureAudioDeviceName = g_activeCaptureDeviceName;
+        initializationStage = L"find audio output pin on video capture filter";
+        HRESULT hr = audioId.empty() ? findPin(capture) : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        if (FAILED(hr) && internalOnly) return hr;
+        if (FAILED(hr)) {
+            if (plan.surround) g_captureAudioRejected.store(true);
+            initializationStage = audioId.empty()
+                ? L"find matching separate capture audio filter"
+                : L"find selected separate capture audio filter";
+            hr = FindCaptureAudioFilter(audioId, g_activeCaptureDeviceName,
+                                        &audioCapture, &g_activeCaptureAudioDeviceName, resolvedId);
+            if (FAILED(hr)) return hr;
+            initializationStage = L"add separate capture audio filter";
+            hr = graph->AddFilter(audioCapture, L"Selected Capture Audio Device");
+            if (FAILED(hr)) return hr;
+            initializationStage = L"find audio output pin on separate capture filter";
+            hr = findPin(audioCapture);
+            if (FAILED(hr)) return hr;
+        }
+        g_captureAudioRejected.store(false);
+        initializationStage = L"negotiate supported capture audio format";
+        llcv::capture_audio::Rejection audioFormatRejection =
+            llcv::capture_audio::Rejection::Malformed;
+#ifdef LLCV_DOLBY_CAPTURE
+        if(DolbyActive()){selectedAudioType=llcv::dolby::Type(audioPin);selectedAudioFormat=DolbyFormat();}
+        else
+#endif
+        selectedAudioType = llcv::capture_audio::SelectSupportedType(
+            audioPin, selectedAudioFormat, &audioFormatRejection, (plan.surround || plan.downmix));
+#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
+        const bool decodeAc3=!selectedAudioType&&Surround51Active()&&llcv::capture_audio::OffersAc3(audioPin);
+        if(decodeAc3)selectedAudioType=llcv::capture_audio::PcmDecoderTarget();
+#endif
+        if (!selectedAudioType) {
+            if (plan.surround) g_captureAudioRejected.store(true);
+            fwprintf(stderr, L"[audio] capture input rejected: %s\n",
+                     llcv::capture_audio::DescribeRejection(
+                         audioFormatRejection).c_str());
+            hr = VFW_E_TYPE_NOT_ACCEPTED;
+            return hr;
+        }
+        if (plan.downmix) selectedAudioFormat.path = llcv::capture_audio::Path::DownmixToStereo;
+        fwprintf(stderr, L"[audio] capture input: %s\n",
+                 llcv::capture_audio::Describe(selectedAudioFormat).c_str());
+#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
+#ifdef LLCV_DOLBY_CAPTURE
+        if(!DolbyActive())
+#endif
+        if(!decodeAc3)
+#endif
+        SuggestCaptureBuffer(audioPin, selectedAudioFormat.blockAlign);
+
+        initializationStage = L"build supported PCM/float audio sample path";
+        hr = CoCreateInstance(kSampleGrabberClassId, nullptr,
+                              CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&audioGrabberFilter));
+        if (FAILED(hr)) return hr;
+        hr = graph->AddFilter(audioGrabberFilter, L"PCM Latest Audio");
+        if (FAILED(hr)) return hr;
+        hr = audioGrabberFilter->QueryInterface(
+            __uuidof(ISampleGrabber),
+            reinterpret_cast<void**>(&audioGrabber));
+        if (FAILED(hr)) return hr;
+
+        hr = audioGrabber->SetMediaType(selectedAudioType);
+        if (FAILED(hr)) return hr;
+        audioGrabber->SetOneShot(FALSE);
+        audioGrabber->SetBufferSamples(FALSE);
+
+
+        hr = CoCreateInstance(kNullRendererClassId, nullptr,
+                              CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&audioNullRenderer));
+        if (FAILED(hr)) return hr;
+        hr = graph->AddFilter(audioNullRenderer, L"Audio Null Renderer");
+        if (FAILED(hr)) return hr;
+        if (FAILED(hr = GetFirstPin(audioGrabberFilter, PINDIR_INPUT,
+                                    &audioGrabberIn))) return hr;
+        if (FAILED(hr = GetFirstPin(audioGrabberFilter, PINDIR_OUTPUT,
+                                    &audioGrabberOut))) return hr;
+        if (FAILED(hr = GetFirstPin(audioNullRenderer, PINDIR_INPUT,
+                                    &audioNullIn))) return hr;
+        if (plan.surround || plan.downmix) g_captureAudioRejected.store(true);
+#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
+        if(decodeAc3){hr=llcv::capture_audio::ConnectAc3Decoder(graph,audioPin,audioGrabberIn,selectedAudioFormat);if(FAILED(hr))return hr;}
+        else
+#endif
+        if (FAILED(hr = graph->ConnectDirect(audioPin, audioGrabberIn,
+                                             selectedAudioType))) return hr;
+#ifdef LLCV_DOLBY_CAPTURE
+        if(DolbyActive())audioCallback=new llcv::dolby::Grabber(llcv::dolby::ClassifyWire(*selectedAudioType),DeliverDolby,g_captureAudioRejected);
+        else
+#endif
+        audioCallback = CreateAudioSampleCallback(selectedAudioFormat);
+        hr = audioGrabber->SetCallback(audioCallback, 0);
+        if (FAILED(hr)) return hr;
+#ifdef LLCV_DOLBY_CAPTURE
+        if(DolbyActive()){g_captureAudioRejected.store(false);}
+        else
+#endif
+        if (plan.surround || plan.downmix) {
+            hr = llcv::capture_audio::VerifySurroundConnection(audioGrabberIn, selectedAudioFormat);
+            g_captureAudioRejected.store(FAILED(hr));
+            if (FAILED(hr)) return hr;
+        }
+        ReportConnectedAudioAllocator(audioGrabberIn,
+                                      selectedAudioFormat.blockAlign);
+        if (FAILED(hr = graph->Connect(audioGrabberOut, audioNullIn))) return hr;
+        return S_OK;
+    };
+    const HRESULT hr = plan.Connect(attempt, [&](HRESULT failure) {
+        LogHr(L"Multichannel PCM unavailable; retrying stereo", failure);
+        selectedAudioFormat = {};
+        g_captureAudioRejected.store(false);
+        return resources.RemoveAudioBranch();
+    });
+    if (SUCCEEDED(hr)) {
+        g_captureAudioAvailable.store(true, std::memory_order_release);
+        g_downmixInputChannels.store(plan.downmix ? selectedAudioFormat.channels : 0);
+    }
+    return hr;
+}
+
 static void BeginCaptureAttempt() {
+    g_captureStartFailure.store(CaptureStartFailure::Other);
+    g_downmixInputChannels.store(0);
     // A retry can fail before opening the graph (e.g. while acquiring the
     // device). Don't report a previous attempt's rejection or disconnect.
     g_captureFailureHr.store(S_OK, std::memory_order_release);
@@ -6030,15 +6262,6 @@ static bool AudioOnlyCaptureLoop() {
     auto*& mediaFilter = resources.mediaFilter;
     auto*& capture = resources.capture;
     auto*& audioCapture = resources.audioCapture;
-    auto*& audioPin = resources.audioPin;
-    auto*& audioGrabberFilter = resources.audioGrabberFilter;
-    auto*& audioGrabber = resources.audioGrabber;
-    auto*& audioNullRenderer = resources.audioNullRenderer;
-    auto*& audioGrabberIn = resources.audioGrabberInput;
-    auto*& audioGrabberOut = resources.audioGrabberOutput;
-    auto*& audioNullIn = resources.audioNullInput;
-    auto*& audioCallback = resources.audioCallback;
-    auto*& selectedAudioType = resources.selectedAudioType;
     llcv::capture_audio::Format selectedAudioFormat{};
     bool initialized = false;
 #ifdef LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC
@@ -6084,124 +6307,12 @@ static bool AudioOnlyCaptureLoop() {
             if (FAILED(hr)) break;
             hr = graph->AddFilter(capture, L"Selected Capture Device");
             if (FAILED(hr)) break;
-            g_activeCaptureAudioDeviceName = g_activeCaptureDeviceName;
-            hr = Surround51Active()
-                ? SurroundPin(capture, &audioPin)
-                : FindOutputPinByName(capture, kAudioPinName, &audioPin);
-            if (FAILED(hr) && !Surround51Active()) {
-                hr = FindOutputPinByMajorType(capture, MEDIATYPE_Audio,
-                                              &audioPin);
-            }
-            if (Surround51Active()) g_captureAudioRejected.store(FAILED(hr));
         } else {
             g_activeCaptureDeviceName = L"(audio-only)";
-            hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         }
-
-        if (FAILED(hr)) {
-            initializationStage = L"find selected capture audio filter";
-            hr = FindCaptureAudioFilter(g_settings.captureAudioDeviceId,
-                                        g_activeCaptureDeviceName,
-                                        &audioCapture,
-                                        &g_activeCaptureAudioDeviceName);
-            if (FAILED(hr)) break;
-            hr = graph->AddFilter(audioCapture,
-                                  L"Selected Capture Audio Device");
-            if (FAILED(hr)) break;
-            hr = Surround51Active()
-                ? SurroundPin(audioCapture, &audioPin)
-                : FindOutputPinByMajorType(audioCapture, MEDIATYPE_Audio, &audioPin);
-            if (Surround51Active()) g_captureAudioRejected.store(FAILED(hr));
-        }
+        hr = ConnectPcmCapture(resources, selectedAudioFormat, initializationStage,
+                               g_settings.captureAudioDeviceId);
         if (FAILED(hr)) break;
-        g_captureAudioAvailable.store(true, std::memory_order_release);
-
-        initializationStage = L"negotiate supported capture audio format";
-        llcv::capture_audio::Rejection rejection =
-            llcv::capture_audio::Rejection::Malformed;
-#ifdef LLCV_DOLBY_CAPTURE
-        if(DolbyActive()){selectedAudioType=llcv::dolby::Type(audioPin);selectedAudioFormat=DolbyFormat();}
-        else
-#endif
-        selectedAudioType = llcv::capture_audio::SelectSupportedType(
-            audioPin, selectedAudioFormat, &rejection, Surround51Active());
-#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
-        const bool decodeAc3=!selectedAudioType&&Surround51Active()&&llcv::capture_audio::OffersAc3(audioPin);
-        if(decodeAc3)selectedAudioType=llcv::capture_audio::PcmDecoderTarget();
-#endif
-        if (!selectedAudioType) {
-            if (Surround51Active()) g_captureAudioRejected.store(true);
-            fwprintf(stderr, L"[audio] capture input rejected: %s\n",
-                     llcv::capture_audio::DescribeRejection(rejection).c_str());
-            hr = VFW_E_TYPE_NOT_ACCEPTED;
-            break;
-        }
-        fwprintf(stderr, L"[audio] capture input: %s\n",
-                 llcv::capture_audio::Describe(selectedAudioFormat).c_str());
-#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
-#ifdef LLCV_DOLBY_CAPTURE
-        if(!DolbyActive())
-#endif
-        if(!decodeAc3)
-#endif
-        SuggestCaptureBuffer(audioPin, selectedAudioFormat.blockAlign);
-
-        initializationStage = L"build audio-only sample path";
-        hr = CoCreateInstance(kSampleGrabberClassId, nullptr,
-                              CLSCTX_INPROC_SERVER,
-                              IID_PPV_ARGS(&audioGrabberFilter));
-        if (FAILED(hr)) break;
-        hr = graph->AddFilter(audioGrabberFilter, L"PCM Latest Audio");
-        if (FAILED(hr)) break;
-        hr = audioGrabberFilter->QueryInterface(
-            __uuidof(ISampleGrabber),
-            reinterpret_cast<void**>(&audioGrabber));
-        if (FAILED(hr)) break;
-        hr = audioGrabber->SetMediaType(selectedAudioType);
-        if (FAILED(hr)) break;
-        audioGrabber->SetOneShot(FALSE);
-        audioGrabber->SetBufferSamples(FALSE);
-
-
-        hr = CoCreateInstance(kNullRendererClassId, nullptr,
-                              CLSCTX_INPROC_SERVER,
-                              IID_PPV_ARGS(&audioNullRenderer));
-        if (FAILED(hr)) break;
-        hr = graph->AddFilter(audioNullRenderer, L"Audio Null Renderer");
-        if (FAILED(hr)) break;
-        if (FAILED(hr = GetFirstPin(audioGrabberFilter, PINDIR_INPUT,
-                                    &audioGrabberIn))) break;
-        if (FAILED(hr = GetFirstPin(audioGrabberFilter, PINDIR_OUTPUT,
-                                    &audioGrabberOut))) break;
-        if (FAILED(hr = GetFirstPin(audioNullRenderer, PINDIR_INPUT,
-                                    &audioNullIn))) break;
-        if (Surround51Active()) g_captureAudioRejected.store(true);
-#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
-        if(decodeAc3){hr=llcv::capture_audio::ConnectAc3Decoder(graph,audioPin,audioGrabberIn,selectedAudioFormat);if(FAILED(hr))break;}
-        else
-#endif
-        if (FAILED(hr = graph->ConnectDirect(audioPin, audioGrabberIn,
-                                             selectedAudioType))) break;
-#ifdef LLCV_DOLBY_CAPTURE
-        if(DolbyActive())audioCallback=new llcv::dolby::Grabber(llcv::dolby::ClassifyWire(*selectedAudioType),DeliverDolby,g_captureAudioRejected);
-        else
-#endif
-        audioCallback = CreateAudioSampleCallback(selectedAudioFormat);
-        hr = audioGrabber->SetCallback(audioCallback, 0);
-        if (FAILED(hr)) break;
-#ifdef LLCV_DOLBY_CAPTURE
-        if(DolbyActive()){g_captureAudioRejected.store(false);}
-        else
-#endif
-        if (Surround51Active()) {
-            hr = llcv::capture_audio::VerifySurroundConnection(audioGrabberIn, selectedAudioFormat);
-            if (FAILED(hr)) break;
-            g_captureAudioRejected.store(false);
-        }
-        ReportConnectedAudioAllocator(audioGrabberIn,
-                                      selectedAudioFormat.blockAlign);
-        if (FAILED(hr = graph->Connect(audioGrabberOut, audioNullIn))) break;
-
         initializationStage = L"start audio-only capture graph";
         hr = resources.events.Initialize(graph);
         if (FAILED(hr)) break;
@@ -6396,6 +6507,7 @@ static bool RequestHdmiCaptureRate(AutoFpsCaptureRetry& retry,
 // The user starts one playback session even when HDMI rate changes rebuild
 // the DirectShow graph. Only accepting the video-only prompt opts out of audio.
 struct CapturePlaybackSession {
+    llcv::capture::CaptureStartup startup;
     bool videoOnlyAccepted = false;
     template<class Connect> HRESULT ConnectAudio(Connect&& connect) const {
         return videoOnlyAccepted ? S_FALSE : connect();
@@ -6403,7 +6515,9 @@ struct CapturePlaybackSession {
     ~CapturePlaybackSession() { g_screenshots.Stop(); }
 };
 
-static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
+static bool CaptureRenderOnce(CapturePlaybackSession& playback,
+                                 const std::wstring& videoId, const std::wstring& audioId,
+                                 bool internalOnly, llcv::capture::CaptureOpen& opening,
                                  HWND host, bool smokeVideoOverride, VideoPixelFormat wantedFormat,
                                  AutoFpsCaptureRetry* retry, DirectD3D11Renderer* retained=nullptr) {
     g_contentSample.store(0, std::memory_order_relaxed);
@@ -6447,7 +6561,6 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
     auto*& capture = resources.capture;
     auto*& audioCapture = resources.audioCapture;
     auto*& videoPin = resources.videoPin;
-    auto*& audioPin = resources.audioPin;
     auto*& grabberFilter = resources.videoGrabberFilter;
     auto*& grabber = resources.videoGrabber;
     auto*& nullRenderer = resources.videoNullRenderer;
@@ -6455,15 +6568,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
     auto*& grabberOut = resources.videoGrabberOutput;
     auto*& nullIn = resources.videoNullInput;
     auto*& callback = resources.videoCallback;
-    auto*& audioGrabberFilter = resources.audioGrabberFilter;
-    auto*& audioGrabber = resources.audioGrabber;
-    auto*& audioNullRenderer = resources.audioNullRenderer;
-    auto*& audioGrabberIn = resources.audioGrabberInput;
-    auto*& audioGrabberOut = resources.audioGrabberOutput;
-    auto*& audioNullIn = resources.audioNullInput;
-    auto*& audioCallback = resources.audioCallback;
     auto*& activeVideoType = resources.activeVideoType;
-    auto*& selectedAudioType = resources.selectedAudioType;
     llcv::capture_audio::Format selectedAudioFormat{};
     auto*& frameEvent = resources.frameEvent;
     bool initialized = false;
@@ -6488,9 +6593,9 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
         if (mediaFilter) mediaFilter->SetSyncSource(nullptr);
 
         initializationStage = L"find selected video capture filter";
-        hr = FindCaptureFilter(g_settings.captureDeviceId, &capture,
-                               &g_activeCaptureDeviceName, &selectedVideoDevicePath);
-        if (FAILED(hr)) break;
+        hr = FindCaptureFilter(videoId, &capture, &g_activeCaptureDeviceName,
+                               &selectedVideoDevicePath, LogModuleMessage, &opening.videoId);
+        if (FAILED(hr)) { opening.DriverFailure(hr); break; }
         initializationStage = L"add selected video capture filter";
         hr = graph->AddFilter(capture, L"Selected Capture Device");
         if (FAILED(hr)) break;
@@ -6531,6 +6636,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 acceptedCandidateColor,&acceptedCandidateSubtype,&driverRejectedFormat);
             if(FAILED(result)){
                 LogHr(L"ConfigureVideoPin(exact format)",result);
+                if (driverRejectedFormat) opening.DriverFailure(result);
                 noteAutoFpsReject(result,driverRejectedFormat?AutoFpsFailureStage::SubmitVideoFormat:
                     AutoFpsFailureStage::Negotiation);
                 return result;
@@ -6568,6 +6674,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 activeVideoType=nullptr;
             }
             imageBytes=0;stride=0;configuredFps=0;acceptedCandidateColor={};acceptedCandidateSubtype={};
+            opening.retryable = false;
             hr=negotiateCapture();
         }
 #endif
@@ -6688,6 +6795,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
 #endif
         hr=graph->ConnectDirect(videoPin,grabberIn,nullptr);
         if(FAILED(hr)) {
+            opening.DriverFailure(hr);
             noteAutoFpsReject(hr,AutoFpsFailureStage::SubmitVideoFormat);
             break;
         }
@@ -6856,7 +6964,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
         const auto connectCaptureAudio = [&]() -> HRESULT {
 #ifdef LLCV_DOLBY_CAPTURE
             if(g_settings.dolbyCapture&&!DolbyActive()){initializationStage=L"Dolby 5.1 requires WASAPI Shared";hr=VFW_E_TYPE_NOT_ACCEPTED;return hr;}
-            if(DolbyActive()&&g_settings.captureAudioDeviceId.empty()){
+            if(DolbyActive()&&audioId.empty()){
                 vendorAudio=std::make_unique<veyra::source::AverMediaVendorAudio>();
                 if(vendorAudio->start(DeliverDolby,g_activeCaptureDeviceName,selectedVideoDevicePath)){
                     selectedAudioFormat=DolbyFormat();g_activeCaptureAudioDeviceName=L"AVerMedia Dolby";
@@ -6865,132 +6973,8 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 vendorAudio.reset(); // No matching installed component: try explicitly negotiated audio instead.
             }
 #endif
-            // Prefer an audio pin on the selected video filter. Many USB UVC
-            // capture devices instead expose their capture audio as a separate
-            // DirectShow audio-input filter, which is added to this same graph.
-            IBaseFilter* audioSource = capture;
-            g_activeCaptureAudioDeviceName = g_activeCaptureDeviceName;
-            initializationStage = L"find audio output pin on video capture filter";
-            hr = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-            if (g_settings.captureAudioDeviceId.empty()) {
-                hr = Surround51Active()
-                    ? SurroundPin(capture, &audioPin)
-                    : FindOutputPinByName(capture, kAudioPinName, &audioPin);
-                if (FAILED(hr) && !Surround51Active()) {
-                    hr = FindOutputPinByMajorType(capture, MEDIATYPE_Audio, &audioPin);
-                }
-                if (Surround51Active()) g_captureAudioRejected.store(FAILED(hr));
-            }
-            if (FAILED(hr)) {
-                initializationStage = g_settings.captureAudioDeviceId.empty()
-                    ? L"find matching separate capture audio filter"
-                    : L"find selected separate capture audio filter";
-                hr = FindCaptureAudioFilter(g_settings.captureAudioDeviceId,
-                                            g_activeCaptureDeviceName,
-                                            &audioCapture,
-                                            &g_activeCaptureAudioDeviceName);
-                if (FAILED(hr)) return hr;
-                initializationStage = L"add separate capture audio filter";
-                hr = graph->AddFilter(audioCapture, L"Selected Capture Audio Device");
-                if (FAILED(hr)) return hr;
-                audioSource = audioCapture;
-                initializationStage = L"find audio output pin on separate capture filter";
-                hr = Surround51Active()
-                    ? SurroundPin(audioSource, &audioPin)
-                    : FindOutputPinByMajorType(audioSource, MEDIATYPE_Audio, &audioPin);
-                if (Surround51Active()) g_captureAudioRejected.store(FAILED(hr));
-            }
-            if (FAILED(hr)) return hr;
-            g_captureAudioAvailable.store(true, std::memory_order_release);
-
-            initializationStage = L"negotiate supported capture audio format";
-            llcv::capture_audio::Rejection audioFormatRejection =
-                llcv::capture_audio::Rejection::Malformed;
-#ifdef LLCV_DOLBY_CAPTURE
-            if(DolbyActive()){selectedAudioType=llcv::dolby::Type(audioPin);selectedAudioFormat=DolbyFormat();}
-            else
-#endif
-            selectedAudioType = llcv::capture_audio::SelectSupportedType(
-                audioPin, selectedAudioFormat, &audioFormatRejection, Surround51Active());
-#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
-            const bool decodeAc3=!selectedAudioType&&Surround51Active()&&llcv::capture_audio::OffersAc3(audioPin);
-            if(decodeAc3)selectedAudioType=llcv::capture_audio::PcmDecoderTarget();
-#endif
-            if (!selectedAudioType) {
-                if (Surround51Active()) g_captureAudioRejected.store(true);
-                fwprintf(stderr, L"[audio] capture input rejected: %s\n",
-                         llcv::capture_audio::DescribeRejection(
-                             audioFormatRejection).c_str());
-                hr = VFW_E_TYPE_NOT_ACCEPTED;
-                return hr;
-            }
-            fwprintf(stderr, L"[audio] capture input: %s\n",
-                     llcv::capture_audio::Describe(selectedAudioFormat).c_str());
-#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
-#ifdef LLCV_DOLBY_CAPTURE
-            if(!DolbyActive())
-#endif
-            if(!decodeAc3)
-#endif
-            SuggestCaptureBuffer(audioPin, selectedAudioFormat.blockAlign);
-
-            initializationStage = L"build supported PCM/float audio sample path";
-            hr = CoCreateInstance(kSampleGrabberClassId, nullptr,
-                                  CLSCTX_INPROC_SERVER,
-                                  IID_PPV_ARGS(&audioGrabberFilter));
-            if (FAILED(hr)) return hr;
-            hr = graph->AddFilter(audioGrabberFilter, L"PCM Latest Audio");
-            if (FAILED(hr)) return hr;
-            hr = audioGrabberFilter->QueryInterface(
-                __uuidof(ISampleGrabber),
-                reinterpret_cast<void**>(&audioGrabber));
-            if (FAILED(hr)) return hr;
-
-            hr = audioGrabber->SetMediaType(selectedAudioType);
-            if (FAILED(hr)) return hr;
-            audioGrabber->SetOneShot(FALSE);
-            audioGrabber->SetBufferSamples(FALSE);
-
-
-            hr = CoCreateInstance(kNullRendererClassId, nullptr,
-                                  CLSCTX_INPROC_SERVER,
-                                  IID_PPV_ARGS(&audioNullRenderer));
-            if (FAILED(hr)) return hr;
-            hr = graph->AddFilter(audioNullRenderer, L"Audio Null Renderer");
-            if (FAILED(hr)) return hr;
-            if (FAILED(hr = GetFirstPin(audioGrabberFilter, PINDIR_INPUT,
-                                        &audioGrabberIn))) return hr;
-            if (FAILED(hr = GetFirstPin(audioGrabberFilter, PINDIR_OUTPUT,
-                                        &audioGrabberOut))) return hr;
-            if (FAILED(hr = GetFirstPin(audioNullRenderer, PINDIR_INPUT,
-                                        &audioNullIn))) return hr;
-            if (Surround51Active()) g_captureAudioRejected.store(true);
-#if defined(LLCV_RIFE_OPTIONAL) && !defined(LLCV_INTERPOLATION_RELEASE)
-            if(decodeAc3){hr=llcv::capture_audio::ConnectAc3Decoder(graph,audioPin,audioGrabberIn,selectedAudioFormat);if(FAILED(hr))return hr;}
-            else
-#endif
-            if (FAILED(hr = graph->ConnectDirect(audioPin, audioGrabberIn,
-                                                 selectedAudioType))) return hr;
-#ifdef LLCV_DOLBY_CAPTURE
-            if(DolbyActive())audioCallback=new llcv::dolby::Grabber(llcv::dolby::ClassifyWire(*selectedAudioType),DeliverDolby,g_captureAudioRejected);
-            else
-#endif
-            audioCallback = CreateAudioSampleCallback(selectedAudioFormat);
-            hr = audioGrabber->SetCallback(audioCallback, 0);
-            if (FAILED(hr)) return hr;
-#ifdef LLCV_DOLBY_CAPTURE
-            if(DolbyActive()){g_captureAudioRejected.store(false);}
-            else
-#endif
-            if (Surround51Active()) {
-                hr = llcv::capture_audio::VerifySurroundConnection(audioGrabberIn, selectedAudioFormat);
-                g_captureAudioRejected.store(FAILED(hr));
-                if (FAILED(hr)) return hr;
-            }
-            ReportConnectedAudioAllocator(audioGrabberIn,
-                                          selectedAudioFormat.blockAlign);
-            if (FAILED(hr = graph->Connect(audioGrabberOut, audioNullIn))) return hr;
-            return S_OK;
+            return ConnectPcmCapture(resources, selectedAudioFormat, initializationStage,
+                                     audioId, &opening.audioId, internalOnly);
         };
         hr = playback.ConnectAudio(connectCaptureAudio);
         if (FAILED(hr)) {
@@ -7001,7 +6985,10 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 audioCapture && audioCapture != capture)
                 LogFilterPins(audioCapture, L"separate capture audio filter");
             if (!ConfirmVideoOnlyStart(GetAncestor(host, GA_ROOT), initializationStage,
-                                       audioFailure, Surround51Active())) break;
+                                       audioFailure, Surround51Active())) {
+                g_captureStartFailure.store(CaptureStartFailure::Audio);
+                break;
+            }
             initializationStage = L"remove failed capture audio branch";
             hr = resources.RemoveAudioBranch();
             if (FAILED(hr)) break;
@@ -7017,7 +7004,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
             fwprintf(stderr, L"[audio] continuing with video only; no sound, recording unavailable.\n");
         }
 
-        initializationStage = L"connect and start capture graph";
+        initializationStage = L"initialize capture graph events";
 #ifdef LLCV_RECORDING
         auto recordingFormat=sampleFormat;
         AM_MEDIA_TYPE recordingType{};
@@ -7044,8 +7031,21 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
 #endif
         hr = resources.events.Initialize(graph);
         if (FAILED(hr)) break;
+        initializationStage = playback.videoOnlyAccepted ? L"start video-only capture graph"
+                                                         : L"start combined video and audio capture graph";
+        // A driver can deliver its first PCM packet inside Run.
+        const auto pcmStart = GetTickCount64();
         hr = control->Run();
-        if (FAILED(hr)) break;
+        if (FAILED(hr)) {
+            opening.internalAudio = !audioCapture;
+            if (!playback.videoOnlyAccepted)
+                g_captureStartFailure.store(CaptureStartFailure::Combined);
+            if (opening.internalAudio || !opening.audioId.empty()) opening.DriverFailure(hr);
+            break;
+        }
+        playback.startup.Started();
+        if (!playback.videoOnlyAccepted && resources.audioCallback)
+            g_videoPcmStartedMs.store(pcmStart, std::memory_order_release);
         initialized = true;
         g_captureFailureStage.store(L"video capture graph running");
         captureLease.Release();
@@ -7119,6 +7119,9 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
 
         int64_t arrivalUs = 0;
         uint64_t contentSequence = 0;
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+        llcv::video::OriginalRepeats originals;
+#endif
         uint32_t session = 0;
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
         bool loggedContentRate = false;
@@ -7390,7 +7393,8 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 continue;
             }
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-            llcv::rife_test::CaptureReference reference;
+            llcv::rife_test::CaptureReference reference, originalReference;
+            bool omitRepeat = false;
             if(compressedVideo)renderer.ObserveVfgCadence(nullptr,0,0,arrivalUs,contentSequence,configuredFormat,true);
 #endif
             if (compressedVideo) {
@@ -7469,6 +7473,22 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                         g_spatialTrace.Snapshot(sampleData,static_cast<size_t>(std::max(0L,videoSample->GetActualDataLength())),
                             rendererInputFormat==VideoPixelFormat::P010);
 #endif
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+                    bool originalOnly = !reference.copy.dst && renderer.autoFpsCaptureRate==60 && llcv::video::Near60(configuredFps) &&
+                        !llcv::rife_test::requested.load() && !renderer.hdrOutput &&
+                        g_cmaaNisRequest.load()<0 && g_vsrMode.load()!=llcv::vsr::Mode::On &&
+                        !renderer.outputConfigurationChanged() && renderer.captureFramePresented &&
+                        g_settings.presentationMode!=PresentationMode::Compatibility;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+                    originalOnly &= !g_originalBaseline;
+#endif
+                    if (originalOnly) {
+                        omitRepeat = originals.Observe(sampleData,videoSample->GetActualDataLength(),stride,
+                            preset.width,preset.height,configuredFormat,contentSequence,arrivalUs,originalReference.copy)
+                            && renderer.CanReuseOriginal();
+                    } else originals.Reset();
+                    if (!omitRepeat)
+#endif
                     renderer.upload(sampleData, stride);
                     g_screenshots.Submit({static_cast<unsigned>(preset.width),
                         static_cast<unsigned>(preset.height), screenshotFormat, sdrColor,
@@ -7481,7 +7501,12 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 }
             }
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-            reference.TakeSample(videoSample);
+            if (omitRepeat) {
+                videoSample->Release();
+                continue; // Preserve the unspent VSync admission credit.
+            }
+            if (originalReference.copy.dst) originalReference.TakeSample(videoSample);
+            else reference.TakeSample(videoSample);
 #else
             videoSample->Release();
 #endif
@@ -7506,6 +7531,8 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
             // An early presentation failure can rebuild the matcher immediately.
             reference.Finish();
+            if (hr==S_OK) originals.Presented(arrivalUs);
+            else originals.Reset();
 #endif
             if (hr == DXGI_STATUS_OCCLUDED) {
                 continue;
@@ -7538,6 +7565,10 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 g_videoPresentedFrames.fetch_add(1,
                                                  std::memory_order_relaxed);
             }
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
+            if (!g_originalTrace.empty() && g_originalRows.size()<4096)
+                g_originalRows.push_back({contentSequence,arrivalUs,g_originalBegin,presentedUs});
+#endif
             g_directVideoActive.store(true, std::memory_order_release);
             if (hr==S_OK) renderer.captureFramePresented=true;
             if (!presentedAnyFrame) {
@@ -7554,6 +7585,7 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
                 deferredDiagnostics.Begin();
             }
         }
+        g_videoPcmStartedMs.store(0, std::memory_order_release);
         const bool reconnect=retry && retry->nextRate;
         const auto closeStart=reconnect?GetTickCount64():0;
         deferredDiagnostics.End(!reconnect);
@@ -7591,6 +7623,12 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
     resources.Reset(graphStoppedForReconnect);
     if (releaseStart) fwprintf(stderr,L"[hdmi-auto] graph cleanup=%llu ms\n",GetTickCount64()-releaseStart);
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
+    if (!g_originalTrace.empty()) {
+        std::ofstream out(g_originalTrace);
+        out<<"sequence,arrival,begin,end\n";
+        for (auto row:g_originalRows)
+            out<<row.sequence<<','<<row.arrival<<','<<row.begin<<','<<row.end<<'\n';
+    }
     if (hdmiTrace) {
         auto path=g_hdmiTransitionTrace;
         if (retry && retry->adaptive) {
@@ -7616,6 +7654,31 @@ static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
     if (videoMmcss) AvRevertMmThreadCharacteristics(videoMmcss);
     CoUninitialize();
     return initialized;
+}
+
+static bool CaptureRenderAttempt(CapturePlaybackSession& playback,
+        HWND host, bool smokeVideoOverride, VideoPixelFormat wantedFormat,
+        AutoFpsCaptureRetry* retry, DirectD3D11Renderer* retained=nullptr) {
+    return playback.startup.Run(g_settings.captureDeviceId, g_settings.captureAudioDeviceId,
+        [&](const std::wstring& video, const std::wstring& audio, bool internalOnly,
+            llcv::capture::CaptureOpen& opening) {
+            return CaptureRenderOnce(playback, video, audio, internalOnly, opening,
+                                     host, smokeVideoOverride, wantedFormat, retry, retained);
+        }, [&] {
+            // Leave mode rejection to HDMI rate negotiation. Never replay a
+            // user's response to a prompt or restart after the first packet.
+            if (smokeVideoOverride || g_unattendedStart.load() || playback.videoOnlyAccepted ||
+                (retry && retry->requested) || g_captureAudioRejected.load() ||
+                g_captureVideoRejected.load() || g_audioLastCaptureCallbackMs.load() ||
+                !CanReconnectHdmiCapture()) return false;
+            fwprintf(stderr, L"[capture] initial device failure; reopening the same device once.\n");
+            for (int i=0; i<10; ++i) {
+                Sleep(25);
+                if (!CanReconnectHdmiCapture()) return false;
+            }
+            g_videoConfiguredFps.store(0, std::memory_order_release);
+            return true;
+        });
 }
 
 static bool UnifiedCaptureRenderLoop(HWND host, bool smokeVideoOverride = false) {
@@ -8132,12 +8195,9 @@ static void UpdateAudioClient3Status(SettingsDialogState* state) {
         // between the previous mode and the current scan/verdict.
         return;
     }
-#ifdef LLCV_DOLBY_CAPTURE
-    if(state->surround51Check&&SendMessageW(state->surround51Check,CB_GETCURSEL,0,0)>0){
-#else
-    if (state->surround51Check && SendMessageW(state->surround51Check,
-            BM_GETCHECK, 0, 0) == BST_CHECKED) {
-#endif
+    // A Shared probe can refresh this row before the disabled stereo picker is restored.
+    const auto choice = state->SharedChannelChoice();
+    if (choice == 1 || choice == 2) {
         SetSettingsText(state->audioStatus, keys::Expand(IsEnglishUi()
             ? L"Console 5.1: output period is negotiated on start; actual value in Tab diagnostics."
             : L"콘솔 5.1: 출력 주기는 시작 시 협상 · 실제 값은 Tab 진단에서 확인",state->shortcutBindings).c_str());
@@ -8775,7 +8835,6 @@ static void UpdateCaptureAudioSelectionUi(SettingsDialogState* state) {
         !state->captureAudioDeviceCombo || !state->captureAudioStatus) {
         return;
     }
-    const bool explicitSeparateDevice = !SelectedCaptureAudioDeviceId(state).empty();
     const bool onVideoTab =
         state->activeTab == SettingsTab::VideoWindow;
     const InternalCaptureAudioState probeState =
@@ -8785,7 +8844,7 @@ static void UpdateCaptureAudioSelectionUi(SettingsDialogState* state) {
 
     llcv::settings_ui::SetSettingsText(state->captureAudioDeviceLabel,
                    UI_TEXT(L"캡처 오디오 장치"));
-    if (explicitSeparateDevice ||
+    if (!state->captureAudioDevices.empty() ||
         probeState == InternalCaptureAudioState::SeparateDeviceNeeded ||
         probeState == InternalCaptureAudioState::Unknown) {
         SetSettingsControlVisible(state->captureAudioDeviceCombo, onVideoTab);
@@ -8806,6 +8865,15 @@ static void UpdateCaptureAudioSelectionUi(SettingsDialogState* state) {
 
 static void StartCaptureAudioProbe(SettingsDialogState* state, HWND hwnd) {
     if (!state || !hwnd) return;
+    // With a separate input to choose from, always show the picker. Don't
+    // reopen the capture filter merely to decide whether to hide it.
+    if (!state->captureAudioDevices.empty()) {
+        state->captureAudioProbeReady = true;
+        state->appliedCaptureAudioDevice.reset();
+        EnableWindow(state->captureDeviceCombo, TRUE);
+        UpdateCaptureAudioSelectionUi(state);
+        return;
+    }
     const std::wstring captureDeviceId = SelectedCaptureDeviceId(state);
     if (state->appliedCaptureAudioDevice == captureDeviceId && state->captureAudioProbeReady) {
         UpdateCaptureAudioSelectionUi(state);
@@ -8899,10 +8967,17 @@ static void UpdateVideoCapabilityStatus(SettingsDialogState* state) {
         }
     }
 #endif
+    const bool suggestMjpeg = supported && !audioOnly && !rifeInput &&
+        !SettingsVsrLimitsCaptureRate(*state) && selectedFormat == VideoPixelFormat::Auto &&
+        SelectedCaptureFrameRate(state) == 0 && llcv::video::FasterMjpegRate(state->pixelFormats);
     if (incompatibleOutput) {
         llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, IsEnglishUi()
             ? L"No P010 HDR10 in Compatibility"
             : L"호환성 출력: P010 HDR10 불가");
+    } else if (suggestMjpeg) {
+        llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, hasSelectedMode
+            ? (IsEnglishUi() ? L"Higher FPS available with MJPEG" : L"MJPEG 선택 시 더 높은 FPS 사용 가능")
+            : (IsEnglishUi() ? L"Select MJPEG under Pixel format." : L"픽셀 포맷에서 MJPEG를 선택하세요."));
     } else if (state->captureSelectionBlocked) {
         llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, hasSelectedMode
             ? (SettingsVsrLimitsCaptureRate(*state) &&
@@ -9113,7 +9188,7 @@ static void PopulatePixelFormatCombo(SettingsDialogState* state) {
     }
     LRESULT autoIndex = SendMessageW(
         state->pixelFormatCombo, CB_ADDSTRING, 0,
-        reinterpret_cast<LPARAM>(UI_TEXT(L"자동 선택 (NV12 우선 · 권장)")));
+        reinterpret_cast<LPARAM>(UI_TEXT(L"자동 선택 (권장)")));
     SendMessageW(state->pixelFormatCombo, CB_SETITEMDATA,
                  static_cast<WPARAM>(autoIndex),
                  static_cast<LPARAM>(VideoPixelFormat::Auto));
@@ -9428,13 +9503,10 @@ static void FinishSettingsDialog(HWND hwnd, SettingsDialogState* state, bool acc
             state->muteBackgroundCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
         g_settings.audioOnly = SendMessageW(
             state->audioOnlyCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const auto surroundChoice = state->SharedChannelChoice();
+        g_settings.consoleSurround51 = surroundChoice == 1 || surroundChoice == 2;
 #ifdef LLCV_DOLBY_CAPTURE
-        const auto surroundChoice=SendMessageW(state->surround51Check,CB_GETCURSEL,0,0);
-        g_settings.consoleSurround51=surroundChoice==1||surroundChoice==2;
-        g_settings.dolbyCapture=surroundChoice==2;
-#else
-        g_settings.consoleSurround51 = SendMessageW(
-            state->surround51Check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        g_settings.dolbyCapture = surroundChoice == 2;
 #endif
         // The override only has meaning on an explicit P010 selection. Clear
         // any older saved value when switching back to a normal SDR format.
@@ -10289,13 +10361,12 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
 #ifdef LLCV_DOLBY_CAPTURE
         if(state&&LOWORD(wParam)==IDC_SURROUND_FORMAT_HELP&&HIWORD(wParam)==BN_CLICKED){
             MessageBoxW(hwnd,state->english?
-                L"Leave this on Stereo for two-channel audio. For surround sound, match the format to your console's output.\n\n"
-                L"LPCM 5.1: Choose this for multichannel PCM. Your capture device must support 6- or 8-channel PCM.\n\n"
+                L"Stereo (automatic): Plays stereo unchanged and mixes multichannel PCM into two channels for playback and recording.\n\n"
+                L"LPCM 5.1: Choose this for 5.1 speakers and 6- or 8-channel PCM capture.\n\n"
                 L"Dolby Digital 5.1: Choose this for Dolby Digital output. AVerMedia's dedicated capture mode also needs its Multichannel Audio software.\n\n"
                 L"Both surround modes use WASAPI Shared at 48 kHz. Neither converts stereo to 5.1." :
-                L"스테레오: 2채널 입력에 사용합니다.\n\n"
-                L"LPCM 5.1: 콘솔 출력이 다채널 PCM일 때 선택합니다.\n"
-                L"캡처 장치도 6채널 또는 8채널 PCM을 지원해야 합니다.\n\n"
+                L"스테레오 (자동): 스테레오는 그대로 재생하고 다채널 PCM은 좌우에 섞어 재생하고 녹화합니다.\n\n"
+                L"LPCM 5.1: 5.1 스피커를 쓸 때 선택합니다. 6·8채널 PCM 캡처가 필요합니다.\n\n"
                 L"Dolby Digital 5.1: 콘솔 출력이 Dolby Digital일 때 선택합니다.\n"
                 L"AVerMedia 전용 모드에는 Multichannel Audio가 필요합니다.\n\n"
                 L"두 5.1 옵션 모두 WASAPI Shared(48 kHz)에서 사용합니다.\n"
@@ -10354,7 +10425,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg,
                 MB_OK | MB_ICONINFORMATION);
             return 0;
         }
-        if (LOWORD(wParam) == IDC_SETTINGS_SURROUND51 && HIWORD(wParam) == BN_CLICKED) {
+        if (LOWORD(wParam) == IDC_SETTINGS_SURROUND51 && HIWORD(wParam) == CBN_SELCHANGE) {
             UpdateAudioClient3Status(state);
             return 0;
         }
@@ -11743,7 +11814,11 @@ static void FormatAudioErrorAge(uint64_t lastErrorMs, uint64_t nowMs,
 static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
     const auto& preset = CurrentCapturePreset();
     const std::wstring& captureName = g_activeCaptureDeviceName;
-    const std::wstring outputName = ActiveAudioOutputName();
+    std::wstring outputName = ActiveAudioOutputName();
+    if (CaptureAudioMissing())
+        outputName = (IsEnglishUi() ? L"No capture audio data · " : L"캡처 오디오 입력 없음 · ") + outputName;
+    if (const auto channels = g_downmixInputChannels.load())
+        outputName = (channels == 8 ? L"7.1 PCM → Stereo · " : L"5.1 PCM → Stereo · ") + outputName;
     const VideoPixelFormat activeFormat = static_cast<VideoPixelFormat>(
         g_activePixelFormat.load(std::memory_order_acquire));
     const bool compressedVideo = IsCompressedVideoFormat(activeFormat);
@@ -12056,14 +12131,15 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
         using llcv::presentation::VfgBlock;
         const auto block=stale?VfgBlock::UnstableInput:g_vfgPresentationBlock.load();
         const bool recovering=enabled&&state==Status::Unsupported&&block==VfgBlock::SyncRecovering;
-        const wchar_t* frameLabel=recovering
+        const bool still=enabled&&state==Status::Unsupported&&block==VfgBlock::Still;
+        const wchar_t* frameLabel=still ? llcv::presentation::VfgBlockText(block,IsEnglishUi()) : recovering
             ? (IsEnglishUi()?L"Original · VSync recovering":L"원본 재생 · VSync 복구 중")
             : StateLabel(enabled,state,IsEnglishUi());
         if(const int detected=int(sample&255);!stale&&enabled&&(detected==30||detected==60))
             swprintf_s(autoCadence,L" · %d→%d fps",detected,detected==30?60:120);
         swprintf_s(fg,IsEnglishUi()?L"\nInterpolation %s%s · last frame: %s %s\nLast %.1fs   Generated %llu · late %llu · busy %llu · GPU %s":
             L"\n보간          %s%s · 직전 프레임: %s %s\n최근 %.1f초    생성 %llu · 기한 초과 %llu · 처리 중 건너뜀 %llu · GPU %s",
-            PresetLabel(scale,IsEnglishUi()),autoCadence,frameLabel,!enabled||recovering?L"":
+            PresetLabel(scale,IsEnglishUi()),autoCadence,frameLabel,!enabled||recovering||still?L"":
                 state==Status::Failed?FallbackLabel(fallbackDetail.load(),IsEnglishUi()):
                 state==Status::Unsupported?llcv::presentation::VfgBlockText(block,IsEnglishUi()):L"",
             (now.t-oldest.t)/1000.,now.ok-oldest.ok,now.late-oldest.late,now.busy-oldest.busy,timing);
@@ -12161,13 +12237,12 @@ static std::wstring BuildRuntimeOsdText(int outputWidth, int outputHeight) {
             g_videoPresentedFrames.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(
             g_videoReplacedFrames.load(std::memory_order_relaxed)),
-         ActiveAudioMode() == AudioMode::WasapiExclusive
-             ? L"WASAPI Exclusive"
-             : ActiveAudioMode() == AudioMode::Asio ? L"ASIO"
+        ActiveAudioMode() == AudioMode::WasapiExclusive ? L"WASAPI Exclusive" :
+        ActiveAudioMode() == AudioMode::Asio ? L"ASIO" :
 #ifdef LLCV_DOLBY_CAPTURE
-                                                        : DolbyActive()?L"WASAPI Shared · Dolby → PCM 5.1"
+        DolbyActive() ? L"WASAPI Shared · Dolby → PCM 5.1" :
 #endif
-                                                        : Surround51Active() ? L"WASAPI Shared · PCM 5.1" : L"WASAPI Shared",
+        Surround51Active() ? L"WASAPI Shared · PCM 5.1" : L"WASAPI Shared",
         outputName.c_str(),
         1000.0 * audioFrames / kSampleRate,
         1000.0 * paddingFrames / kSampleRate,
@@ -12782,6 +12857,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return 0;
         }
         if (wParam == 1) {
+            // This timer is UI-owned. Never rebuild a playing/recording graph
+            // just because a source stopped delivering audio packets.
+            static bool audioMissing = false;
+            const bool missing = CaptureAudioMissing();
+            if (missing && !audioMissing) {
+                fwprintf(stderr, L"[audio] no capture audio packets; continuing video.\n");
+                ShowTransientHud(TransientHudContent::NoCaptureAudio);
+            }
+            audioMissing = missing;
             if (g_audioStartupProbeTimeout.exchange(false) && SUCCEEDED(g_captureFailureHr.load())) {
                 MessageBoxW(hwnd,SettingsProbeTimeoutText(IsEnglishUi()),L"LLCV · Audio",MB_OK|MB_ICONWARNING);
             }
@@ -13894,6 +13978,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
     if (smokeTest && std::find(smokeArgs.begin(),smokeArgs.end(),L"--smoke-test-30") != smokeArgs.end())
         smokeTenths = 300;
+    if (const auto path=CommandLineOptionValue(L"--smoke-test-original-trace"); !path.empty()) {
+        if(!smokeTest || !smokeVideoOverride || g_settings.videoFrameRate!=60 ||
+           g_settings.pixelFormat!=VideoPixelFormat::Nv12 || audioOnlySmokeTest ||
+           !CommandLineOptionValue(L"--smoke-test-frame-interpolation").empty())return 2;
+        g_originalTrace=path;
+        g_originalRows.reserve(4096);
+        g_originalBaseline=std::find(smokeArgs.begin(),smokeArgs.end(),L"--smoke-test-original-baseline")!=smokeArgs.end();
+        g_vfgCadencePattern=true;
+        g_settings.detectGameFrameRate=true;
+        g_settings.displayMatchesCapture=true;
+        g_settings.presentationMode=PresentationMode::AllowTearing;
+        g_settings.cmaaNisEnabled=g_settings.vsrEnabled=g_settings.showFpsBadge=false;
+    }
     g_contentBaselineSmoke = smokeTest && std::find(smokeArgs.begin(),smokeArgs.end(),
         L"--smoke-test-content-baseline") != smokeArgs.end();
     if (const auto path=CommandLineOptionValue(L"--smoke-test-hdmi-trace"); !path.empty()) {
@@ -14471,8 +14568,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                         ? L"Requires 48 kHz surround PCM, or a direct AC-3 device and a 5.1 decoder. PCM-labelled bitstreams are unsupported."
                         : L"48 kHz 멀티채널 PCM 또는 AC-3를 직접 제공하는 장치와 5.1 디코더가 필요합니다. PCM으로 표시되는 압축 신호는 지원하지 않습니다.",
 #else
-                        ? L"The capture device did not provide a compatible 48 kHz 5.1/7.1 PCM input.\n\nSet the console to 5.1 LPCM and use a multichannel capture input. If unsupported, turn off Console LPCM 5.1 and select stereo on the console. Dolby/DTS bitstreams are not supported."
-                        : L"캡처 장치에서 호환되는 48 kHz 5.1/7.1 PCM 입력을 받지 못했습니다.\n\n콘솔을 5.1 LPCM으로 설정하고 다채널 캡처 입력을 선택하세요. 지원하지 않는 장치라면 콘솔 LPCM 5.1 옵션을 끄고 콘솔도 스테레오로 바꿔 주세요. Dolby/DTS 비트스트림은 지원하지 않습니다.",
+                        ? L"The capture device did not provide a compatible 48 kHz 5.1/7.1 PCM input.\n\nSet the console to 5.1 LPCM and use a multichannel capture input. If unsupported, select Stereo in both LLCV and the console settings. Dolby/DTS bitstreams are not supported."
+                        : L"캡처 장치에서 호환되는 48 kHz 5.1/7.1 PCM 입력을 받지 못했습니다.\n\n콘솔을 5.1 LPCM으로 설정하고 다채널 캡처 입력을 선택하세요. 지원하지 않는 장치라면 LLCV와 콘솔 모두 스테레오로 설정하세요. Dolby/DTS 비트스트림은 지원하지 않습니다.",
 #endif
                         L"LLCV", MB_OK | MB_ICONERROR);
                     g_restartToSettings.store(true, std::memory_order_release);
@@ -14536,7 +14633,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                       L"Error: 0x%08X  %s\n\n"
                       L"The selected device may not provide the requested "
                       L"resolution/FPS/pixel format or a compatible 48 kHz "
-                      L"mono/stereo PCM or 32-bit float capture-audio input.\n"
+                      L"PCM or 32-bit float audio input.\n"
                       L"Close other apps that may be using the capture device "
                       L"(for example OBS or the vendor capture utility), then "
                       L"Try Auto pixel format, another resolution, or select "
@@ -14545,9 +14642,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                     : L"캡처 영상 초기화에 실패했습니다.\n\n"
                       L"오류: 0x%08X  %s\n\n"
                       L"선택한 장치가 지정한 해상도/FPS/픽셀 포맷 또는 "
-                      L"호환되는 48 kHz mono/stereo PCM 또는 32-bit float "
-                      L"캡처 오디오 입력을 "
-                      L"제공하지 않을 수 있습니다.\n"
+                      L"48 kHz PCM·32비트 실수 형식의 오디오 입력을 "
+                      L"지원하지 않을 수 있습니다.\n"
                       L"OBS 또는 제조사 캡처 프로그램처럼 캡처 장치를 사용 중인 "
                       L"다른 앱을 먼저 종료한 뒤, "
                       L"자동 픽셀 포맷, 다른 해상도 또는 캡처 오디오 장치를 "
@@ -14588,6 +14684,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                         : L"캡처 장치가 잘못되었거나 예상과 다른 데이터 형식을 반환했습니다.\n\n오류: 0x%08X\n\n캡처 모드를 다시 선택해 시도하세요. 선택 형식과 실제 연결 형식을 비교할 수 있도록 진단 로그를 첨부해 주세요.",
                         static_cast<unsigned>(failure));
                 }
+                const auto startFailure = g_captureStartFailure.load();
+                if (startFailure != CaptureStartFailure::Other) {
+                    const bool audio = startFailure == CaptureStartFailure::Audio;
+                    swprintf_s(message, IsEnglishUi()
+                        ? L"%s\n\nError: 0x%08X  %s\n\nClose other capture apps and check the capture audio device under Video."
+                        : L"%s\n\n오류: 0x%08X  %s\n\n다른 캡처 앱을 종료하고 영상 탭의 캡처 오디오 장치를 확인하세요.",
+                        IsEnglishUi()
+                            ? (audio ? L"Could not connect capture audio." : L"Could not start combined video and audio capture.")
+                            : (audio ? L"캡처 오디오를 연결하지 못했습니다." : L"영상과 오디오를 함께 시작하지 못했습니다."),
+                        static_cast<unsigned>(failure), failureText.c_str());
+                }
                 std::wstring captureMessage = message;
                 if (failure==kSettingsProbeTimeout) captureMessage=SettingsProbeTimeoutText(IsEnglishUi());
                 if (failure == llcv::video::kRequestedFrameRateMismatch) {
@@ -14595,7 +14702,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                         ? L"The driver did not apply the requested capture frame rate. Capture was stopped instead of using a different rate."
                         : L"드라이버가 요청한 캡처 FPS를 적용하지 않았습니다. 다른 FPS로 대신 시작하지 않고 중단했습니다.";
                 }
-                if (failure!=kSettingsProbeTimeout && RequestsExactCaptureRate()) {
+                if (startFailure == CaptureStartFailure::Other &&
+                    failure!=kSettingsProbeTimeout && RequestsExactCaptureRate()) {
                     captureMessage += (IsEnglishUi() ? L"\n\nRequested capture rate: " : L"\n\n요청한 캡처 FPS: ") +
                         std::to_wstring(RequestedVideoFrameRate()) + L" fps.";
                     captureMessage += CaptureRateRetryHint(IsEnglishUi());
@@ -14603,7 +14711,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
                            VsrCaptureLimited()) {
                     captureMessage += CaptureRateRetryHint(IsEnglishUi());
                 }
-                if (failure!=kSettingsProbeTimeout && AllowsUnlistedCaptureRate()) captureMessage += IsEnglishUi()
+                if (startFailure == CaptureStartFailure::Other &&
+                    failure!=kSettingsProbeTimeout && AllowsUnlistedCaptureRate()) captureMessage += IsEnglishUi()
                     ? L"\n\nThe selected forced rate may not be supported. Select Auto or a listed rate under Video → Frame rate, then try again."
                     : L"\n\n장치가 선택한 강제 FPS를 지원하지 않을 수 있습니다. 영상 → 프레임에서 자동 또는 지원되는 FPS를 선택해 다시 시도하세요.";
                 captureMessage += L"\n\n" + CaptureReportDetails(IsEnglishUi());

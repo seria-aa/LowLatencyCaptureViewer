@@ -5,6 +5,7 @@
 [README](../README.md) · [문서 목록](INDEX.ko.md) · [English](RECORDING.md)
 
 NV12·YUY2·MJPEG·RGB SDR 영상과 48 kHz·16비트 PCM 스테레오 입력을 MP4로 저장합니다.
+**스테레오 (자동)**에서 6·8채널 PCM을 받으면 대사를 포함해 스테레오로 섞어 녹화합니다.
 MJPEG 입력은 녹화 작업 스레드에서 디코딩한 뒤 선택한 H.264·HEVC·AV1 인코더로 저장합니다.
 MJPEG 녹화는 디코딩을 추가로 수행하므로 CPU 사용량이 늘 수 있습니다.
 녹화는 재생·스크린샷과 같은 색 해석을 사용합니다. **영상 → SDR 색 범위**는 모든 SDR 입력에,

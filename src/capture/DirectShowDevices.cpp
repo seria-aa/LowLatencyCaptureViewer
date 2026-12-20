@@ -169,7 +169,8 @@ int RelatedCaptureAudioScore(
 HRESULT FindVideoCaptureFilter(
     const std::wstring& selectedId, const wchar_t* preferredDeviceName,
     IBaseFilter** output, std::wstring* selectedName,
-    LogCallback logCallback, std::wstring* selectedDevicePath) {
+    LogCallback logCallback, std::wstring* selectedDevicePath, std::wstring* resolvedId) {
+    if (resolvedId) resolvedId->clear();
     if (selectedDevicePath) selectedDevicePath->clear();
     if (!output) return E_POINTER;
     *output = nullptr;
@@ -184,7 +185,7 @@ HRESULT FindVideoCaptureFilter(
         CLSID_VideoInputDeviceCategory, &monikers, 0);
     if (hr != S_OK) {
         SafeRelease(deviceEnumerator);
-        return E_FAIL;
+        return FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     }
 
     IMoniker* moniker = nullptr;
@@ -224,6 +225,7 @@ HRESULT FindVideoCaptureFilter(
             SafeRelease(selectedMoniker);
             selectedMoniker = moniker;
             selectedMoniker->AddRef();
+            if (resolvedId) *resolvedId = id;
             chosenName = name;
             chosenRank = rank;
         }
@@ -256,7 +258,8 @@ HRESULT FindVideoCaptureFilter(
 HRESULT FindCaptureAudioFilter(
     const std::wstring& selectedId, const std::wstring& videoName,
     IBaseFilter** output, std::wstring* selectedName,
-    LogCallback logCallback) {
+    LogCallback logCallback, std::wstring* resolvedId) {
+    if (resolvedId) resolvedId->clear();
     if (!output) return E_POINTER;
     *output = nullptr;
 
@@ -292,6 +295,7 @@ HRESULT FindCaptureAudioFilter(
             SafeRelease(chosen);
             chosen = moniker;
             chosen->AddRef();
+            if (resolvedId) *resolvedId = id;
             chosenName = name;
             chosenScore = score;
         }

@@ -56,7 +56,9 @@ A fresh configuration starts at 1920 x 1080. The selected
 resolution is saved and does not change when the settings or viewer window is
 moved to another monitor.
 
-Auto pixel format prefers uncompressed NV12, followed by YUY2, then UYVY/HDYC. Every NV12,
+With both controls on Auto, LLCV prefers the faster of NV12 and YUY2 up to 60 fps.
+NV12 wins ties and is preferred if both support at least 60 fps. If neither works,
+LLCV tries UYVY/HDYC, which does not support recording. Every NV12,
 YUY2, UYVY/HDYC, P010, MJPEG, RGB24 and XRGB (RGB32) format reported by the device at the selected resolution
 is listed regardless of performance. **MJPEG (compressed
 compatibility)** is never chosen by Auto and must be selected explicitly.
@@ -69,7 +71,7 @@ reordering make a consistently low-latency path difficult to guarantee.
 ## RGB24 and XRGB (RGB32)
 
 Manually select RGB SDR when the device advertises it at the chosen resolution/FPS.
-Auto retains NV12 → YUY2 → UYVY/HDYC priority.
+Auto does not select RGB input.
 RGB24 stores BGR bytes; XRGB stores BGRX and ignores X.
 Playback, source screenshots and recording honor orientation and the SDR range setting.
 

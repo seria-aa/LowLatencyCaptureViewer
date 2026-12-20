@@ -300,6 +300,20 @@ bool IsAutoSelectableVideoFormat(VideoPixelFormat format) {
            format == VideoPixelFormat::Yuy2 || format == VideoPixelFormat::Uyvy;
 }
 
+int FasterMjpegRate(const std::vector<PixelFormatSupport>& modes) {
+    int raw = 0, uyvy = 0, jpeg = 0;
+    for (const auto& mode : modes) {
+        if (mode.format == VideoPixelFormat::Uyvy)
+            uyvy = (std::max)(uyvy, mode.selectedFps);
+        else if (IsAutoSelectableVideoFormat(mode.format))
+            raw = (std::max)(raw, mode.selectedFps);
+        else if (mode.format == VideoPixelFormat::Mjpeg)
+            jpeg = (std::max)(jpeg, mode.selectedFps);
+    }
+    if (!raw) raw = uyvy;
+    return raw < 60 && jpeg > raw ? jpeg : 0;
+}
+
 VideoPixelFormat PixelFormatFromSubtype(const GUID& subtype) {
     if (subtype == MEDIASUBTYPE_NV12) return VideoPixelFormat::Nv12;
     if (subtype == MEDIASUBTYPE_YUY2) return VideoPixelFormat::Yuy2;
@@ -725,6 +739,23 @@ HRESULT ConfigureVideoPin(
                     candidates.push_back({adjusted, wantedFps, bytes, format, !rateAllowed});
                 else DeleteMediaType(adjusted);
             }
+            // A UVC default can be the slow end of a continuous range. A
+            // 120 fps preset must not hide e.g. 60 when the default is 10.
+            // Keep the native type as fallback if the driver rejects retiming.
+            if (!requestExactFps && range.Contains(fps) && fps < wantedFps &&
+                fps < 60 && !rateAllowed && IsAutoSelectableVideoFormat(format)) {
+                int best = fps;
+                VisitIntervalRates(streamCaps, [&](int rate) {
+                    if (range.Contains(rate) && rate <= (std::min)(60, wantedFps) && rate > best)
+                        best = rate;
+                });
+                if (best > fps) {
+                    auto* adjusted = CloneMediaType(candidate);
+                    if (adjusted && SetVideoFrameDuration(adjusted, FrameDurationForRate(best)))
+                        candidates.push_back({adjusted, best, bytes, format});
+                    else DeleteMediaType(adjusted);
+                }
+            }
             // With no usable default, Auto must still be able to select
             // a timing shown in the picker. Never relax an exact request.
             if (!range.Contains(fps) && !rateAllowed &&
@@ -766,7 +797,7 @@ HRESULT ConfigureVideoPin(
 
     std::stable_sort(
         candidates.begin(), candidates.end(),
-        [wantedFps, wantedFormat, useAvailableRate](const FormatCandidate& a,
+        [wantedFps, wantedFormat, useAvailableRate, requestExactFps](const FormatCandidate& a,
                                                   const FormatCandidate& b) {
             // A supported exact-rate format wins over an unlisted timing probe
             // in another format. Auto's normal format/fallback order is intact.
@@ -774,6 +805,18 @@ HRESULT ConfigureVideoPin(
                 return !a.unlistedProbe;
             if (useAvailableRate && a.fps != b.fps)
                 return a.fps > b.fps;
+            // Apply the same ordering within and across formats. Above 60
+            // keep NV12 priority instead of trading bandwidth for more FPS.
+            if (!requestExactFps && wantedFormat == VideoPixelFormat::Auto) {
+                // Keep UYVY/HDYC as a fallback: switching to it just for
+                // speed would disable recording on a previously working setup.
+                if ((a.format == VideoPixelFormat::Uyvy) != (b.format == VideoPixelFormat::Uyvy))
+                    return b.format == VideoPixelFormat::Uyvy;
+                const int target = (std::min)(60, wantedFps);
+                const int aRate = (std::min)(a.fps, target);
+                const int bRate = (std::min)(b.fps, target);
+                if (aRate != bRate) return aRate > bRate;
+            }
             if (wantedFormat == VideoPixelFormat::Auto &&
                 a.format != b.format) {
                 return PixelFormatRank(a.format) < PixelFormatRank(b.format);

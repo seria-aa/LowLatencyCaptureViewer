@@ -21,6 +21,26 @@ static void Check(HRESULT hr) { if(FAILED(hr)) throw hr; }
 namespace llcv::recording {
 struct RecorderTestAccess {
     static void AudioChunkAtomicity() {
+        {
+            Recorder mix;
+            mix.audio_={capture_audio::Encoding::IntegerPcm,capture_audio::Path::DownmixToStereo,16,16,6,12,0x3f};
+            mix.audioQueue_.packets.resize(2);
+            mix.audioBuffers_.Allocate(2,19200);
+            std::vector<int16_t> input(4800*6);
+            input[2]=24000; input[4799*6+2]=-24000;
+            mix.PushAudioChunks(reinterpret_cast<const BYTE*>(input.data()),19200,100000,0,4);
+            Expect(mix.audioQueue_.write==2,"downmix spans two stereo packets including silence");
+            for(int i=0;i<2;++i) {
+                auto& p=mix.audioQueue_.packets[i];
+                BYTE* data=nullptr; DWORD bytes=0; Check(p.buffer->Lock(&data,nullptr,&bytes));
+                auto* pcm=reinterpret_cast<const int16_t*>(data);
+                Expect(i ? bytes==4 && pcm[0]<0 && pcm[0]==pcm[1] :
+                    bytes==19200 && !pcm[0] && !pcm[1] && pcm[2]>0 && pcm[2]==pcm[3],
+                    "recording retains center speech across padding and chunk boundary");
+                Expect(p.time==100000+i*1000000,"recording timestamps use stereo sample counts");
+                Check(p.buffer->Unlock());
+            }
+        }
         constexpr long length=48004; // 250 ms plus one PCM stereo frame.
         std::vector<BYTE> source(length);
         for(size_t i=0;i<source.size();++i)source[i]=static_cast<BYTE>(i*31+7);
@@ -503,7 +523,9 @@ int wmain(int argc, wchar_t** argv) {
         const bool mjpegHd=mode==L"--mjpeg-hd";
         const bool invalidMjpeg=mode==L"--mjpeg-invalid";
         const bool audioGap=mode==L"--arrival-audio-gap";
-        const bool arrival=audioGap || mode==L"--arrival" || mode==L"--hevc-arrival" || mode==L"--mjpeg-arrival";
+        const bool downmix=mode==L"--downmix";
+        if(downmix) a={llcv::capture_audio::Encoding::IntegerPcm,llcv::capture_audio::Path::DownmixToStereo,16,16,8,16,0x63f};
+        const bool arrival=downmix || audioGap || mode==L"--arrival" || mode==L"--hevc-arrival" || mode==L"--mjpeg-arrival";
         const bool limited=mode==L"--limited" || mode==L"--mjpeg-limited";
         const bool split=mode==L"--split-pause" || mode==L"--gain-split" || mode==L"--mjpeg-split" || mode==L"--rgb32-split";
         const bool gain=argc>1 && (std::wstring(argv[1])==L"--gain"||std::wstring(argv[1])==L"--gain-split");
@@ -644,7 +666,7 @@ int wmain(int argc, wchar_t** argv) {
                 frames=(std::min)(frames,600*480-audioFrame);
                 if(largeAudio && pause)for(const int cut:{180*480,250*480})
                     if(audioFrame<cut)frames=(std::min)(frames,cut-audioFrame);
-                auto s=Sample(allocator.Get(),frames*4,static_cast<LONGLONG>(audioFrame)*10000000/48000,
+                auto s=Sample(allocator.Get(),frames*a.blockAlign,static_cast<LONGLONG>(audioFrame)*10000000/48000,
                     static_cast<LONGLONG>(frames)*10000000/48000);
                 BYTE* d=nullptr;Check(s->GetPointer(&d));auto* pcm=reinterpret_cast<short*>(d);
                 if(audioGap){
@@ -662,7 +684,10 @@ int wmain(int argc, wchar_t** argv) {
                     const bool pulse=(frame>=48000&&frame<52800)||(frame>=144000&&frame<148800)||(frame>=240000&&frame<244800);
                     return static_cast<short>((pulse?12000:largeAudio?1000:0)*sin(i*6.28318530718*1000/48000));
                 };
-                for(int i=0;i<frames;++i)pcm[i*2]=pcm[i*2+1]=expectedAudio(i);
+                if(downmix) {
+                    std::fill_n(pcm,frames*8,short{0});
+                    for(int i=0;i<frames;++i) pcm[i*8+2]=static_cast<short>(2*expectedAudio(i));
+                } else for(int i=0;i<frames;++i)pcm[i*2]=pcm[i*2+1]=expectedAudio(i);
                 if(tick==0)audioWall=wall();
                 const auto audioPushStart=std::chrono::steady_clock::now();
                 recorder.Push(false,s.Get());
@@ -765,7 +790,7 @@ int wmain(int argc, wchar_t** argv) {
         Expect(FAILED(recorder.Result()),"existing file must not be overwritten");
         v.format=llcv::settings::VideoPixelFormat::P010;recorder.Configure(v,a,{});
         Expect(!recorder.Start(path.wstring()+L".hdr.mp4"),"HDR rejected");
-        v.format=llcv::settings::VideoPixelFormat::Nv12;a.channels=6;recorder.Configure(v,a,{});
+        v.format=llcv::settings::VideoPixelFormat::Nv12;a.channels=6;a.path=llcv::capture_audio::Path::ConvertToSurround51;recorder.Configure(v,a,{});
         Expect(!recorder.Start(path.wstring()+L".51.mp4"),"unsupported audio rejected");
         printf("test recording: %ls\n",path.c_str());
     } catch(HRESULT hr){printf("HRESULT 0x%08lX\n",static_cast<unsigned long>(hr));++failures;}

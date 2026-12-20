@@ -323,10 +323,10 @@ void LayoutCompactSettingsControls(SettingsControls* s, UINT dpi) {
         // The continuation name keeps the standalone explanation associated
         // with its option on the shortest supported work areas.
 #ifdef LLCV_DOLBY_CAPTURE
-        pages.HeadingField(s->surround51Hint,s->surround51Check,s->surroundHelp);
+        pages.HeadingField(s->surround51Hint,s->captureAudioFormatCombo,s->surroundHelp);
 #else
         if (pageHeight < 128) pages.Group(text(L"콘솔 LPCM 5.1",L"Console LPCM 5.1"));
-        pages.Block(128, {{s->surround51Check,0,0,width,32},{s->surround51Hint,0,40,width,88}},40);
+        pages.Block(128, {{s->captureAudioFormatCombo,0,0,width,32},{s->surround51Hint,0,40,width,88}},40);
 #endif
         pages.Group(text(L"동기화 · 안정성",L"Timing & stability"));
         pages.Field(s->driftLabel,s->driftCombo,s->driftHelp);

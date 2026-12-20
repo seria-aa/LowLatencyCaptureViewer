@@ -239,7 +239,13 @@ struct SettingsControls {
     HWND volumeHudCombo = nullptr;
     HWND muteBackgroundCheck = nullptr;
     HWND audioOnlyCheck = nullptr;
-    HWND surround51Check = nullptr;
+    HWND captureAudioFormatCombo = nullptr;
+    // Other backends play stereo without changing the saved Shared preference.
+    LRESULT suspendedSharedChannels = CB_ERR;
+    LRESULT SharedChannelChoice() const {
+        return suspendedSharedChannels != CB_ERR ? suspendedSharedChannels
+            : SendMessageW(captureAudioFormatCombo, CB_GETCURSEL, 0, 0);
+    }
 #ifdef LLCV_DOLBY_CAPTURE
     HWND surroundHelp = nullptr;
 #endif

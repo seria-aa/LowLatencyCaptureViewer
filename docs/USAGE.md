@@ -40,10 +40,10 @@ PCM target from an older build is upgraded to 25 ms once on first launch; other
 saved values are preserved. You can select 20 ms again afterward.
 Settings that already went through this migration are not changed again on update.
 
-If video works but audio does not, check **Capture audio device**. USB capture
-devices can expose separate video and audio devices; in that case, choose the
-matching audio input manually. If the app shows “Internal audio detected · use
-automatically,” no separate selection is needed.
+If video works but audio does not, check Capture audio device on the Video tab.
+Auto prefers the video device’s own audio. If your card exposes a separate audio
+input, you can select it directly. “No audio input” means audio packets are
+missing, not that the game is quiet. Playback and recording continue.
 
 If capture audio cannot be connected, startup asks whether to **start with video
 only**. Yes plays video without sound and closes the audio output device (including
@@ -124,7 +124,7 @@ change Windows power settings or disable screen savers or security locks.
 | --- | --- |
 | Capture resolution | Start with **1920 × 1080**; this is the input size. |
 | Display resolution | **Same as capture (new-profile default)** or a fixed size, independently of VSR. Fullscreen retains this size with black margins. Equal legacy capture/display sizes migrate to matching; different sizes remain fixed. |
-| Pixel format | **Auto (NV12 preferred)** |
+| Pixel format | Auto select (recommended) |
 | Frame rate | **Auto**, or the source's actual output rate |
 | Presentation | **Low latency (standard)** is the default for use alongside other apps. **Low latency (exclusive fullscreen)** may further reduce latency but limits use of other windows. **VSync (reduced tearing)** waits for refresh. **Compatibility (Blt + VSync)** uses an alternative output path, may add latency/GPU load, and does not support HDR10 |
 | Display monitor | **Auto (restore last position)**; select a monitor to choose the startup location. A missing monitor falls back to the primary display; moving the window afterward is still allowed |
@@ -147,7 +147,7 @@ The driver can reject a forced request. If it does, use Auto or a previously wor
 | Output buffer | The value marked as recommended in settings |
 | PCM buffer target | **25 ms** |
 | Clock-drift correction | **Auto** |
-| Console LPCM 5.1 | **Off (default)**. WASAPI Shared only; requires multichannel capture and playback equipment |
+| Playback channels | **Stereo (automatic)** mixes multichannel PCM to stereo by default. For 5.1 speakers, choose **Console LPCM 5.1** with WASAPI Shared. |
 
 WASAPI Shared is the default mode for compatibility with other applications
 and Windows effects. ASIO appears only when an ASIO driver
@@ -453,8 +453,11 @@ AVerMedia GC573 is the primary development and test device. Other DirectShow
 capture devices are supported, but driver differences mean that every model
 cannot be guaranteed.
 
-- Standard support: compatible 48 kHz mono/stereo PCM or 32-bit float input, and progressive NV12/YUY2 video
+- Standard support: compatible 48 kHz PCM or 32-bit float input (mono, stereo, or 5.1/7.1 with a known layout), and progressive NV12/YUY2 video
 - **SDR color range**: Auto / Limited / Full, shared by playback, screenshots and recording; not applied to P010/HDR.
+- With both pixel format and frame rate on Auto, LLCV prefers the faster of NV12
+  and YUY2 up to 60 fps. If both support at least 60 fps, NV12 takes priority.
+  If only MJPEG offers a higher frame rate, select MJPEG manually.
 - Compatibility mode: MJPEG, always listed for manual selection when the device
   exposes it, with automatic decoder-metadata-based range and BT.601/709 handling.
   If needed, select BT.709/BT.601 under **MJPEG matrix** and the range under the
