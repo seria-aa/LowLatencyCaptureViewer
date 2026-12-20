@@ -159,6 +159,7 @@ void TestOtherUiBlocks(HWND viewer,const wchar_t* liveClass,HINSTANCE instance) 
 
 void FinishAndVerify(HWND viewer,const std::wstring& path) {
     DispatchSettingsShortcut(viewer,IDYES);
+    Require(!CanReconnectHdmiCapture(),"no input recovery during recording close");
     Require(IsWindow(viewer) && g_running && g_restartToSettings && g_recordingClosePending &&
         llcv::recording::ControlsClosing() && !llcv::recording::recorder.Recording(),
         "Yes requests asynchronous finalization without immediately destroying viewer");
@@ -169,7 +170,10 @@ void FinishAndVerify(HWND viewer,const std::wstring& path) {
             if(message.message==WM_QUIT)continue;
             TranslateMessage(&message);DispatchMessageW(&message);
         }
-        if(IsWindow(viewer)&&!llcv::recording::recorder.Busy())SendMessageW(viewer,WM_TIMER,1,0);
+        if(IsWindow(viewer)&&!llcv::recording::recorder.Busy()){
+            Require(!CanReconnectHdmiCapture(),"saving completed but the viewer is still closing");
+            SendMessageW(viewer,WM_TIMER,1,0);
+        }
         if(IsWindow(viewer)&&g_presentationClosing && g_videoOutputThreadActive){
             g_videoOutputThreadActive=false;PostMessageW(viewer,WM_CLOSE,0,0);
         }
@@ -237,11 +241,25 @@ int main() {
         options.rateControl=llcv::recording::RateControl::Bitrate;options.videoMbps=2;options.folder=directory;
         llcv::recording::sessionOptions=options;
         const auto path=std::wstring(directory)+L"\\recording-"+std::to_wstring(scenario)+L".mp4";
-        subject.Configure(video,audio,{},false,options);Require(subject.Start(path),"start synthetic CPU recording");
+        subject.Configure(video,audio,{},false,options);
+        if (scenario==0) {
+            Require(CanReconnectHdmiCapture(),"idle recorder permits recovery");
+            {
+                CapturePlaybackSession playback;
+                g_hdmiReconnecting=true;
+                g_videoInputMissing=true;
+                ToggleRecordingDuringPlayback();
+                Require(!subject.Busy(),"no recording starts while the graph is being replaced");
+            }
+            Require(!g_hdmiReconnecting && !g_videoInputMissing,"closing during recovery clears both gates");
+        }
+        Require(subject.Start(path),"start synthetic CPU recording");
+        Require(!CanReconnectHdmiCapture(),"a starting recorder blocks input recovery");
         const auto deadline=GetTickCount64()+10000;
         while(subject.Busy()&&!subject.Recording()&&GetTickCount64()<deadline)Sleep(2);
         Require(subject.Recording(),"CPU encoder ready");DeliverSyntheticMedia();
         if(scenario==1)Require(subject.SetPaused(true),"pause before F2");
+        Require(!CanReconnectHdmiCapture(),"active and paused recordings both block input recovery");
         std::unique_ptr<HiddenLiveSettings> live;
         if(scenario==2){
             g_recordingCapabilities=llcv::recording::Capabilities{};
@@ -284,6 +302,7 @@ int main() {
             live=std::make_unique<HiddenLiveSettings>(viewer,liveClass.lpszClassName,instance);
         }
         FinishAndVerify(viewer,path);
+        Require(!CanReconnectHdmiCapture(),"no deferred reconnect after leaving playback");
         if(live)Require(!IsWindow(live->hwnd) && !g_recordingSettingsWindow,"owner finalization destroys live dialog");
         live.reset();subject.Shutdown();
         Require(DeleteFileW(path.c_str())!=FALSE,"remove only the recording created by this case");

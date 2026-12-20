@@ -21,8 +21,8 @@ struct ContentRateTelemetry {
 class HdmiAutoInputObserver {
 public:
     explicit HdmiAutoInputObserver(video::VideoSampleFormat format, int rejectedRate = 0,
-                          ContentRateTelemetry telemetry = {})
-        : format_(format), telemetry_(telemetry), probe_(format.fps,rejectedRate) {
+                          ContentRateTelemetry telemetry = {}, bool afterSignalLoss = false)
+        : format_(format), telemetry_(telemetry), probe_(format.fps,rejectedRate,afterSignalLoss) {
         if (video::Near120(format_.fps)) samples_.ReserveSamples(format_.stride);
     }
 

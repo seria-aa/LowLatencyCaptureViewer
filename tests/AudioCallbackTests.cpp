@@ -21,7 +21,8 @@ void TestStartupWaitBoundary() {
         // The production loop calls this predicate only following a non-event
         // wait. This is a boundary test, not a full capture-graph simulation.
         if (StartupInputWaitExpired(false, now, deadline) != (ms >= 10000) ||
-            StartupInputWaitExpired(true, now, deadline)) std::abort();
+            StartupInputWaitExpired(true, now, deadline) ||
+            StartupInputWaitExpired(false, now, deadline, true)) std::abort();
     }
     // Valid input with no successful presentation (OCCLUDED) must not time out.
     if (StartupInputWaitExpired(true, deadline, deadline)) std::abort();

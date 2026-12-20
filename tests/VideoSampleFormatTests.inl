@@ -151,6 +151,20 @@ static void TestVideoSampleChanges() {
         testInfo.AvgTimePerFrame=10'000'000/connected;
         VideoSampleFormat format{};
         Check(ReadVideoSampleFormat(&testType,connected,format),"adaptive connected media type");
+        if (connected==60) {
+            HdmiAutoInputObserver resumed(format,0,{},true);
+            HdmiAutoInputObserver ordinary(format);
+            auto* packet=new Sample(format.bytes);
+            for(int i=0;i<=14;++i){
+                const auto t=1'000'000+i*1'000'000LL/60;
+                resumed.Observe(*packet,format.bytes,t);
+                ordinary.Observe(*packet,format.bytes,t);
+                Check(resumed.RequestedRate(t)==(i<14?0:120) && !ordinary.RequestedRate(t),
+                      "only a recovered 60 Hz graph probes 120 after settling");
+            }
+            Check(!resumed.RequestedRate(1'500'000), "deferred decisions expire without fresh samples");
+            packet->Release();
+        }
         LatestVideoSample slot(format.bytes,ready);
         HdmiAutoInputObserver observer(format);
         slot.SetHdmiAutoObserver(&observer);

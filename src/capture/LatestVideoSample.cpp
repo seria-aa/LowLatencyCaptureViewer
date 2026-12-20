@@ -85,6 +85,13 @@ void LatestVideoSample::Push(IMediaSample* sample) {
     SetEvent(readyEvent_);
 }
 
+int64_t LatestVideoSample::MissingForUs(int64_t nowUs) {
+    const std::lock_guard lock(mutex_);
+    if (latest_ || !latestSequence_ || FAILED(formatFailure_.load(std::memory_order_relaxed)) ||
+        nowUs <= latestArrivalMicroseconds_) return 0;
+    return nowUs - latestArrivalMicroseconds_;
+}
+
 void LatestVideoSample::RejectFormat(HRESULT failure) {
     IMediaSample* discarded = nullptr;
     {

@@ -1,4 +1,5 @@
 #include "capture/LatestVideoSample.h"
+#include "capture/CaptureStartup.h"
 #include "capture/DirectShowGraphResources.h"
 #include "capture/VideoOnlyStart.h"
 #include "video/PresentationReadiness.h"
@@ -302,7 +303,7 @@ static void TestDelayedFirstCallback() {
     std::puts("Callback replay: 100 delayed-input recoveries; no optional queries or callback log I/O.");
 }
 
-static void TestPartialRunTeardown(bool explicitReset) {
+static void TestPartialRunTeardown(bool explicitReset, bool stoppedForReconnect = false) {
     using namespace llcv::capture;
     GraphLifetimeTrace trace;
     {
@@ -319,7 +320,8 @@ static void TestPartialRunTeardown(bool explicitReset) {
         Check(FAILED(resources.control->Run()) && liveSamples == 1,
               "failed graph Run may already have delivered a retained video sample");
         if (explicitReset) {
-            resources.Reset();
+            if (stoppedForReconnect) Check(resources.control->Stop()==S_OK, "stop before reconnect");
+            resources.Reset(stoppedForReconnect);
             Check(!resources.latestVideoSample && !resources.videoCallback && !resources.frameEvent,
                   "explicit graph Reset clears mailbox, callback and event ownership");
             resources.Reset();
@@ -694,12 +696,66 @@ static void TestRemoveAudioBranch() {
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
+static void TestVideoInputRecovery() {
+    using namespace llcv::capture;
+    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Check(ready != nullptr, "create recovery test frame event");
+    if (!ready) return;
+    LatestVideoSample slot(100, ready);
+    constexpr auto timeout = VideoInputRecovery::ReopenUs;
+    Check(!slot.MissingForUs(INT64_MAX), "startup timeout belongs to graph startup");
+    auto* sample = new Sample(100);
+    int64_t arrival = 0;
+    for (int i=0; i<600; ++i) {
+        slot.Push(sample); // repeated image, no change of content
+        Check(!slot.MissingForUs(INT64_MAX), "a queued frame prevents recovery during a slow present");
+        auto* taken = slot.TakeLatest(arrival);
+        Check(taken == sample, "repeated input remains live");
+        if (taken) taken->Release();
+        Check(slot.MissingForUs(arrival + 33334) < VideoInputRecovery::WarnUs,
+              "still images with 30/60/120 Hz input never indicate loss");
+    }
+    for (long size : {0L, 99L}) {
+        sample->SetActualDataLength(size);
+        slot.Push(sample);
+    }
+    Check(slot.MissingForUs(arrival + timeout) == timeout && slot.RejectedSamples()==2,
+          "invalid packets cannot mask an input stall");
+    CaptureOpen input;
+    VideoInputRecovery recovery;
+    Check(!recovery.Request(timeout,input,true,true), "no automatic switch to a different video device");
+    input.videoId=L"board";
+    Check(!recovery.Request(timeout,input,false,true), "unknown external audio route is not safe to reopen");
+    input.audioId=L"line";
+    Check(!recovery.Request(timeout-1,input,false,true) &&
+          !recovery.Request(timeout,input,false,false) && !recovery.TakeRequest(),
+          "brief gaps, shutdown and a busy recorder must not consume the retry");
+    sample->SetActualDataLength(100);
+    slot.Push(sample);
+    Check(!recovery.Request(slot.MissingForUs(arrival + timeout),input,false,true),
+          "a resumed packet wins over a deferred retry");
+    auto* resumed = slot.TakeLatest(arrival);
+    if (resumed) resumed->Release();
+    sample->Release();
+    Check(recovery.Request(slot.MissingForUs(arrival+timeout),input,false,true) &&
+          recovery.TakeRequest() && !recovery.TakeRequest() &&
+          !recovery.Request(timeout*2,input,false,true), "at most one reopen per playback");
+    input.audioId.clear();
+    Check(VideoInputRecovery{}.Request(timeout,input,true,true), "video-only remains video-only");
+    input.internalAudio = true;
+    Check(VideoInputRecovery{}.Request(timeout,input,false,true), "internal audio needs no separate ID");
+    slot.RejectFormat(VFW_E_TYPE_NOT_ACCEPTED);
+    Check(!slot.MissingForUs(INT64_MAX), "format rejection is terminal, not a missing signal");
+    CloseHandle(ready);
+}
+
 int main(int argc, char** argv) {
     TestPresentationAdmission();
     if (argc == 2 && std::string(argv[1]) == "--stress") return RunMailboxStress();
     if (argc == 2 && std::string(argv[1]) == "--format") { TestVideoSampleChanges(); return failures ? 1 : 0; }
     if (argc == 2 && std::string(argv[1]) == "--benchmark") return BenchmarkSampleGuard();
     TestVideoSampleChanges();
+    TestVideoInputRecovery();
     TestRgb32CallbackOrientationAndShortBuffer();
     TestRgb24CallbackOrientationAndShortBuffer();
     TestRemoveAudioBranch();
@@ -839,6 +895,7 @@ int main(int argc, char** argv) {
     Check(liveSamples == 0, "concurrent mailbox leaves no leaked COM samples");
     CloseHandle(ready);
     TestPartialRunTeardown(true);
+    TestPartialRunTeardown(true, true);
     TestPartialRunTeardown(false);
     TestDelayedFirstCallback();
     TestCaptureGraphEvents();
