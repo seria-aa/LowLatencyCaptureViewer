@@ -5426,7 +5426,7 @@ struct DirectD3D11Renderer {
         const bool vfg=IsVfg(scale);
         const bool eligible=UseAutoContentPairing(autoFpsCaptureRate,captureFps)&&
             !decoded&&SupportsVfg120Size(captureWidth,captureHeight)&&
-            !hdrOutput&&requested.load(std::memory_order_acquire)&&
+            requested.load(std::memory_order_acquire)&&
             (vfg ? (adapterVendor==0x10de && llcv::presentation::VfgPresentationBlock(g_settings.presentationMode,30,
                 g_settings.presentationMode==PresentationMode::VSync?VfgRefreshHz():0,
                 presentationReadiness.Enabled(),true)==llcv::presentation::VfgBlock::None) :
@@ -5436,7 +5436,7 @@ struct DirectD3D11Renderer {
 #ifdef LLCV_VFG_PACING_DIAGNOSTIC
         // Observe real captures even on a mismatched monitor. Never override
         // display eligibility: a predicted slot is not a generated Present.
-        observe|=g_vfgCadenceSmoke && !decoded && !hdrOutput &&
+        observe|=g_vfgCadenceSmoke && !decoded &&
             SupportsVfg120Size(captureWidth,captureHeight) && VfgAutoCaptureRate(captureFps);
 #endif
         bool same = false;
@@ -6930,7 +6930,7 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
             llcv::capture::VideoSampleTelemetry{&g_osdTrackingStartMs, &g_videoCapturedFrames,
               &g_videoReplacedFrames});
         auto& latest = *resources.latestVideoSample;
-        if (retry && retry->adaptive && rawSdr && llcv::video::VfgAutoCaptureRate(configuredFps)) {
+        if (retry && retry->adaptive && (rawSdr || hdrInputMetadataAvailable) && llcv::video::VfgAutoCaptureRate(configuredFps)) {
             try {
                 auto telemetry=llcv::capture::ContentRateTelemetry{
                     SampleDiagnosticContent,&g_contentSession,&g_contentSample};
@@ -7533,7 +7533,7 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
 #endif
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
                     bool originalOnly = !reference.copy.dst && renderer.autoFpsCaptureRate==60 && llcv::video::Near60(configuredFps) &&
-                        !llcv::rife_test::requested.load() && !renderer.hdrOutput &&
+                        !llcv::rife_test::requested.load() &&
                         g_cmaaNisRequest.load()<0 && g_vsrMode.load()!=llcv::vsr::Mode::On &&
                         !renderer.outputConfigurationChanged() && renderer.captureFramePresented &&
                         g_settings.presentationMode!=PresentationMode::Compatibility;
@@ -9139,7 +9139,8 @@ static void PopulateRifeCaptureFrameRates(SettingsDialogState* state) {
     // Inherit the same original rate that RequestedVideoFrameRate will use.
     const int rate = llcv::interpolation::RifeCaptureChoice(g_settings,state->rifeCaptureFrameRate);
     llcv::settings_ui::PopulateRifeCaptureRatePicker(state->rifeCaptureFps, state->english,
-        format==VideoPixelFormat::P010 && rate==kDetectGameFpsChoice ? 0 : rate, rates,
+        format==VideoPixelFormat::P010 && rate==kDetectGameFpsChoice &&
+            std::find(rates.begin(),rates.end(),60)==rates.end() ? 0 : rate, rates,
         llcv::video::DetectableFormat(format));
 }
 #endif
@@ -9177,8 +9178,12 @@ static void PopulateFrameRateCombo(SettingsDialogState* state) {
         desiredFrameRate=*state->frameRateBeforeVsrLimit;
         state->frameRateBeforeVsrLimit.reset();
     }
+    bool detectAvailable = false;
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
+    detectAvailable = CanSelectGameFpsDetection(*state);
+#endif
     if (!vsrLimited && SelectedPixelFormat(state)==VideoPixelFormat::P010 &&
-        desiredFrameRate==kDetectGameFpsChoice)
+        desiredFrameRate==kDetectGameFpsChoice && !detectAvailable)
         desiredFrameRate=llcv::settings::kVsrAutoCaptureRate;
     SendMessageW(state->frameRateCombo, CB_RESETCONTENT, 0, 0);
     if (state->pixelFormats.empty()) {
@@ -9196,10 +9201,6 @@ static void PopulateFrameRateCombo(SettingsDialogState* state) {
         return;
     }
     using llcv::settings_ui::RateProfile;
-    bool detectAvailable = false;
-#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-    detectAvailable = CanSelectGameFpsDetection(*state);
-#endif
     const auto rates = RatesForFormat(*state, SelectedPixelFormat(state));
     llcv::settings_ui::PopulateCaptureRatePicker(state->frameRateCombo, IsEnglishUi(),
         vsrLimited ? RateProfile::Vsr : RateProfile::Ordinary, desiredFrameRate, rates, detectAvailable);
@@ -14092,9 +14093,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
 #ifdef LLCV_VSR_RATE_DIAGNOSTIC
     if (smokeTest && g_vsrDiagnosticSmokeTenths > 0) smokeTenths = g_vsrDiagnosticSmokeTenths;
 #endif
-#ifdef LLCV_VFG_PACING_DIAGNOSTIC
     if (smokeTest && std::find(smokeArgs.begin(),smokeArgs.end(),L"--smoke-test-30") != smokeArgs.end())
         smokeTenths = 300;
+#ifdef LLCV_VFG_PACING_DIAGNOSTIC
     if (const auto path=CommandLineOptionValue(L"--smoke-test-original-trace"); !path.empty()) {
         if(!smokeTest || !smokeVideoOverride || g_settings.videoFrameRate!=60 ||
            g_settings.pixelFormat!=VideoPixelFormat::Nv12 || audioOnlySmokeTest ||
@@ -14270,6 +14271,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR commandLine, int show) {
             vulkanScale=preset==L"half"?Scale::Half:Scale::Fast;
             vulkanModelDirectory = models;
             vulkanTraceFile = CommandLineOptionValue(L"--rife-vulkan-trace");
+            if (smokeTest && smokeVideoOverride && g_settings.videoFrameRate==60 &&
+                CommandLineOptionValue(L"--rife-vulkan-detect")==L"on")
+                g_settings.detectGameFrameRate=true;
             const auto hudOption = CommandLineOptionValue(L"--rife-vulkan-hud");
             if (!hudOption.empty() && hudOption != L"on" && hudOption != L"off" && hudOption != L"chroma") return 2;
             vulkanHudChroma = hudOption == L"chroma";

@@ -791,6 +791,11 @@ static void TestExplicitCaptureRateSelection() {
     Require(SelectedCaptureFrameRate(&state)==llcv::settings::kVsrAutoCaptureRate &&
             SettingsCanStart(&state) && hdrSettings.detectGameFrameRate && hdrSettings.videoFrameRate==120,
         "HDR with only 30 Hz available starts without forgetting the SDR detection preference");
+    state.pixelFormats.push_back({VideoPixelFormat::P010,60});
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==kDetectGameFpsChoice && SettingsCanStart(&state),
+        "HDR restores detection when 60 Hz becomes available");
+    state.pixelFormats.pop_back();
     state.pixelFormats.pop_back();
     SendMessageW(state.pixelFormatCombo,CB_DELETESTRING,hdrRow,0);
     SendMessageW(state.pixelFormatCombo,CB_SETCURSEL,sdrRow,0);
