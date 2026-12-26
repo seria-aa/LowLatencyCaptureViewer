@@ -404,7 +404,7 @@ Use the configured Help or Exit key (defaults: F1/Esc), or its Close button, to
 dismiss it. The Exit key here closes only the help window, not the viewer. Unassigned actions are hidden.
 
 See [Frame interpolation](FRAME_INTERPOLATION.md) to enable optional interpolation. F7 toggles it by default.
-NVIDIA VFG can interpolate fixed 30 or 60 fps capture to 60 or 120 fps respectively. **Video → Frame rate → Auto-detect FPS** follows 30 or 60 fps content within a 60 Hz SDR capture. A 120 Hz capture plays originals. The regular **Auto (recommended)** setting only selects the capture rate.
+NVIDIA VFG can interpolate fixed 30 or 60 fps capture to 60 or 120 fps respectively. **Video → Frame rate → Auto-detect FPS** follows 30 or 60 fps content within a 60 Hz SDR or HDR10 (P010) capture. A 120 Hz capture plays originals. The regular **Auto (recommended)** setting only selects the capture rate.
 
 - NV12/YUY2 and decoded MJPEG retain the capture resolution and selected SDR color interpretation.
 - P010 HDR10 is converted to **SDR sRGB**, both in the PNG and clipboard image.

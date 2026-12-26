@@ -135,7 +135,7 @@ static void TestVideoSampleChanges() {
     }
     // With FPS auto detection, a real callback can report a compatible new
     // rate, continue supplying originals, then revoke it if the signal reverts.
-    for (const GUID subtype : {MEDIASUBTYPE_NV12, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_RGB24})
+    for (const GUID subtype : {MEDIASUBTYPE_NV12, MEDIASUBTYPE_YUY2, MEDIASUBTYPE_RGB24, MFVideoFormat_P010})
     for (int connected : {60,120}) {
         auto testInfo=info;
         auto testType=type;
@@ -146,7 +146,7 @@ static void TestVideoSampleChanges() {
             testInfo.bmiHeader.biBitCount=24;
             testInfo.bmiHeader.biCompression=BI_RGB;
         }
-        testInfo.bmiHeader.biSizeImage=subtype==MEDIASUBTYPE_RGB24?48:
+        testInfo.bmiHeader.biSizeImage=(subtype==MEDIASUBTYPE_RGB24 || subtype==MFVideoFormat_P010)?48:
             subtype==MEDIASUBTYPE_YUY2?32:24;
         testInfo.AvgTimePerFrame=10'000'000/connected;
         VideoSampleFormat format{};

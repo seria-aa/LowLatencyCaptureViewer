@@ -23,6 +23,7 @@ public:
         // Compare YUV byte-for-byte, without the cadence detector's noise tolerance.
         Layout layout=Layout::Rgb;
         switch (format) {
+        case Format::P010: width*=2; height+=height/2; break;
         case Format::Nv12: height+=height/2; break;
         case Format::Yuy2: case Format::Uyvy: width*=2; break;
         case Format::Rgb24: width*=3; break;
@@ -97,6 +98,7 @@ struct InterpolationPresenter {
         size_t rows = height, rowBytes = width;
         auto layout = Layout::Rgb;
         switch (format) {
+        case Format::P010: rowBytes *= 2; rows += rows / 2; layout = Layout::P010; break;
         case Format::Nv12: rows += rows / 2; layout = Layout::Nv12; break;
         case Format::Yuy2: rowBytes *= 2; layout = Layout::Yuy2; break;
         case Format::Uyvy: rowBytes *= 2; layout = Layout::Uyvy; break;

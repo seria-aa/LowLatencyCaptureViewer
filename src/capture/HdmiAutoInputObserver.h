@@ -27,11 +27,10 @@ public:
     }
 
     // Allow only an explicitly announced 60/120 Hz change with the same
-    // usable SDR layout. Individual samples remain safe to play/record while
+    // layout and color metadata. Individual samples remain safe to play/record while
     // the capture owner waits to reopen at the new rate.
     int AcceptMediaType(const AM_MEDIA_TYPE* type) {
-        using Format=video::VideoPixelFormat;
-        if (format_.format==Format::P010 || video::IsCompressedVideoFormat(format_.format) ||
+        if (video::IsCompressedVideoFormat(format_.format) ||
             !video::VfgAutoCaptureRate(format_.fps)) return 0;
         const int rate=video::IsRequestedFrameRate(type,60) ? 60 :
             video::IsRequestedFrameRate(type,120) ? 120 : 0;

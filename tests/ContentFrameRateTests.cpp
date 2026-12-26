@@ -483,6 +483,60 @@ void ReplayLuma(const char* path, int width, int height, int fps, int repeats) {
                 timings.size(), timings[(timings.size() - 1) * 95 / 100]);
 }
 
+void CheckHdrPairing(int w,int h,bool bench) {
+    using namespace llcv::video;
+    const size_t pitch=2*w+(bench?0:12), rows=h*3/2;
+    std::vector<uint8_t> image(pitch*rows);
+    Vfg120FrameMatch match;
+    bool same=false;
+    auto check=[&](bool expected){
+        Require(match.Observe(image.data(),image.size(),pitch,2*w,rows,same,
+            Vfg120FrameMatch::Layout::P010)&&same==expected,"P010 significant bits");
+    };
+    check(false);
+    image[0]=image[2*w-2]=image[h*pitch]=63;
+    if(!bench)image[pitch-1]=255;
+    check(true);
+    image[2*w-2]^=64;
+    check(false);
+    image[h*pitch]^=64;
+    check(true);
+    image[h*pitch+1]=1;
+    check(false);
+    image[h*pitch+4]=image[h*pitch+8]=64;
+    check(false);
+    Require(!match.Observe(image.data(),image.size()-1,pitch,2*w,rows,same,
+        Vfg120FrameMatch::Layout::P010),"truncated P010");
+    for(int rate:{60,120})for(int repeat:{1,2,3,4}){
+        if((rate==60&&repeat>2)||(bench&&rate!=60))continue;
+        InterpolationPresenter p;
+        std::vector<double> compare,copy;
+        for(int i=0;i<360;++i){
+            image[0]=uint8_t(i%64);
+            image[(h/2)*pitch+w+1]=uint8_t(i/repeat);
+            FrameReferenceCopy pending;
+            const auto start=std::chrono::steady_clock::now();
+            Require(p.Observe(true,true,1,1,image.data(),image.size(),pitch,w,h,VideoPixelFormat::P010,
+                rate,1'000'000+int64_t(i)*1'000'000/rate,i+1,same,&pending),"P010 presenter");
+            const auto split=std::chrono::steady_clock::now();
+            pending.Commit();
+            const auto end=std::chrono::steady_clock::now();
+            Require(same==(i%repeat!=0),"P010 duplicate decision");
+            if(i>=60){
+                Require(p.plan.SourceFps()==(repeat==3?0:rate/repeat),"P010 content rate");
+                compare.push_back(std::chrono::duration<double,std::milli>(split-start).count());
+                copy.push_back(std::chrono::duration<double,std::milli>(end-split).count());
+            }
+        }
+        if(bench){
+            std::sort(compare.begin(),compare.end());
+            std::sort(copy.begin(),copy.end());
+            std::printf("P010 %dx%d %dfps match p50/p95 %.3f/%.3f ms deferred copy p95 %.3f ms\n",
+                w,h,rate/repeat,compare[149],compare[284],copy[284]);
+        }
+    }
+}
+
 void Benchmark(int width, int height, bool rgb) {
     Require(width > 0 && width <= 4096 && height > 0 && height <= 2160 &&
             !(width & 1) && !(height & 1), "bad benchmark dimensions");
@@ -883,6 +937,10 @@ int main(int argc, char** argv) {
     if (argc==2 && std::string_view(argv[1])=="--check-hdmi-auto") { CheckHdmiReconnectionPolicy(); return 0; }
     if (argc==2 && std::string_view(argv[1])=="--check-startup") { CheckAutoStartup(false); return 0; }
     if (argc==2 && std::string_view(argv[1])=="--check-fhd-detection") { CheckFhdDetection(); return 0; }
+    if(argc==2 && std::string_view(argv[1])=="--bench-p010"){
+        for(int w:{1920,2560,3840})CheckHdrPairing(w,w*9/16,true);
+        return 0;
+    }
     if (argc == 7 && std::string_view(argv[1]) == "--replay-luma") {
         ReplayLuma(argv[2], std::atoi(argv[3]), std::atoi(argv[4]),
                    std::atoi(argv[5]), std::atoi(argv[6]));
@@ -893,6 +951,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     Require(argc == 1, "expected no arguments, --bench-rgb24/--bench-nv12 width height, or --replay-luma path width height fps repeats");
+    CheckHdrPairing(66,38,false);
     TestNv12Cadence(16667, 300);
     TestNv12Cadence(16683, 300);
     TestStationaryInput();

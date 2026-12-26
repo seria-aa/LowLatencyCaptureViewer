@@ -218,7 +218,7 @@ struct FrameReferenceCopy {
 // an older endpoint would turn a continuous 120 Hz fade into a false 60 Hz run.
 class Vfg120FrameMatch {
 public:
-    enum class Layout { Rgb, Bgrx, Nv12, Yuy2, Uyvy };
+    enum class Layout { Rgb, Bgrx, Nv12, Yuy2, Uyvy, P010 };
     void Reset() { primed_ = false; }
 
     bool Observe(const uint8_t* data, size_t size, size_t pitch, size_t rowBytes,
@@ -227,6 +227,7 @@ public:
         same = false;
         if (!data || !pitch || !rowBytes || !rows || pitch < rowBytes || rows > size / pitch ||
             (layout == Layout::Nv12 && (rows % 3 || rowBytes % 2)) ||
+            (layout == Layout::P010 && (rows % 3 || rowBytes % 4 || pitch % 2)) ||
             ((layout == Layout::Bgrx || layout == Layout::Yuy2 || layout == Layout::Uyvy) && rowBytes % 4))
             return false;
         if (primed_ && rows == rows_ && rowBytes == rowBytes_ && pitch == pitch_ && layout == layout_ &&
@@ -256,10 +257,11 @@ private:
     // A difference can prove motion, never a repeat. Probe only visible
     // bytes (luma for YUV), then retain the full comparison on a miss.
     bool VisibleChange(const uint8_t* data, size_t pitch, size_t width, size_t rows, Layout layout) const {
-        const size_t height = layout == Layout::Nv12 ? rows / 3 * 2 : rows;
+        const size_t height = (layout == Layout::Nv12 || layout == Layout::P010) ? rows / 3 * 2 : rows;
         const size_t step = (width / 4) & ~size_t{3};
         if (!step || height < 4) return false;
-        const size_t offset = layout == Layout::Uyvy ? 1 : 0;
+        // Probe the high byte only. Low bits are checked in the full pass.
+        const size_t offset = layout == Layout::Uyvy || layout == Layout::P010 ? 1 : 0;
         for (size_t part : {2u, 3u, 1u}) {
             const size_t y = (height / 4) * part;
             const auto* a = data + y * pitch + offset;
@@ -271,9 +273,13 @@ private:
     }
 
     bool SameYuv(const uint8_t* data, size_t pitch, size_t width, size_t rows, Layout layout) {
-        const size_t yRows = layout == Layout::Nv12 ? rows / 3 * 2 : 0;
+        const bool wide = layout == Layout::P010;
+        const size_t yRows = (layout == Layout::Nv12 || wide) ? rows / 3 * 2 : 0;
         const auto* ref = reference_.data();
-        if (pitch == width && yRows) {
+        if (wide) {
+            for (size_t y=0; y<yRows; ++y)
+                if (!SameP010(data+y*pitch,ref+y*width,width)) return false;
+        } else if (pitch == width && yRows) {
             if (std::memcmp(data, ref, width*yRows) != 0) return false;
         } else for (size_t y=0; y<yRows; ++y)
             if (std::memcmp(data+y*pitch, ref+y*width, width) != 0) return false;
@@ -288,16 +294,17 @@ private:
         for (size_t y=yRows; y<rows; ++y) {
             const auto* a=data+y*pitch;
             const auto* b=ref+y*width;
-            if (std::memcmp(a,b,width)==0) continue;
-            for (size_t i=0; i<width; ++i) {
-                if (a[i]==b[i]) continue;
+            if (wide ? SameP010(a,b,width) : std::memcmp(a,b,width)==0) continue;
+            for (size_t i=0; i<width; i+=wide?2:1) {
+                const int diff = wide ? Code(a+i)-Code(b+i) : int(a[i])-int(b[i]);
+                if (!diff) continue;
                 if ((layout==Layout::Yuy2 && i%2==0) || (layout==Layout::Uyvy && i%2!=0) ||
-                    int(a[i])-int(b[i])>1 || int(b[i])-int(a[i])>1 || count==spots.size())
+                    diff>1 || diff< -1 || count==spots.size())
                     return false;
                 const size_t x=i/(layout==Layout::Nv12?2:4);
                 const unsigned channel=1u<<(layout==Layout::Nv12?i%2:(i/2)%2);
                 // Removing a faint dot here and adding it elsewhere is motion.
-                (a[i]>b[i]?rising:falling)|=channel;
+                (diff>0?rising:falling)|=channel;
                 if (rising & falling) return false;
                 for (size_t n=0;n<count;++n)
                     if (y-spots[n].y<=1 && (x>spots[n].x?x-spots[n].x:spots[n].x-x)<=1) return false;
@@ -307,8 +314,24 @@ private:
         // Everything else already matches. Exact repeats need no writes.
         for (size_t n=0;n<count;++n) {
             const auto& p=spots[n];
-            reference_[p.y*width+p.offset]=data[p.y*pitch+p.offset];
+            std::memcpy(reference_.data()+p.y*width+p.offset,data+p.y*pitch+p.offset,wide?2:1);
         }
+        return true;
+    }
+    static int Code(const uint8_t* p) { return (p[1]<<2) | (p[0]>>6); }
+    static bool SameP010(const uint8_t* a, const uint8_t* b, size_t bytes) {
+        // P010 stores the code in bits 15:6. Ignore unused bits without
+        // allocating or converting a second image on the capture thread.
+        size_t i=0;
+#if defined(_M_X64) || defined(__SSE2__)
+        for (; bytes-i>=16; i+=16) {
+            const auto x=_mm_loadu_si128(reinterpret_cast<const __m128i*>(a+i));
+            const auto y=_mm_loadu_si128(reinterpret_cast<const __m128i*>(b+i));
+            const auto delta=_mm_srli_epi16(_mm_xor_si128(x,y),6);
+            if (_mm_movemask_epi8(_mm_cmpeq_epi16(delta,_mm_setzero_si128()))!=0xffff) return false;
+        }
+#endif
+        for (; i<bytes; i+=2) if (Code(a+i)!=Code(b+i)) return false;
         return true;
     }
     static bool SameBgr(const uint8_t* a, const uint8_t* b, size_t bytes) {

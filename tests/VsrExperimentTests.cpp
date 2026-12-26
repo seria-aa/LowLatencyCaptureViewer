@@ -208,11 +208,11 @@ static void TestPolicy() {
         Require(RequestedVideoFrameRate()==60 && RequestsExactCaptureRate() && !AutoFpsCaptureRequested() &&
                 ConnectedContentRate(VideoPixelFormat::Nv12,60)==60 &&
                 ConnectedContentRate(VideoPixelFormat::Rgb24,60)==60 &&
-                ConnectedContentRate(VideoPixelFormat::P010,60)==0 &&
+                ConnectedContentRate(VideoPixelFormat::P010,60)==60 &&
                 ConnectedContentRate(VideoPixelFormat::Mjpeg,60)==0 &&
                 ConnectedContentRate(VideoPixelFormat::Nv12,50)==0 &&
                 ConnectedContentRate(VideoPixelFormat::Nv12,120)==0,
-                "explicit VSR auto uses 60 Hz SDR capture without HDMI rate switching");
+                "explicit VSR auto uses uncompressed 60 Hz capture without HDMI rate switching");
         g_vsrCaptureFrameRateOverride=60;
         Require(ConnectedContentRate(VideoPixelFormat::Nv12,60)==0,
                 "VSR auto is inactive when startup uses a fixed session fallback");
@@ -257,8 +257,9 @@ static void TestPolicy() {
         const auto savedFormat=g_settings.pixelFormat;
         g_settings.pixelFormat=VideoPixelFormat::P010;
         Require(RequestedVideoFrameRate()==60 && !RequestsExactCaptureRate() &&
-            !AutoFpsCaptureRequested() && ConnectedContentRate(VideoPixelFormat::P010,60)==0,
-            "HDR RIFE negotiates up to 60 without probing for SDR content");
+            !AutoFpsCaptureRequested() && ConnectedContentRate(VideoPixelFormat::P010,60)==60 &&
+            ConnectedContentRate(VideoPixelFormat::P010,30)==0,
+            "HDR RIFE with VSR detects at 60 and retains normal playback at 30");
         g_settings.pixelFormat=savedFormat;
         const auto savedHdmiRate=g_autoFpsCaptureRateOverride.exchange(120);
         Require(!AutoFpsCaptureRequested() && RequestedVideoFrameRate()==60,
