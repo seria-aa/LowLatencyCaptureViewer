@@ -686,7 +686,7 @@ void LayoutSettingsControls(SettingsControls* state, UINT dpi) {
 #endif
     place(state->rifeQualityCheck,184,256,640,32);
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
-    place(state->rifeAutoUiHints[0],184,304,792,48);
+    place(state->rifeAutoUiHints[0],184,304,792,60);
     place(state->rifeAutoUiHints[2],184,370,792,90);
 #else
     place(state->rifeAutoUiHints[0],184,304,792,28);
@@ -912,11 +912,13 @@ void UpdateInterpolationAvailability(SettingsControls* state) {
         ? tr(L"호환성 출력에서는 VFG가 적용되지 않습니다. 원본을 표시합니다.",
              L"VFG is not available in Compatibility output. Original frames are shown.")
         : showRife
-        ? tr(L"RIFE Vulkan은 저지연 출력에서 FHD SDR로 보간합니다. 픽셀 포맷은 유지하고, P010 HDR은 보간하지 않습니다.\r\n"
-             L"다른 방식으로 바꾸거나 보간 사용을 끄면 다음 시작 때 저장한 입력으로 돌아갑니다.",
-             L"RIFE Vulkan uses FHD SDR in low-latency output. The selected pixel format is kept. P010 HDR is not interpolated.\r\n"
+        ? tr(L"RIFE는 저지연 모드에서 FHD로 캡처합니다. SDR과 HDR10(P010)을 지원합니다.\r\n"
+             L"NVIDIA GPU에서 59~60fps 영상을 보간하면 전력 소모가 늘 수 있습니다.\r\n"
+             L"보간을 끄거나 방식을 바꾸면 다음 시작 시 기존 캡처 설정으로 돌아갑니다.",
+             L"RIFE uses FHD capture in low-latency mode. SDR and HDR10 (P010) are supported.\r\n"
+             L"Interpolating 59–60 fps video on NVIDIA GPUs may increase power use.\r\n"
              L"Switch methods or disable interpolation to restore your saved input on the next start.")
-        : showVfg ? tr(L"NVIDIA VFG · FHD / QHD / 4K UHD SDR",L"NVIDIA VFG · FHD / QHD / 4K UHD SDR")
+        : showVfg ? tr(L"NVIDIA VFG · FHD / QHD / 4K UHD · SDR / HDR10",L"NVIDIA VFG · FHD / QHD / 4K UHD · SDR / HDR10")
         : state->ShowVfgGpuSwitch() && presentation::IsExclusive(mode)
         ? tr(L"독점 전체화면에서는 VFG 지원 그래픽카드에 연결된 모니터를 선택해야 합니다.",
              L"For exclusive fullscreen, select a monitor connected to a VFG-capable GPU.")
@@ -1263,8 +1265,8 @@ void UpdateAdvancedControlVisibility(SettingsControls* state, bool exclusive,
 #else
         state->vsrGpuUnavailable?(state->english?L"An NVIDIA playback GPU is required.":L"재생에 사용하는 GPU가 NVIDIA여야 합니다."):
 #endif
-        vfg?(state->english?L"F7: toggle interpolation · FHD / QHD / 4K UHD SDR":L"F7: 보간 켜기/끄기 · FHD / QHD / 4K UHD SDR"):
-            (state->english?L"F7: toggle interpolation · FHD SDR":L"F7: 보간 켜기/끄기 · FHD SDR");
+        vfg?(state->english?L"F7: toggle interpolation · FHD / QHD / 4K UHD · SDR / HDR10":L"F7: 보간 켜기/끄기 · FHD / QHD / 4K UHD · SDR / HDR10"):
+            (state->english?L"F7: toggle interpolation · FHD SDR / HDR10":L"F7: 보간 켜기/끄기 · FHD SDR / HDR10");
     SetSettingsText(state->rifeAutoUiHints[0],shortcuts::Expand(inputHint,state->shortcutBindings).c_str());
     SendMessageW(state->rifeHalfCheck,BM_SETCHECK,allow?BST_CHECKED:BST_UNCHECKED,0);
     UpdateInterpolationAvailability(state);

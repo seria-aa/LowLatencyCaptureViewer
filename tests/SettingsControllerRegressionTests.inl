@@ -778,6 +778,25 @@ static void TestExplicitCaptureRateSelection() {
     selectUpscaler(1);
     Require(SelectedCaptureFrameRate(&state)==kDetectGameFpsChoice,
         "switching to CMAA2 restores the previous auto-detect choice");
+    const auto sdrRow=SendMessageW(state.pixelFormatCombo,CB_GETCURSEL,0,0);
+    state.pixelFormats.push_back({VideoPixelFormat::P010,30});
+    const auto hdrRow=SendMessageW(state.pixelFormatCombo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"P010"));
+    SendMessageW(state.pixelFormatCombo,CB_SETITEMDATA,hdrRow,static_cast<LPARAM>(VideoPixelFormat::P010));
+    SendMessageW(state.pixelFormatCombo,CB_SETCURSEL,hdrRow,0);
+    Require(SelectedPixelFormat(&state)==VideoPixelFormat::P010,"select the synthetic HDR format");
+    refresh();
+    auto hdrSettings=staged;
+    hdrSettings.pixelFormat=VideoPixelFormat::P010;
+    ApplyCaptureFrameRateSelection(state,hdrSettings);
+    Require(SelectedCaptureFrameRate(&state)==llcv::settings::kVsrAutoCaptureRate &&
+            SettingsCanStart(&state) && hdrSettings.detectGameFrameRate && hdrSettings.videoFrameRate==120,
+        "HDR with only 30 Hz available starts without forgetting the SDR detection preference");
+    state.pixelFormats.pop_back();
+    SendMessageW(state.pixelFormatCombo,CB_DELETESTRING,hdrRow,0);
+    SendMessageW(state.pixelFormatCombo,CB_SETCURSEL,sdrRow,0);
+    refresh();
+    Require(SelectedCaptureFrameRate(&state)==kDetectGameFpsChoice,
+        "returning to SDR restores FPS detection");
 #endif
     chooseRate(120); selectUpscaler(2); chooseRate(30); selectUpscaler(1);
     Require(SelectedCaptureFrameRate(&state)==120,

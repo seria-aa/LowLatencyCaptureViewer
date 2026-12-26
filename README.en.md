@@ -5,7 +5,7 @@
 A low-latency Windows viewer for video and audio from HDMI capture devices.
 Use it to play console games without OBS, or listen in audio-only mode.
 
-**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.5.7.md) · [한국어](README.md)
+**[Download](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [User guide](docs/USAGE.md) · [Release notes](docs/release-notes-v2.6.0.md) · [한국어](README.md)
 
 <br>
 
@@ -17,11 +17,11 @@ Use it to play console games without OBS, or listen in audio-only mode.
 
 <br>
 
-## What's new in 2.5.7
+## What's new in 2.6.0
 
-If a capture card stops sending video during playback, the windowed viewer shows a notice after two seconds. After five seconds, LLCV tries to reconnect to the same devices once. It does not reconnect while recording or when frames keep arriving without any visible changes.
+RIFE Vulkan and NVIDIA VFG now support [HDR10 frame interpolation](docs/FRAME_INTERPOLATION.md). Use FHD capture in low-latency mode for RIFE or FHD, QHD or 4K UHD for VFG. RIFE also uses less GPU memory.
 
-[2.5.7 release notes](docs/release-notes-v2.5.7.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.6.0 release notes](docs/release-notes-v2.6.0.md) · [Previous releases](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

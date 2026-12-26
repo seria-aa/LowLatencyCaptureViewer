@@ -138,6 +138,7 @@ constexpr const wchar_t* FallbackLabel(const wchar_t* detail, bool english) {
     if (reason==L"GPU mismatch") return L"재생 GPU 불일치";
     if (reason==L"GPU / engine mismatch") return L"GPU와 보간 모델 불일치";
     if (reason==L"runtime error") return L"구성품 실행 오류";
+    if (reason==L"HDR10 conversion failed") return L"HDR10 보간용 색 변환 실패";
     if (reason==L"Vulkan runtime error") return L"Vulkan 초기화 또는 실행 실패";
     return detail; // File names and identifiers do not need translation.
 }
@@ -234,8 +235,8 @@ inline bool SelectScale(Scale scale){
 inline void NextScale(){SelectScale(Scales[(ScaleIndex(selectedScale.load())+1)%Scales.size()]);}
 inline void SetQualityComparison(bool enabled){qualityComparison.store(enabled,std::memory_order_release);status.store(requested.load()?Status::Pending:Status::Off);}
 #ifdef LLCV_RIFE_VULKAN
-constexpr bool SupportsVulkanSdrTexture(DXGI_FORMAT format) {
-    return format==DXGI_FORMAT_NV12 || format==DXGI_FORMAT_YUY2 ||
+constexpr bool SupportsVulkanTexture(DXGI_FORMAT format) {
+    return format==DXGI_FORMAT_P010 || format==DXGI_FORMAT_NV12 || format==DXGI_FORMAT_YUY2 ||
         format==DXGI_FORMAT_R8G8B8A8_UNORM || format==DXGI_FORMAT_B8G8R8X8_UNORM;
 }
 // Measurement-only Vulkan backend. Set once at startup
@@ -316,7 +317,7 @@ public:
         unsigned vfg120Multiplier = 0, int64_t vfgAutoSlotUs = 0, bool fullVfgWait = false,
         CaptureReference* reference = nullptr);
 #ifdef LLCV_RIFE_OPTIONAL
-    void DiscardAutoPair();
+    void DiscardAutoPair(int nextFps=0);
     void WaitAutoOriginal(int64_t target);
     ID3D11VideoProcessorInputView* TakeVfgSecondThird(ID3D11VideoProcessorEnumerator*);
 #endif
@@ -328,6 +329,7 @@ public:
     void RecordVfgPacingPresent(int64_t arrival,bool interpolated,int64_t begin,int64_t end);
 #endif
 #ifdef LLCV_RIFE_VULKAN
+    void SuspendClockBoost(bool suspended) noexcept;
     void RecordPresent(int64_t arrival,bool interpolated,int64_t begin,int64_t end);
 #endif
 };

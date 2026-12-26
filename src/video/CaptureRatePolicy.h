@@ -42,14 +42,18 @@ inline CaptureRatePlan PlanCaptureRate(const settings::AppSettings& config,
     int width, int height, int presetFps, CaptureRateSession session) {
     CaptureRatePlan plan;
     const bool supported=SupportsContentDetection(width,height,config.pixelFormat);
+    // Preserve the SDR detection preference. HDR negotiates a capture
+    // rate up to 60 instead of insisting on a potentially absent 60 Hz mode.
+    const bool hdr=config.pixelFormat==VideoPixelFormat::P010;
     if (session.rife) {
         const int choice=interpolation::RifeCaptureChoice(config,config.rifeCaptureFrameRate);
-        const int rate=interpolation::RifeCaptureRate(choice,0,false);
+        const int rate=hdr && choice==settings::kAutoContentRate ? 0 :
+            interpolation::RifeCaptureRate(choice,0,false);
         plan.range={interpolation::kRifeMinCaptureRate,interpolation::kRifeMaxCaptureRate};
         plan.fps=rate ? rate : plan.range.maximum;
         plan.exact=rate>0;
         plan.unlisted=settings::ForcedCaptureRate(choice)!=0;
-        if (choice==interpolation::kRifeAutoContentRate) {
+        if (choice==interpolation::kRifeAutoContentRate && !hdr) {
             plan.detection=CaptureRatePlan::Detection::Rife;
             plan.probeHdmi=supported && !session.vsr;
         }
@@ -69,6 +73,8 @@ inline CaptureRatePlan PlanCaptureRate(const settings::AppSettings& config,
         plan.allowVsrFallback=plan.exact && !plan.unlisted && !fallback;
         if (supported && choice==settings::kVsrAutoContentRate)
             plan.detection=CaptureRatePlan::Detection::Vsr;
+    } else if (hdr && config.detectGameFrameRate && !config.capture40Fps) {
+        plan.range.maximum=plan.fps=settings::kVsrMaxCaptureRate;
     } else {
         plan.fps=config.capture40Fps ? 40 : session.hdmiRate ? session.hdmiRate :
             config.videoFrameRate>0 ? config.videoFrameRate : presetFps;

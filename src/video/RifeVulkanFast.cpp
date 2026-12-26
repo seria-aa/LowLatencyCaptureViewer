@@ -105,20 +105,17 @@ const char* kPackShader = R"(#version 450
 #extension GL_EXT_shader_16bit_storage : require
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=0,rgba8) readonly uniform image2D rgba;
-layout(binding=1,std430) buffer Full {float f[];};
+layout(binding=1,std430) writeonly buffer Full {uint f[];};
 layout(binding=2,std430) buffer Low {float16_t l[];};
 layout(binding=3,std430) writeonly buffer End {float16_t e[];};
-layout(push_constant) uniform Steps {int fs,ls,es,os,lw,lh,flipY;} p;
+layout(push_constant) uniform Steps {int fs,ls,es,lw,lh,flipY,current;} p;
 vec3 ReadRgb(ivec2 x){return imageLoad(rgba,ivec2(x.x,p.flipY!=0?1079-x.y:x.y)).rgb;}
 void main(){
     ivec2 x=ivec2(gl_GlobalInvocationID.xy);
     if(x.x>=1920||x.y>=1080)return;
     int index=x.y*1920+x.x;
     vec3 c=ReadRgb(x);
-    for(int k=0;k<3;++k){
-        f[index+k*p.fs]=f[index+(k+3)*p.fs];
-        f[index+(k+3)*p.fs]=c[k];
-    }
+    f[index+p.current*p.fs]=packUnorm4x8(vec4(c,1.));
     if(x.x>=p.lw||x.y>=p.lh)return;
     vec2 scale=vec2(1920,1080)/vec2(p.lw,p.lh);
     vec2 q=(vec2(x)+.5)*scale-.5;
@@ -135,16 +132,46 @@ void main(){
     l[j+6*p.ls]=float16_t(.5);
 }
 )";
-const char* kUnpackShader = R"(#version 450
+// Keep the warp and blend in FP32; only the stored endpoints are RGBA8.
+const char* kSynthesisShader = R"(#version 450
+#extension GL_EXT_shader_16bit_storage : require
 layout(local_size_x=16,local_size_y=8) in;
+
+layout(binding=1) readonly buffer Input {uint source[];};
+layout(binding=4) readonly buffer FlowIn {float16_t flow[];};
+layout(binding=6) readonly buffer MaskIn {float16_t mask[];};
 layout(binding=5,rgba8) writeonly uniform image2D rgba;
-layout(binding=4,std430) readonly buffer Result {float rgb[];};
-layout(push_constant) uniform Steps {int fs,ls,es,os;} p;
-void main(){
+layout(push_constant) uniform parameter{int w,h,lw,lh,inputStep,current;} p;
+vec4 getFlow(ivec2 x) {
+    int i=4*(x.y*p.lw+x.x);
+    return vec4(float(flow[i]),float(flow[i+1]),float(flow[i+2]),float(flow[i+3]));
+}
+float getMask(ivec2 x) { return float(mask[x.y*p.lw+x.x]); }
+vec2 lowCoord(ivec2 x) {
+    return clamp((vec2(x)+.5)*vec2(p.lw,p.lh)/vec2(p.w,p.h)-.5,vec2(0),vec2(p.lw-1,p.lh-1));
+}
+vec3 color(ivec2 x,int slot) {
+    return unpackUnorm4x8(source[x.y*p.w+x.x+slot*p.inputStep]).rgb;
+}
+vec3 warp(vec2 position,int slot) {
+    vec2 uv=clamp(position,vec2(0),vec2(p.w-1,p.h-1));
+    ivec2 a=ivec2(uv),b=min(a+1,ivec2(p.w-1,p.h-1));
+    vec2 r=uv-vec2(a);
+    return mix(mix(color(a,slot),color(ivec2(b.x,a.y),slot),r.x),
+               mix(color(ivec2(a.x,b.y),slot),color(b,slot),r.x),r.y);
+}
+void main() {
     ivec2 x=ivec2(gl_GlobalInvocationID.xy);
-    if(x.x>=1920||x.y>=1080)return;
-    int i=x.y*1920+x.x;
-    imageStore(rgba,x,vec4(clamp(vec3(rgb[i],rgb[i+p.os],rgb[i+2*p.os]),0.,1.),1.));
+    if (x.x>=p.w||x.y>=p.h) return;
+    vec2 uv=lowCoord(x);
+    ivec2 a=ivec2(uv),b=min(a+1,ivec2(p.lw-1,p.lh-1));
+    ivec2 t=ivec2(b.x,a.y),s=ivec2(a.x,b.y);
+    vec2 f=uv-vec2(a);
+    vec2 scale=vec2(p.w,p.h)/vec2(p.lw,p.lh);
+    vec4 mv=mix(mix(getFlow(a),getFlow(t),f.x),mix(getFlow(s),getFlow(b),f.x),f.y)*scale.xyxy;
+    float m=mix(mix(getMask(a),getMask(t),f.x),mix(getMask(s),getMask(b),f.x),f.y);
+    vec3 value=warp(vec2(x)+mv.xy,1-p.current)*m+warp(vec2(x)+mv.zw,p.current)*(1-m);
+    imageStore(rgba,x,vec4(clamp(value,0.,1.),1.));
 }
 )";
 
@@ -163,9 +190,9 @@ std::string HudShader(int stage, bool chroma, HudTrial trial) {
     s += R"(
 layout(local_size_x=16,local_size_y=8) in;
 layout(binding=0,rgba8) readonly uniform image2D rgba;
-layout(binding=6,std430) buffer State {float s[];};
-layout(binding=7,std430) buffer State4 {vec4 s4[];};
-layout(binding=8,std430) buffer Counts {uint u[];};
+layout(binding=7,std430) buffer State {float s[];};
+layout(binding=8,std430) buffer State4 {vec4 s4[];};
+layout(binding=9,std430) buffer Counts {uint u[];};
 layout(push_constant) uniform Step {int p,reset;float dt;int radius,flipY;} c;
 #define L(k) ((k)*N)
 #define LUMA(q) L(q)
@@ -435,27 +462,28 @@ struct FastBackend::Impl {
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-    VkPipeline pack = VK_NULL_HANDLE, unpack = VK_NULL_HANDLE;
+    VkPipeline pack = VK_NULL_HANDLE, synthesis = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer before = VK_NULL_HANDLE, after = VK_NULL_HANDLE, releaseInput = VK_NULL_HANDLE;
+    VkCommandBuffer before = VK_NULL_HANDLE, after[2]{}, releaseInput = VK_NULL_HANDLE;
     uint64_t waitValue = 0, signalValue = 0;
     std::wstring name;
     // Kept for re-recording the input commands each job.
     NativeGraph native{};
     VkDescriptorSet bound = VK_NULL_HANDLE;
-    int steps[7]{};
+    struct PackArgs { int fullStride,lowStride,endpointStride,width,height,flipY,current; };
+    int parity = 0; // Advances on every completed input, even without HUD or synthesis.
     // HUD detector (only when the graph exposes its state buffer).
     bool hud = false, chroma = false;
     HudTrial hudTrial = HudTrial::None;
     bool verifyHud = false;
     bool traceSubmission = false;
-    VkQueryPool hudTiming = VK_NULL_HANDLE;
+    VkQueryPool hudTiming = VK_NULL_HANDLE, frameTiming = VK_NULL_HANDLE;
+    uint64_t timestampMask = 0;
     double timestampNs = 0.;
     VkPipeline detector[kHudStages]{};
     VkBuffer readback = VK_NULL_HANDLE;
     VkDeviceMemory readbackMemory = VK_NULL_HANDLE;
     const uint32_t* readbackData = nullptr;
-    int parity = 0;
     int64_t lastArrival = 0, jobArrival = 0;
     uint64_t hudJobs = 0, hudActive = 0;
     double hudCoreSum = 0;
@@ -475,7 +503,7 @@ struct FastBackend::Impl {
     double lastGpuMs = -1;
     std::exception_ptr error;
     std::atomic<bool> failed{false}, stop{false}, exited{false};
-    std::atomic<uint64_t> generatingTicket{0};
+    std::atomic<uint64_t> submittedOutput{0};
     VkFence pendingFence = VK_NULL_HANDLE; // Written by the worker; inspect only once it is idle.
     PFN_vkGetFenceStatus getFenceStatus = nullptr;
     const char* submitFailure = nullptr;
@@ -654,6 +682,10 @@ struct FastBackend::Impl {
         const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
             VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         Check(start(before, &begin), "record input pack");
+        if (frameTiming) {
+            D<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(before,frameTiming,0,2);
+            D<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(before,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,frameTiming,0);
+        }
         const VkImageMemoryBarrier acquire{
             VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
             VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_EXTERNAL, native.computeFamily, images[0], kColor};
@@ -663,8 +695,9 @@ struct FastBackend::Impl {
             1, &history, 0, nullptr, 1, &acquire);
         bindPipeline(before, VK_PIPELINE_BIND_POINT_COMPUTE, pack);
         bindSets(before, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &bound, 0, nullptr);
-        steps[6]=flipY?1:0;
-        push(before, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(steps), steps);
+        const PackArgs steps{native.full.planeStride,native.low.planeStride,native.endpoint.planeStride,
+                             native.estimateWidth,native.estimateHeight,flipY?1:0,parity};
+        push(before, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(steps), &steps);
         dispatch(before, (kWidth + 15) / 16, (kHeight + 7) / 8, 1);
         if (hud) {
             const bool reset = llcv::rife_test::HudHistoryDiscontinuity(lastArrival, arrival);
@@ -711,54 +744,70 @@ struct FastBackend::Impl {
                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, readback, 0, VK_WHOLE_SIZE};
             barrier(before, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                 0, 0, nullptr, 1, &toHost, 0, nullptr);
-            parity = 1 - parity;
         }
         Check(end(before), "finish input pack");
     }
 
     void Build() {
-        const uint32_t count = hud ? 9u : 6u;
-        VkDescriptorSetLayoutBinding bindings[9]{};
+        const uint32_t count = hud ? 10u : 7u;
+        VkDescriptorSetLayoutBinding bindings[10]{};
         for (uint32_t i = 0; i < count; ++i)
             bindings[i] = {i, (i == 0 || i == 5) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         const VkDescriptorSetLayoutCreateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, count, bindings};
         Check(D<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(device, &set, nullptr, &setLayout), "bridge layout");
-        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(steps)};
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PackArgs)};
         const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &setLayout, 1, &range};
         Check(D<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(device, &layout, nullptr, &pipelineLayout), "bridge pipeline layout");
-        const VkDescriptorPoolSize types[]{{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7}};
+        const VkDescriptorPoolSize types[]{{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count - 2}};
         const VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, types};
         Check(D<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(device, &poolInfo, nullptr, &descriptors), "bridge descriptors");
         const VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, descriptors, 1, &setLayout};
         Check(D<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(device, &allocation, &bound), "bridge descriptor set");
         const VkDescriptorImageInfo input{VK_NULL_HANDLE, views[0], VK_IMAGE_LAYOUT_GENERAL};
         const VkDescriptorImageInfo output{VK_NULL_HANDLE, views[1], VK_IMAGE_LAYOUT_GENERAL};
-        VkDescriptorBufferInfo buffers[4]{};
-        VkWriteDescriptorSet writes[9]{};
-        const NativeBuffer spans[]{native.full, native.low, native.endpoint, native.output};
+        VkDescriptorBufferInfo buffers[5]{};
+        VkWriteDescriptorSet writes[10]{};
+        const NativeBuffer spans[]{native.full, native.low, native.endpoint, native.flow, native.mask};
         writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bound, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &input, nullptr, nullptr};
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t i = 0; i < std::size(spans); ++i) {
+            const uint32_t binding = i == 4 ? 6 : i + 1; // Binding 5 is the shared output image.
             buffers[i] = {reinterpret_cast<VkBuffer>(spans[i].handle), spans[i].offset, spans[i].bytes};
-            writes[i + 1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bound, i + 1, 0, 1,
+            writes[binding] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bound, binding, 0, 1,
                              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[i], nullptr};
         }
         writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bound, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &output, nullptr, nullptr};
         const VkDescriptorBufferInfo state{reinterpret_cast<VkBuffer>(native.hud.handle), native.hud.offset, native.hud.bytes};
-        for (uint32_t i = 6; i < count; ++i)
+        for (uint32_t i = 7; i < count; ++i)
             writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, bound, i, 0, 1,
                          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &state, nullptr};
         D<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(device, count, writes, 0, nullptr);
         pack = Pipeline(kPackShader);
-        unpack = Pipeline(kUnpackShader);
+        synthesis = Pipeline(kSynthesisShader);
+        // The ncnn graph no longer contains synthesis. Time the entire Vulkan
+        // submission, including packing, HUD, inference and the final image store.
+        const auto physical = static_cast<VkPhysicalDevice>(native.physical);
+        VkPhysicalDeviceProperties props{};
+        I<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(physical,&props);
+        timestampNs=props.limits.timestampPeriod;
+        const auto families=I<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
+        uint32_t familyCount=0;
+        families(physical,&familyCount,nullptr);
+        std::vector<VkQueueFamilyProperties> info(familyCount);
+        families(physical,&familyCount,info.data());
+        const auto bits=info.at(native.computeFamily).timestampValidBits;
+        const VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,nullptr,0,VK_QUERY_TYPE_TIMESTAMP,2,0};
+        if(bits && timestampNs>0) {
+            timestampMask=UINT64_MAX>>(64-bits);
+            VkQueryPool timing{};
+            if(D<PFN_vkCreateQueryPool>("vkCreateQueryPool")(device,&query,nullptr,&timing)==VK_SUCCESS)
+                frameTiming=timing;
+        }
         if (hud) {
             for (int stage = 0; stage < kHudStages; ++stage) detector[stage] = Pipeline(HudShader(stage,chroma,hudTrial).c_str());
             CreateReadback();
             if (verifyHud) {
-                VkPhysicalDeviceProperties props{};
-                I<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(static_cast<VkPhysicalDevice>(native.physical),&props);
-                timestampNs=props.limits.timestampPeriod;
-                const VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,nullptr,0,VK_QUERY_TYPE_TIMESTAMP,2,0};
+                Require(bits!=0,"HUD comparison requires queue timestamps");
                 Check(D<PFN_vkCreateQueryPool>("vkCreateQueryPool")(device,&query,nullptr,&hudTiming),"HUD timestamp queries");
             }
         }
@@ -767,10 +816,10 @@ struct FastBackend::Impl {
             VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, native.computeFamily};
         Check(D<PFN_vkCreateCommandPool>("vkCreateCommandPool")(device, &commandPool, nullptr, &pool), "bridge command pool");
         const VkCommandBufferAllocateInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool,
-            VK_COMMAND_BUFFER_LEVEL_PRIMARY, 3};
-        VkCommandBuffer cmds[3]{};
+            VK_COMMAND_BUFFER_LEVEL_PRIMARY, 4};
+        VkCommandBuffer cmds[4]{};
         Check(D<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(device, &commandInfo, cmds), "bridge commands");
-        before = cmds[0]; after = cmds[1]; releaseInput = cmds[2];
+        before = cmds[0]; after[0] = cmds[1]; after[1] = cmds[2]; releaseInput = cmds[3];
         const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         const auto start = D<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer");
         const auto end = D<PFN_vkEndCommandBuffer>("vkEndCommandBuffer");
@@ -779,35 +828,34 @@ struct FastBackend::Impl {
         const auto bindSets = D<PFN_vkCmdBindDescriptorSets>("vkCmdBindDescriptorSets");
         const auto push = D<PFN_vkCmdPushConstants>("vkCmdPushConstants");
         const auto dispatch = D<PFN_vkCmdDispatch>("vkCmdDispatch");
-        const int values[]{native.full.planeStride, native.low.planeStride, native.endpoint.planeStride,
-                           native.output.planeStride, native.estimateWidth, native.estimateHeight};
-        std::copy(std::begin(values), std::end(values), steps);
-        auto run = [&](VkCommandBuffer cmd, VkPipeline pipeline) {
-            bindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-            bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &bound, 0, nullptr);
-            push(cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(steps), steps);
-            dispatch(cmd, (kWidth + 15) / 16, (kHeight + 7) / 8, 1);
-        };
-        (void)barrier;
-        // Input commands are recorded per job (RecordBefore).
-        // Output: write the midpoint, release both textures back to D3D11.
-        Check(start(after, &begin), "record output unpack");
         const VkMemoryBarrier produced{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
         const VkImageMemoryBarrier acquireOutput{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
             0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
             VK_QUEUE_FAMILY_EXTERNAL, native.computeFamily, images[1], kColor};
-        barrier(after, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-            1, &produced, 0, nullptr, 1, &acquireOutput);
-        run(after, unpack);
         const VkImageMemoryBarrier release[]{
             {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, 0,
              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, native.computeFamily, VK_QUEUE_FAMILY_EXTERNAL, images[0], kColor},
             {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, 0,
              VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, native.computeFamily, VK_QUEUE_FAMILY_EXTERNAL, images[1], kColor}};
-        barrier(after, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
-            0, nullptr, 0, nullptr, 2, release);
-        Check(end(after), "finish output unpack");
+        // Reuse a recorded command buffer for each history slot.
+        for (int slot=0;slot<2;++slot) {
+            const auto cmd=after[slot];
+            Check(start(cmd, &begin), "record synthesis");
+            barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                1, &produced, 0, nullptr, 1, &acquireOutput);
+            bindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synthesis);
+            bindSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &bound, 0, nullptr);
+            const int args[]{kWidth,kHeight,native.estimateWidth,native.estimateHeight,native.full.planeStride,slot};
+            static_assert(sizeof(args)<=sizeof(PackArgs));
+            push(cmd,pipelineLayout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(args),args);
+            dispatch(cmd,(kWidth+15)/16,(kHeight+7)/8,1);
+            barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                0, nullptr, 0, nullptr, 2, release);
+            if(frameTiming)
+                D<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,frameTiming,1);
+            Check(end(cmd), "finish synthesis");
+        }
         // History-only jobs never acquire or write the output texture.
         Check(start(releaseInput, &begin), "record history-only input release");
         barrier(releaseInput, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
@@ -856,7 +904,7 @@ struct FastBackend::Impl {
         const VkTimelineSemaphoreSubmitInfo values{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, nullptr,
             1, &self.waitValue, 1, &self.signalValue};
         const VkCommandBuffer commands[]{self.before, main.pCommandBuffers[0],
-            self.jobKind==JobKind::HistoryOnly?self.releaseInput:self.after};
+            self.jobKind==JobKind::HistoryOnly?self.releaseInput:self.after[self.parity]};
         constexpr VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &values, 1, &self.timeline, &stage,
             3, commands, 1, &self.timeline};
@@ -870,7 +918,13 @@ struct FastBackend::Impl {
             std::lock_guard lk(self.lock);
             self.reportedTiming=self.activeTiming;
         }
-        if(result==VK_SUCCESS)self.pendingFence=submitted;
+        if(result==VK_SUCCESS){
+            self.pendingFence=submitted;
+            // A D3D queue wait is safe to enqueue only after Vulkan has
+            // accepted the matching signal. Never publish a history job.
+            if(self.jobKind==JobKind::Generate)
+                self.submittedOutput.store(self.signalValue,std::memory_order_release);
+        }
         return result;
     }
     static int Wait(void* cookie,uintptr_t call,void* device,uint32_t count,const void* rawFences,uint32_t all,uint64_t) {
@@ -932,8 +986,15 @@ struct FastBackend::Impl {
                     if(traceSubmission)activeTiming.expiredBeforeGraph=true;
                 }
                 if(traceSubmission)activeTiming.kind=jobKind;
-                if(jobKind==JobKind::Generate)generatingTicket.store(signalValue,std::memory_order_release);
-                const double gpu = graph->Execute(jobKind,&Impl::Submit,&Impl::Wait,this);
+                graph->Execute(jobKind,&Impl::Submit,&Impl::Wait,this);
+                parity ^= 1;
+                double gpu = -1;
+                if(frameTiming && jobKind==JobKind::Generate) {
+                    uint64_t ticks[2]{};
+                    if(D<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(device,frameTiming,0,2,
+                        sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS)
+                        gpu=double((ticks[1]-ticks[0])&timestampMask)*timestampNs/1e6;
+                }
                 std::lock_guard lk(lock);
                 if (hud && readbackData) {
                     // counts[1] = HUD core pixels for this frame (after retirement).
@@ -972,8 +1033,9 @@ struct FastBackend::Impl {
         }
         if (device && deviceAddress) {
             if (pool) D<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(device, pool, nullptr);
-            for (auto p : {pack, unpack}) if (p) D<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device, p, nullptr);
+            for (auto p : {pack, synthesis}) if (p) D<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device, p, nullptr);
             for (auto p : detector) if (p) D<PFN_vkDestroyPipeline>("vkDestroyPipeline")(device, p, nullptr);
+            if (frameTiming) D<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(device,frameTiming,nullptr);
             if (hudTiming) D<PFN_vkDestroyQueryPool>("vkDestroyQueryPool")(device,hudTiming,nullptr);
             if (readbackMemory) D<PFN_vkFreeMemory>("vkFreeMemory")(device, readbackMemory, nullptr);
             if (readback) D<PFN_vkDestroyBuffer>("vkDestroyBuffer")(device, readback, nullptr);
@@ -1022,6 +1084,7 @@ FastBackend::FastBackend(ID3D11Device* d3d, ID3D11Texture2D* input, ID3D11Textur
     Sharing sharing{s.loader, identity.AdapterLuid};
     s.graph = CreateFastGraph(&Sharing::Match,&Sharing::Extend,&sharing,models,preset,hud,chroma,startupStop,
         trial==HudTrial::StartupDeviceLoss);
+    s.graph->Record(); // Allocate flow and mask before exporting their bindings.
     const auto native = s.graph->Native();
     s.native = native;
     s.hud = native.hud.handle != 0;
@@ -1049,8 +1112,6 @@ FastBackend::FastBackend(ID3D11Device* d3d, ID3D11Texture2D* input, ID3D11Textur
 
     Require(!startupStop.stop_requested(),"Vulkan RIFE initialization cancelled");
     s.Build();
-    Require(!startupStop.stop_requested(),"Vulkan RIFE initialization cancelled");
-    s.graph->Record();
     Require(!startupStop.stop_requested(),"Vulkan RIFE initialization cancelled");
     s.worker = std::thread([&s] { s.Work(); });
     slot.active=true;
@@ -1126,7 +1187,7 @@ bool FastBackend::HasFailed() const noexcept {
 }
 
 bool FastBackend::GeneratesOutputFor(uint64_t ticket) const noexcept {
-    return ticket!=0&&impl_->generatingTicket.load(std::memory_order_acquire)==ticket;
+    return ticket!=0&&impl_->submittedOutput.load(std::memory_order_acquire)==ticket;
 }
 
 void FastBackend::Enqueue(uint64_t waitValue, uint64_t signalValue, int64_t arrivalUs, bool flipY, JobKind kind,
@@ -1251,7 +1312,7 @@ int FastBackend::CompareHud(const std::filesystem::path& models,const std::files
                 }catch(const std::runtime_error& e){
                     received=std::string_view(e.what())=="injected Vulkan failure before submission";
                 }
-                Require(received&&!fenceRead&&fence->GetCompletedValue()==0,
+                Require(received&&!fenceRead&&fence->GetCompletedValue()==0&&!path.GeneratesOutputFor(2),
                     "worker failure was masked by the unsignaled fence");
                 out<<"PASS: playback checks the worker error before the unsignaled GPU fence\n";
             }
@@ -1330,6 +1391,7 @@ int FastBackend::CompareHud(const std::filesystem::path& models,const std::files
                     Require(std::chrono::steady_clock::now()<finishedBy&&!path->HasFailed(),"timing test did not wait for input");
                     Sleep(1);
                 }
+                Require(!path->GeneratesOutputFor(2),"output published before Vulkan submission");
                 const auto inputRelease=TraceClockUs();
                 CheckHr(context4->Signal(fence.Get(),1),"Vulkan recovery input");
                 context->Flush();
@@ -1419,6 +1481,10 @@ int FastBackend::CompareHud(const std::filesystem::path& models,const std::files
                 std::vector<double> times,emptyTimes,activeTimes,seedTimes;
                 uint64_t differences=0,nonzero=0,afterCut=0,outputDifferences=0;
                 for(int frame=0;frame<frames;++frame){
+                    // A flat, asymmetric RGB value must survive both slot orders
+                    // after a history-only seed, independent of flow and blend.
+                    const auto solid=rgba(19,137,241);
+                    const bool flat=historyTest&&frame>=frames-3;
                     for(int y=0;y<kHeight;++y) for(int x=0;x<kWidth;++x){
                         int gray=(((x+13*frame)/40+y/36)&1)?46:62;
                         if(y>=164&&y<218&&x>=164&&x<880)gray=54;
@@ -1427,14 +1493,15 @@ int FastBackend::CompareHud(const std::filesystem::path& models,const std::files
                             pixel=(x<480)?rgba(220,220,220):rgba(254,0,0);
                         if(frame>=75&&frame<81&&x>=560+(frame-75)*30&&x<580+(frame-75)*30&&y>=175&&y<240)
                             pixel=rgba(24,200,210);
-                        pixels[size_t(flip?kHeight-1-y:y)*kWidth+x]=pixel;
+                        pixels[size_t(flip?kHeight-1-y:y)*kWidth+x]=flat?solid:pixel;
                     }
                     context->UpdateSubresource(input.Get(),0,nullptr,pixels.data(),kWidth*4,0);
                     const uint64_t value=2ull*frame+1;
                     CheckHr(context4->Signal(fence.Get(),value),"HUD comparison signal");
                     context->Flush();
                     const bool afterSeed=frame==67||frame==76||frame==96;
-                    const bool seed=historyTest&&!afterSeed&&(frame%7==2||frame==0||frame==66||frame==75||frame==95);
+                    const bool seed=historyTest&&!afterSeed&&(flat?frame==frames-3:
+                        (frame%7==2||frame==0||frame==66||frame==75||frame==95));
                     const auto enqueueAt=std::chrono::steady_clock::now();
                     path.Enqueue(value,value+1,10000+int64_t(frame)*16667+(frame>=95?200000:0),flip,
                         seed&&candidate?JobKind::HistoryOnly:JobKind::Generate);
@@ -1450,20 +1517,27 @@ int FastBackend::CompareHud(const std::filesystem::path& models,const std::files
                     auto* expected=reference.data()+size_t(frame)*kHudPlane;
                     if(round==0)std::copy_n(actual,kHudPlane,expected);
                     else for(int i=0;i<kHudPlane;++i)differences+=actual[i]!=expected[i];
-                    if(compareOutput&&afterSeed){
+                    const bool checkSolid=flat&&!seed;
+                    if(compareOutput&&(afterSeed||checkSolid)){
                         const int image=frame==67?0:frame==76?1:2;
                         CheckHr(context4->Wait(fence.Get(),value+1),"RIFE comparison acquire");
                         context->CopyResource(staging.Get(),output.Get());
                         D3D11_MAPPED_SUBRESOURCE mapped{};
                         CheckHr(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped),"read RIFE comparison output");
+                        bool solidMatches=true;
                         for(int y=0;y<kHeight;++y){
                             const auto* read=reinterpret_cast<const uint32_t*>(
                                 static_cast<const unsigned char*>(mapped.pData)+size_t(y)*mapped.RowPitch);
+                            if(checkSolid){
+                                solidMatches=solidMatches&&std::all_of(read,read+kWidth,[solid](uint32_t v){return v==solid;});
+                                continue;
+                            }
                             auto* wanted=expectedOutput.data()+(size_t(image)*kHeight+y)*kWidth;
                             if(round==0)std::copy_n(read,kWidth,wanted);
                             else for(int x=0;x<kWidth;++x)outputDifferences+=read[x]!=wanted[x];
                         }
                         context->Unmap(staging.Get(),0);
+                        Require(solidMatches,"packed RIFE history changed a solid color or retained a stale frame");
                     }
                     if(state.readbackData[1])++nonzero;
                     if(frame==95)for(int i=0;i<kHudPlane;++i)afterCut+=actual[i]!=0;

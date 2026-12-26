@@ -6,15 +6,18 @@ Frame interpolation inserts a generated frame between two captured frames. It sm
 
 | Method | Capture input | GPU and components |
 | --- | --- | --- |
-| NVIDIA VFG | FHD, QHD or 4K UHD SDR, 24–60 fps | NVIDIA Ada or Blackwell supported by the official Windows x64 runtime |
-| RIFE Vulkan | FHD SDR, 24–60 fps · low-latency output | Vulkan-capable playback GPU · Fast model included |
+| NVIDIA VFG | FHD, QHD or 4K UHD SDR/HDR10, 24–60 fps | NVIDIA Ada or Blackwell supported by the official Windows x64 runtime |
+| RIFE Vulkan | FHD SDR/HDR10, 24–60 fps · low-latency output | Vulkan-capable playback GPU · Fast model included |
 
 - Enable interpolation under **Settings → Frame interpolation** and select RIFE Vulkan or NVIDIA VFG. In new profiles interpolation is off and RIFE Vulkan is selected by default. Existing VFG preferences are preserved. The method does not change automatically.
 - RIFE Vulkan does not require a separate download. HUD protection uses luma and color edges by default; you can use luma edges only or turn protection off.
 - Original frames keep playing while RIFE starts. If initialization fails or the input is unsupported, playback stays on original frames. After the GPU recovers from an error, toggle interpolation off and on with F7 to retry.
 - If RIFE takes too long to release the GPU during shutdown, LLCV offers **Keep waiting** or **Force close** after finishing recording and saving settings. The prompt closes on its own once cleanup finishes.
-- RIFE Vulkan accepts NV12, YUY2, UYVY/HDYC, RGB24, XRGB (RGB32), and MJPEG. Starting in low-latency mode sets capture to FHD while keeping the selected pixel format. P010 HDR is not interpolated and its capture resolution is left unchanged.
-- With RIFE selected, the Video tab offers Auto, Auto-detect FPS, or a listed rate from 24 to 60 fps. Starting without RIFE uses your usual capture rate.
+- RIFE Vulkan accepts NV12, YUY2, UYVY/HDYC, RGB24, XRGB (RGB32), and MJPEG. Starting in low-latency mode sets capture to FHD while keeping the selected pixel format. This also applies to P010 HDR10.
+- For HDR10, enable Windows HDR and capture P010 (limited-range PQ/BT.2020). If you used FPS detection in SDR, HDR10 captures at up to 60 fps without detection. Switching back to SDR restores your preference.
+- On NVIDIA GPUs, RIFE requests higher GPU clocks when interpolating 59–60 fps video in SDR or HDR10. This can increase power consumption. Turning off interpolation or switching to 30 fps via Auto-detect FPS releases the request.
+- Originals stay 10-bit. Generated frames use 8-bit PQ RGB before conversion back to P010. The conversion uses original 10-bit detail in nearly unchanged areas, but moving gradients may still show banding.
+- With RIFE selected, the Video tab offers Auto or a listed rate from 24 to 60 fps. Auto-detect FPS is also available for uncompressed 60 Hz SDR input. Starting without RIFE uses your usual capture rate.
 - The Video tab previews the effective input without changing display resolution or saved video settings. Switch methods or disable interpolation to see your saved input again. F7 does not reconnect capture.
 - VFG works with standard low-latency output, VSync, and exclusive fullscreen. F7 toggles playback without clearing the checkbox. The last on/off choice survives reopening settings with F2 and restarting the app.
 - **Standard 2× interpolation:** Auto-detect FPS is not required. Select 30 or 60 fps under Video → Frame rate to interpolate to 60 or 120 fps respectively. **Auto (recommended)** only selects the capture rate; standard interpolation still works if that rate is supported. With VSync, the display must support the interpolated rate and provide a display-ready signal. Compatibility output (Blt) plays originals.

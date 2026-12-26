@@ -17,12 +17,25 @@
   independent of VFG download and hardware readiness.
 - Test the real settings window, F7 persistence, and original-frame fallback
   for unsupported formats, missing models, and unsupported Vulkan devices.
-  RIFE is restricted to FHD SDR in low-latency presentation. Verify the
-  selected SDR formats and confirm that P010 leaves capture unchanged.
+  RIFE is restricted to FHD SDR/HDR10 in low-latency presentation. Verify the
+  selected SDR formats and check P010 with both chroma locations using ReleaseInterpolationPolicyTests --hdr-gpu rife-vulkan top (or left).
+  Repeat with `--hdr-gpu rife-vulkan left 1920 60` and `top 1920 60` without
+  a trace file. Check the ramp, moving bar and patch codes. On a supported
+  NVIDIA adapter verify one clock boost request for 59–60 fps RIFE in SDR
+  and HDR10 and a matching release on F7-off, backend failure and teardown.
+  With 60 Hz SDR capture, check auto-detected 60 → still → 30 → 60: release
+  at still, stay off at 30, resume at 60. Reseeding a dropped 60 fps frame
+  must not toggle boost. Check that manual 30 fps and VFG never request it,
+  and that missing or unsupported NVAPI does not prevent Vulkan playback.
   Check that the RIFE rate picker lists only Auto and supported 24–60 fps
   options and leaves the ordinary capture rate untouched.
 
 ## Vulkan submission trace
+
+- Run the worker-failure diagnostic. An input waiting on D3D, a rejected
+  submission or a history-only job must never authorize an early GPU wait
+  for a midpoint. For HDR60 check original Present intervals as well as the
+  percentage of midpoints submitted within the deadline.
 
 - Use a new CSV path with `--rife-vulkan-trace` in the isolated
   `--rife-vulkan-fast` diagnostic run. A prior CSV with different columns

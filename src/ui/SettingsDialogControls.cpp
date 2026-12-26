@@ -34,6 +34,8 @@ void PopulateCaptureRatePicker(HWND picker, bool english, RateProfile profile, i
         SendMessageW(picker, CB_SETITEMDATA, row, value);
         if (value == choices.selected) selected = row;
     };
+    if (profile == RateProfile::Ordinary && desired==settings::kVsrAutoCaptureRate)
+        add(CappedAutomaticCaptureRateLabel(english), desired);
     if (profile == RateProfile::Ordinary)
         add(english ? L"Auto (recommended)" : L"자동 (권장)", 0);
     else if (!vsr || !choices.listed.empty())

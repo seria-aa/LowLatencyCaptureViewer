@@ -5,7 +5,7 @@
 HDMI 캡처보드로 들어오는 영상과 소리를 재생하는 Windows용 저지연 뷰어입니다.
 OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리만 들을 수 있습니다.
 
-**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.5.7.md) · [English](README.en.md)
+**[다운로드](https://github.com/seria-aa/LowLatencyCaptureViewer/releases/latest)** · [사용 가이드](docs/USAGE.ko.md) · [변경 내역](docs/release-notes-v2.6.0.md) · [English](README.en.md)
 
 <br>
 
@@ -17,11 +17,11 @@ OBS 없이 콘솔 게임 화면을 보거나, 오디오 전용 모드로 소리�
 
 <br>
 
-## 2.5.7 업데이트
+## 2.6.0 업데이트
 
-재생 중 캡처보드에서 영상이 들어오지 않으면 2초 뒤 창 모드에서 안내가 표시됩니다. 5초 이상 끊기면 같은 장치로 한 번만 다시 연결을 시도합니다. 녹화 중이거나 정지 화면이 계속 들어올 때는 재연결하지 않습니다.
+HDR10(P010) 영상에서도 [프레임 보간](docs/FRAME_INTERPOLATION.ko.md)을 사용할 수 있습니다. RIFE Vulkan은 저지연 모드에서 FHD를, NVIDIA VFG는 FHD·QHD·4K UHD를 지원합니다. RIFE의 그래픽 메모리 사용량도 줄였습니다.
 
-[2.5.7 변경 내역](docs/release-notes-v2.5.7.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
+[2.6.0 변경 내역](docs/release-notes-v2.6.0.md) · [이전 릴리스 보기](https://github.com/seria-aa/LowLatencyCaptureViewer/releases)
 
 <br>
 

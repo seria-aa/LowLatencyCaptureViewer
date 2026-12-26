@@ -1,4 +1,8 @@
-LLCV v2.5.7 x64 (continued from the v0.14.2 rework)
+LLCV v2.6.0 x64 (continued from the v0.14.2 rework)
+
+v2.6.0 HDR10 frame interpolation
+- P010 playback with RIFE Vulkan Fast or NVIDIA VFG; reduced memory use for RIFE.
+- See tests/RELEASE_V2_6_0_AUDIT.md for verification.
 
 v2.5.7 video input recovery
 - Show a waiting notice after two seconds without valid video and try to reopen the same devices once after five seconds, outside recording.

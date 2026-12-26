@@ -18,9 +18,9 @@ constexpr Provider ChooseProvider(settings::InterpolationMethod method, bool vfg
 }
 
 constexpr bool UseRifeCaptureOverride(Provider provider, bool optedIn, bool audioOnly,
-                                      settings::VideoPixelFormat format) noexcept {
+                                      settings::VideoPixelFormat) noexcept {
     // F7 skips generation but does not reconnect the capture device.
-    return optedIn && !audioOnly && provider==Provider::RifeVulkan && format!=settings::VideoPixelFormat::P010;
+    return optedIn && !audioOnly && provider==Provider::RifeVulkan;
 }
 
 inline constexpr int kRifeMinCaptureRate = 24;

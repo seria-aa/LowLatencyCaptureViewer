@@ -1359,11 +1359,14 @@ void CheckReleaseVfgControls() {
               "supported playback keeps the component download after switching GPUs");
 #ifdef LLCV_RIFE_VULKAN_BUNDLED
         c.interpolationMethod=llcv::settings::InterpolationMethod::RifeVulkan;
+        SendMessageW(c.presentationCombo,CB_SETCURSEL,0,0);
         RefreshPreview(state);
         Check(!(GetWindowLongPtrW(c.vfgDownloadButton,GWL_STYLE)&WS_VISIBLE),"explicit RIFE never shows VFG download");
+        GetWindowTextW(c.rifeAutoUiHints[0],text,ARRAYSIZE(text));
+        Check(wcsstr(text, L"NVIDIA") && wcsstr(text,english?L"power use":L"전력 소모"),
+              "RIFE explains power usage at 60 fps");
         c.activeTab=SettingsTab::VideoWindow;
         c.interpolationEnabled=true;
-        SendMessageW(c.presentationCombo,CB_SETCURSEL,0,0);
         const LRESULT savedResolution=SendMessageW(c.videoCombo,CB_FINDSTRINGEXACT,static_cast<WPARAM>(-1),
             reinterpret_cast<LPARAM>(L"2560 x 1440"));
         Check(savedResolution!=CB_ERR,"QHD saved-input fixture exists");

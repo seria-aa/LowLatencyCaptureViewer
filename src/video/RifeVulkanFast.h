@@ -48,7 +48,8 @@ public:
     // False while a job is queued or running. Rethrows a worker failure.
     bool Free();
     bool HasFailed() const noexcept;
-    // A retired history-only ticket does not invalidate the original fallback.
+    // Published only after successful queue submission. The shared fence
+    // still has to complete before the output can be read.
     bool GeneratesOutputFor(uint64_t ticket) const noexcept;
     // arrivalUs is the capture arrival time; the HUD detector uses its steps.
     void Enqueue(uint64_t waitValue, uint64_t signalValue, int64_t arrivalUs = 0, bool flipY = false,
