@@ -254,6 +254,12 @@ static void TestPolicy() {
             ConnectedContentRate(VideoPixelFormat::Mjpeg,60)<0 &&
             ConnectedContentRate(VideoPixelFormat::Nv12,120)==120,
             "explicit RIFE auto requests 60 Hz and only pairs supported uncompressed SDR inputs");
+        const auto savedFormat=g_settings.pixelFormat;
+        g_settings.pixelFormat=VideoPixelFormat::P010;
+        Require(RequestedVideoFrameRate()==60 && !RequestsExactCaptureRate() &&
+            !AutoFpsCaptureRequested() && ConnectedContentRate(VideoPixelFormat::P010,60)==0,
+            "HDR RIFE negotiates up to 60 without probing for SDR content");
+        g_settings.pixelFormat=savedFormat;
         const auto savedHdmiRate=g_autoFpsCaptureRateOverride.exchange(120);
         Require(!AutoFpsCaptureRequested() && RequestedVideoFrameRate()==60,
                 "VSR keeps RIFE on 60 Hz despite a pending HDMI probe");

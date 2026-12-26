@@ -1,6 +1,7 @@
 #include "video/RifeHalfTest.h"
 #include "video/VfgInputCache.h"
 #include "video/VfgRgbCopy.h"
+#include "video/HdrInterpolation.h"
 #ifdef LLCV_INTERPOLATION_RELEASE
 #include "video/VfgRuntimeInstall.h"
 #endif
@@ -18,6 +19,8 @@
 #endif
 #ifdef LLCV_RIFE_VULKAN
 #include "video/RifeVulkanFast.h"
+#include "video/RifeClockBoost.h"
+#include "video/InterpolationTimingPolicy.h"
 #include <numeric>
 #endif
 #include <algorithm>
@@ -39,6 +42,25 @@ template<class T>using Ptr=Microsoft::WRL::ComPtr<T>;
 int64_t Now(){return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 void Check(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 void Hr(HRESULT result,const char* message){if(FAILED(result)){char text[200];sprintf_s(text,"%s: 0x%08X",message,unsigned(result));throw std::runtime_error(text);}}
+// The midpoint is not ready until the D3D repack has finished. Keep this
+// wait separate from CUDA/Vulkan tickets, and bounded by the original slot.
+bool WaitHdr(llcv::video::HdrInterpolation& hdr,int64_t deadline) {
+    while(requested.load(std::memory_order_relaxed)&&Now()<deadline){
+        const auto hr=hdr.Ready();
+        Hr(hr,"HDR10 completion");
+        if(hr==S_OK)return true;
+        YieldProcessor();
+    }
+    return false;
+}
+bool FinishHdr(llcv::video::HdrInterpolation& hdr,ID3D11DeviceContext4* ctx,
+    ID3D11VideoDevice* vd,ID3D11Texture2D* source,UINT slot,
+    ID3D11VideoProcessorEnumerator* owner,int64_t deadline,
+    ID3D11VideoProcessorInputView*& midpoint) {
+    if(!requested.load()||Now()>=deadline)return false;
+    Hr(hdr.Pack(ctx,vd,source,slot,owner,midpoint),"HDR10 midpoint");
+    return WaitHdr(hdr,deadline);
+}
 void Cu(cudaError_t result,const char* message){if(result!=cudaSuccess)throw std::runtime_error(std::string(message)+": "+cudaGetErrorString(result));}
 template<class T>T Bind(HMODULE module,const char* name){auto fn=reinterpret_cast<T>(GetProcAddress(module,name));Check(fn!=nullptr,name);return fn;}
 std::filesystem::path RuntimeFolder(){
@@ -152,6 +174,7 @@ struct Half::Impl {
     Ptr<ID3D11Device5> device;Ptr<ID3D11DeviceContext4> context;Ptr<ID3D11VideoDevice> vd;Ptr<ID3D11VideoContext> vc;Ptr<ID3D11VideoContext1> vc1;
     Ptr<ID3D11VideoProcessorEnumerator> nativeEnum,ownerEnum;Ptr<ID3D11VideoProcessor> native;
     Ptr<ID3D11VideoProcessorInputView> generatedView;
+    llcv::video::HdrInterpolation hdr;
     std::array<Ptr<ID3D11Texture2D>,3> cachedSources;
     std::array<Ptr<ID3D11VideoProcessorInputView>,3> cachedInputs;
     struct Image {
@@ -426,7 +449,9 @@ struct Half::Impl {
         Check(slot<cachedSources.size(),"RIFE upload surface count changed");
         D3D11_TEXTURE2D_DESC srcDesc{};source->GetDesc(&srcDesc);
         bool copied=false;
-        if(srcDesc.Format==DXGI_FORMAT_R8G8B8A8_UNORM||srcDesc.Format==DXGI_FORMAT_B8G8R8X8_UNORM){
+        if(srcDesc.Format==DXGI_FORMAT_P010){
+            Hr(hdr.Prepare(device.Get(),vc1.Get(),original,nativeEnum.Get(),native.Get(),images[2].texture.Get(),images[parity].texture.Get(),parity),"VFG HDR10 conversion");
+        }else if(srcDesc.Format==DXGI_FORMAT_R8G8B8A8_UNORM||srcDesc.Format==DXGI_FORMAT_B8G8R8X8_UNORM){
             DXGI_COLOR_SPACE_TYPE space{};vc1->VideoProcessorGetStreamColorSpace1(original,0,&space);
             if(IsVfg(scale)&&llcv::video::CanCopyVfgRgbInput(srcDesc,space,W,H)){
                 context->CopyResource(images[parity].texture.Get(),source);
@@ -529,7 +554,12 @@ struct Half::Impl {
                 while(!FenceReady(firstTicket)&&Now()<deadline&&requested.load(std::memory_order_relaxed))YieldProcessor();
             }
         }
-        const bool completed=FenceReady(firstTicket);
+        bool completed=FenceReady(firstTicket);
+        ID3D11VideoProcessorInputView* midpoint=nullptr;
+        if(completed && srcDesc.Format==DXGI_FORMAT_P010){
+            Hr(context->Wait(fence.Get(),firstTicket),"VFG HDR10 acquire");
+            completed=FinishHdr(hdr,context.Get(),vd.Get(),source,current,originalEnum,deadline,midpoint);
+        }
         const auto decision=Now();
         const bool ready=completed&&decision<=deadline;
 #ifdef LLCV_RIFE_TRAJECTORY
@@ -555,6 +585,7 @@ struct Half::Impl {
         if(!ready){++late;++modeLate[ScaleIndex(scale)];status=Status::Late;return nullptr;}
         if(pairAfterJobs&&++completedPairs==pairAfterJobs)pairRequested=true;
         if(pairRequested.exchange(false)&&!IsVfg(scale))SavePair(fps,pairPreviousArrival,arrival,quality);
+        if(midpoint){status=Status::Active;return midpoint;}
         Hr(context->Wait(fence.Get(),firstTicket),"RIFE output acquire");
         if(ownerEnum.Get()!=originalEnum){
             generatedView.Reset();ownerEnum=originalEnum;
@@ -618,7 +649,11 @@ struct Half::VulkanFast {
     std::array<Ptr<ID3D11VideoProcessorInputView>,3> cachedInputs;
     Ptr<ID3D11Texture2D> input,output;Ptr<ID3D11VideoProcessorOutputView> inputTarget;
     Ptr<ID3D11VideoProcessorInputView> generatedView;
+    llcv::video::HdrInterpolation hdr;
     Ptr<ID3D11Fence> fence;HANDLE complete=nullptr,timer=nullptr;
+    RifeClockBoost boost;
+    bool boostSuspended=false;
+    bool allowEarlyPack=true;
     std::unique_ptr<rife_vulkan::FastBackend> backend; // Released before the shared textures.
     // Unlike a std::async future, abandoning this state does not wait for the loader.
     std::future<std::unique_ptr<rife_vulkan::FastBackend>> loading;
@@ -711,13 +746,20 @@ struct Half::VulkanFast {
     }
     ID3D11VideoProcessorInputView* Submit(ID3D11Texture2D* source,ID3D11VideoProcessor* original,ID3D11VideoProcessorEnumerator* originalEnum,int fps,int64_t arrival,int64_t autoSlotUs,CaptureReference* reference){
         ++inputAttempts;
+        D3D11_TEXTURE2D_DESC srcDesc{};source->GetDesc(&srcDesc);
+        const bool supported=SupportsVulkanTexture(srcDesc.Format);
+        const bool at60=supported && video::Near60(fps);
+        // Use the content rate, not the 60 Hz carrier of a 30 fps game.
+        // Release even when the previous job is still busy. An automatic
+        // seed alone is not enough to enable boost after a still frame.
+        if(!at60 || !autoSlotUs || history)boost.Enable(at60 && !boostSuspended,device.Get());
         const auto fenceValue=[&]{return fence->GetCompletedValue();};
         if(ticket&&!FenceReady(CheckPreviousVulkanJob(ticket,[&]{return backend->Free();},fenceValue))){
             history=false;++busy;++busyCount;Record(arrival,0,Now(),0,3);status=Status::Busy;return nullptr;
         }
         Harvest();
-        D3D11_TEXTURE2D_DESC srcDesc{};source->GetDesc(&srcDesc);
-        if(!SupportsVulkanSdrTexture(srcDesc.Format)){
+        const bool hdr60=srcDesc.Format==DXGI_FORMAT_P010 && at60;
+        if(!supported){
             history=false;Record(arrival,0,Now(),0,5);status=Status::Unsupported;return nullptr;
         }
         const auto step=PlanInputHistory(previousArrival,arrival,fps,history);
@@ -751,13 +793,15 @@ struct Half::VulkanFast {
                 vc1->VideoProcessorSetStreamColorSpace1(native.Get(),0,color);
                 vc1->VideoProcessorSetStreamMirror(native.Get(),0,mirror,flipX,flipY);
                 ++rgbConversions;
+            }else if(srcDesc.Format==DXGI_FORMAT_P010){
+                Hr(hdr.Prepare(device.Get(),vc1.Get(),original,nativeEnum.Get(),native.Get(),output.Get(),input.Get(),0),"Vulkan HDR10 conversion");
             }else{
                 D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuv{};
                 vc->VideoProcessorGetStreamColorSpace(original,0,&yuv);
                 vc->VideoProcessorSetStreamColorSpace(native.Get(),0,&yuv);
             }
             D3D11_VIDEO_PROCESSOR_STREAM s{};s.Enable=TRUE;s.pInputSurface=cachedInputs[slot].Get();
-            Hr(vc->VideoProcessorBlt(native.Get(),inputTarget.Get(),0,1,&s),"Vulkan SDR to RGB conversion");
+            Hr(vc->VideoProcessorBlt(native.Get(),inputTarget.Get(),0,1,&s),"Vulkan input conversion");
         }
         // Every accepted input advances the GPU-resident history, including
         // the first frame after a gap; only a valid pair is shown.
@@ -778,24 +822,50 @@ struct Half::VulkanFast {
             Record(arrival,submitted,decided,deadline,1,ticket);status=Status::Late;
         };
         if(kind==rife_vulkan::JobKind::HistoryOnly){miss(admitted);return nullptr;}
+        ID3D11VideoProcessorInputView* midpoint=nullptr;
         const auto remaining=deadline-Now();
         if(remaining>0&&!FenceReady(SharedFenceProgress(fenceValue(),ticket))){
             ResetEvent(complete);Hr(fence->SetEventOnCompletion(ticket,complete),"Vulkan completion event");
-            const auto sleepMs=remaining>1500?DWORD((remaining-1500)/1000):0;
+            // Reuse the first part of the existing wait. Let D3D start repacking
+            // as soon as Vulkan signals, without a CPU wake-up in between.
+            auto left=remaining;
+            if(hdr60 && allowEarlyPack && remaining>4500){
+                WaitForSingleObject(complete,3);
+                if(backend->GeneratesOutputFor(ticket)&&!backend->HasFailed()&&
+                   requested.load()&&VulkanSelected()&&Now()<deadline&&
+                   !FenceReady(SharedFenceProgress(fenceValue(),ticket))){
+                    Hr(context->Wait(fence.Get(),ticket),"Vulkan HDR10 acquire");
+                    Hr(hdr.Pack(context.Get(),vd.Get(),source,0,originalEnum,midpoint),"HDR10 midpoint");
+                }
+                // The auto-reset event may already have been consumed.
+                left=FenceReady(SharedFenceProgress(fenceValue(),ticket))?0:deadline-Now();
+            }
+            const auto sleepMs=left>1500?DWORD((left-1500)/1000):0;
             if(sleepMs)WaitForSingleObject(complete,sleepMs);
             while(!FenceReady(SharedFenceProgress(fenceValue(),ticket))&&Now()<deadline&&!backend->HasFailed()&&
                 requested.load(std::memory_order_relaxed))YieldProcessor();
         }
         if(backend->HasFailed())backend->Free(); // Rethrows even without a fence signal.
-        const bool completed=FenceReady(SharedFenceProgress(fenceValue(),ticket));
+        bool completed=FenceReady(SharedFenceProgress(fenceValue(),ticket))&&backend->GeneratesOutputFor(ticket);
+        // On a slower GPU, don't put successive late waits ahead of the
+        // original. Resume overlap after Vulkan meets the deadline again.
+        if(hdr60)allowEarlyPack=completed;
+        if(completed && midpoint){
+            completed=WaitHdr(hdr,deadline);
+        }else if(completed && srcDesc.Format==DXGI_FORMAT_P010){
+            Hr(context->Wait(fence.Get(),ticket),"Vulkan HDR10 acquire");
+            completed=FinishHdr(hdr,context.Get(),vd.Get(),source,0,originalEnum,deadline,midpoint);
+        }
         const auto decision=Now();
-        const bool ready=completed&&backend->GeneratesOutputFor(ticket)&&decision<=deadline;
+        const bool ready=completed&&decision<=deadline;
         if(!requested.load(std::memory_order_acquire)||!VulkanSelected()){
             history=false;++cancelled;++modeCancelled[ScaleIndex(scale)];Record(arrival,submitted,decision,deadline,2,ticket);
             status=requested.load()?Status::Pending:Status::Off;return nullptr;
         }
+        if(backend->HasFailed())backend->Free();
         if(!ready){miss(decision);return nullptr;}
         ++onTime;Record(arrival,submitted,decision,deadline,0,ticket);
+        if(midpoint){status=Status::Active;return midpoint;}
         Hr(context->Wait(fence.Get(),ticket),"Vulkan output acquire");
         if(ownerEnum.Get()!=originalEnum){generatedView.Reset();ownerEnum=originalEnum;Hr(vd->CreateVideoProcessorInputView(output.Get(),ownerEnum.Get(),&desc,&generatedView),"Vulkan generated input view");}
         status=Status::Active;return generatedView.Get();
@@ -983,6 +1053,14 @@ void Half::RecordVfgPacingPresent(int64_t arrival,bool interpolated,int64_t begi
 }
 #endif
 Half::Half()=default;Half::~Half()=default;
+#ifdef LLCV_RIFE_VULKAN
+void Half::SuspendClockBoost(bool suspended) noexcept {
+    if(!vulkanFast_)return;
+    vulkanFast_->boostSuspended=suspended;
+    if(suspended)vulkanFast_->boost.Enable(false);
+    // Resume only from Submit, once the current content rate is known.
+}
+#endif
 void Half::Reset(){
 #ifdef LLCV_FLYHIGH_TEST
     flyHigh_.reset();
@@ -994,7 +1072,10 @@ void Half::Reset(){
     impl_.reset();failed_=false;status=Status::Off;}
 void Half::Invalidate(){
 #ifdef LLCV_RIFE_VULKAN
-    if(vulkanFast_)vulkanFast_->history=false;
+    if(vulkanFast_){
+        vulkanFast_->history=false;
+        vulkanFast_->boost.Enable(false);
+    }
     vulkanFailedIntent_.reset();
 #endif
     if(impl_){impl_->history=false;
@@ -1043,7 +1124,7 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
             return vulkanFast_->Submit(source,processor,owner,fps,arrival,vfgAutoSlotUs,reference);
         }catch(const std::exception& e){
 #ifdef LLCV_RIFE_OPTIONAL
-            fallbackDetail.store(L"Vulkan runtime error");
+            fallbackDetail.store(strstr(e.what(),"HDR10")?L"HDR10 conversion failed":L"Vulkan runtime error");
 #endif
             fprintf(stderr,"[rife-vulkan] original fallback: %s\n",e.what());
             vulkanFast_.reset();vulkanFailedIntent_=intent;status=Status::Failed;return nullptr;
@@ -1130,7 +1211,8 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
     }catch(const std::exception& e){
 #ifdef LLCV_RIFE_OPTIONAL
         if(!*fallbackDetail.load()){
-            if(strstr(e.what(),"mismatch")||strstr(e.what(),"needs NVIDIA"))fallbackDetail.store(L"GPU mismatch");
+            if(strstr(e.what(),"HDR10"))fallbackDetail.store(L"HDR10 conversion failed");
+            else if(strstr(e.what(),"mismatch")||strstr(e.what(),"needs NVIDIA"))fallbackDetail.store(L"GPU mismatch");
             else if(strstr(e.what(),"not built for"))fallbackDetail.store(L"GPU / engine mismatch");
             else fallbackDetail.store(L"runtime error");
         }
@@ -1145,9 +1227,12 @@ ID3D11VideoProcessorInputView* Half::Submit(ID3D11Device* d,ID3D11DeviceContext*
         return nullptr;}
 }
 #ifdef LLCV_RIFE_OPTIONAL
-void Half::DiscardAutoPair(){
+void Half::DiscardAutoPair([[maybe_unused]] int nextFps){
 #ifdef LLCV_RIFE_VULKAN
-    if(vulkanFast_)vulkanFast_->history=false;
+    if(vulkanFast_){
+        vulkanFast_->history=false;
+        if(!video::Near60(nextFps))vulkanFast_->boost.Enable(false);
+    }
 #endif
     if(impl_){impl_->history=false;impl_->vfgSecondTicket=0;}
 }

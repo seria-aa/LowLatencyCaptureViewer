@@ -4,7 +4,7 @@
 
 [README](../README.en.md) · [한국어](INDEX.ko.md)
 
-The current user guides cover **LLCV 2.5.7**. Historical development records are listed separately below.
+The current user guides cover **LLCV 2.6.0**. Historical development records are listed separately below.
 Features, defaults, and test results in historical records apply to the version and environment tested.
 User guides and their images are included in binary packages. Development and validation records are linked on GitHub and require an internet connection.
 
@@ -28,6 +28,7 @@ Each guide links to its Korean and English versions.
 
 ## Release notes
 
+- [v2.6.0](release-notes-v2.6.0.md)
 - [v2.5.7](release-notes-v2.5.7.md)
 - [v2.5.6](release-notes-v2.5.6.md)
 - [v2.5.5](release-notes-v2.5.5.md)
@@ -101,6 +102,7 @@ Each guide links to its Korean and English versions.
 
 These records preserve implementation history and measurement conditions, not current usage instructions or compatibility guarantees for every device. Some are available in one language only.
 
+- [v2.6.0 release audit](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/tests/RELEASE_V2_6_0_AUDIT.md)
 - [v2.5.7 release audit](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/tests/RELEASE_V2_5_7_AUDIT.md)
 - [v2.5.6 release audit](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/tests/RELEASE_V2_5_6_AUDIT.md)
 - [v2.5.5 release audit](https://github.com/seria-aa/LowLatencyCaptureViewer/blob/main/tests/RELEASE_V2_5_5_AUDIT.md)

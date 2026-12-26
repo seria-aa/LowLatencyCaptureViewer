@@ -18,7 +18,7 @@ struct NativeGraph {
     void *instance, *physical, *device;
     uint32_t computeFamily;
     int estimateWidth, estimateHeight;
-    NativeBuffer full, low, endpoint, output;
+    NativeBuffer full, low, endpoint, flow, mask;
     NativeBuffer hud; // Detector state (fp32); handle 0 when HUD protection is off.
 };
 // HUD detector state layout in floats, at 960x540 (n = kHudPlane).
@@ -40,7 +40,7 @@ public:
     virtual std::vector<uint32_t> Compile(const char* source) const = 0;
     virtual void Record() = 0;
     // The bridge tracks submission and places a bound on the worker's fence wait.
-    virtual double Execute(JobKind, WrappedSubmit, WrappedWait, void* cookie) = 0;
+    virtual void Execute(JobKind, WrappedSubmit, WrappedWait, void* cookie) = 0;
 };
 
 // One playback owner at a time. Each graph owns its logical Vulkan device;

@@ -231,11 +231,11 @@ constexpr int kSampleRate = 48000;
 constexpr int kChannels = 2;
 constexpr int kBitsPerSample = 16;
 #if defined(LLCV_AUDIO_INPUT_RECOVERY_DIAGNOSTIC)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.7-audio-recovery-diagnostic";
+constexpr wchar_t kAppVersionLabel[] = L"v2.6.0-audio-recovery-diagnostic";
 #elif defined(LLCV_VSR_EXPERIMENT)
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.7-vsr-test";
+constexpr wchar_t kAppVersionLabel[] = L"v2.6.0-vsr-test";
 #else
-constexpr wchar_t kAppVersionLabel[] = L"v2.5.7";
+constexpr wchar_t kAppVersionLabel[] = L"v2.6.0";
 #endif
 
 constexpr int kRecommendedCaptureBufferMs = 20;
@@ -5496,7 +5496,7 @@ struct DirectD3D11Renderer {
                 videoContext1->VideoProcessorGetStreamMirror(processor,0,&mirror,&flipX,&flipY);
                 if(mirror)videoContext1->VideoProcessorSetStreamMirror(processor,0,FALSE,FALSE,FALSE);
                 videoContext1->VideoProcessorSetStreamColorSpace1(processor,0,DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            }else if(generatedInput){
+            }else if(generatedInput && !hdrOutput){
                 // NV12 SDR does not initialize the optional videoContext1.
                 // Its RGB midpoint uses the same legacy full-range contract as
                 // this processor's SDR output; restore source YUV state below.
@@ -5516,7 +5516,7 @@ struct DirectD3D11Renderer {
                 videoContext1->VideoProcessorSetStreamColorSpace1(processor,0,savedRgb);
                 if(vulkanRgb&&mirror)videoContext1->VideoProcessorSetStreamMirror(processor,0,mirror,flipX,flipY);
             }
-            else if(generatedInput)videoContext->VideoProcessorSetStreamColorSpace(processor,0,&savedColor);
+            else if(generatedInput && !hdrOutput)videoContext->VideoProcessorSetStreamColorSpace(processor,0,&savedColor);
 #endif
         }
 #ifdef LLCV_VSR_EXPERIMENT
@@ -5678,7 +5678,7 @@ struct DirectD3D11Renderer {
                 case Slot::Prime:
                 case Slot::Seed:
                     // Cache just this endpoint. Never bridge an unknown or long run.
-                    rifeHalf.DiscardAutoPair();
+                    rifeHalf.DiscardAutoPair(interpolationPresenter.plan.SourceFps());
                     [[fallthrough]];
                 case Slot::Start: {
                     const int inputFps=interpolationPresenter.plan.InputFps();
@@ -5707,9 +5707,9 @@ struct DirectD3D11Renderer {
 #endif
                 rifeHalf.Invalidate();status=Status::Off;
             }
-            else if(hdrOutput||
+            else if((hdrOutput && inputFormat!=DXGI_FORMAT_P010)||
 #ifdef LLCV_RIFE_VULKAN
-                (VulkanSelected()&&!SupportsVulkanSdrTexture(inputFormat))||
+                (VulkanSelected()&&!SupportsVulkanTexture(inputFormat))||
 #endif
 #ifdef LLCV_RIFE_OPTIONAL
                 (inputFormat!=DXGI_FORMAT_NV12&&inputFormat!=DXGI_FORMAT_YUY2&&inputFormat!=DXGI_FORMAT_B8G8R8X8_UNORM&&inputFormat!=DXGI_FORMAT_R8G8B8A8_UNORM&&inputFormat!=DXGI_FORMAT_P010)||
@@ -7253,6 +7253,14 @@ static bool CaptureRenderOnce(CapturePlaybackSession& playback,
                 frameReady = true;
                 observedReadyInput = true;
             }
+#if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_VULKAN)
+            // F7-off and loss of input must release boost even if no frame
+            // reaches presentUploaded. Only the render thread touches NVAPI.
+            renderer.rifeHalf.SuspendClockBoost(!llcv::rife_test::requested.load() ||
+                g_presentationMinimized.load() || renderer.occluded ||
+                (!frameReady && resources.events.LastWaitReason() ==
+                    llcv::capture::CaptureGraphEvents::WaitReason::Timeout));
+#endif
             if (resources.events.LastWaitReason() ==
                 llcv::capture::CaptureGraphEvents::WaitReason::PresentationReady)
                 admission.Signaled();
@@ -8584,9 +8592,14 @@ static int ApplyCaptureFrameRateSelection(const SettingsDialogState& state, AppS
         item=*state.frameRateBeforeVsrLimit;
         if(item==OrdinaryCaptureRateChoice(settings))return vsrSessionRate;
     }
+    if (item==llcv::settings::kVsrAutoCaptureRate) item=kDetectGameFpsChoice;
     int detectionRate = 0;
 #if defined(LLCV_RIFE_TEST) && defined(LLCV_RIFE_OPTIONAL)
-    if (item == kDetectGameFpsChoice) detectionRate = AutoFpsCaptureRate(state);
+    if (item == kDetectGameFpsChoice) {
+        detectionRate = AutoFpsCaptureRate(state);
+        if (!detectionRate && !settings.detectGameFrameRate && settings.pixelFormat==VideoPixelFormat::P010)
+            detectionRate=llcv::settings::kVsrMaxCaptureRate;
+    }
 #endif
     llcv::settings_ui::ApplyOrdinaryChoice(settings, static_cast<int>(item), detectionRate);
     return vsrSessionRate;
@@ -8611,7 +8624,8 @@ static bool SettingsVideoSelectionAvailable(const SettingsDialogState* state) {
     if(fps==kDetectGameFpsChoice)return CanSelectGameFpsDetection(*state);
 #endif
     const bool vsrLimited=SettingsVsrLimitsCaptureRate(*state);
-    const bool cappedAuto=vsrLimited && fps==llcv::settings::kVsrAutoCaptureRate;
+    const bool cappedAuto=(vsrLimited || format==VideoPixelFormat::P010) &&
+        fps==llcv::settings::kVsrAutoCaptureRate;
     const bool directRequest = llcv::settings::ForcedCaptureRate(fps)!=0;
     if (!directRequest && vsrLimited && !cappedAuto && !VsrCaptureRateSupported(fps))
         return false;
@@ -9031,6 +9045,10 @@ static void UpdateVideoCapabilityStatus(SettingsDialogState* state) {
     const bool suggestMjpeg = supported && !audioOnly && !rifeInput &&
         !SettingsVsrLimitsCaptureRate(*state) && selectedFormat == VideoPixelFormat::Auto &&
         SelectedCaptureFrameRate(state) == 0 && llcv::video::FasterMjpegRate(state->pixelFormats);
+    if (supported && !audioOnly && !rifeInput && selectedFormat==VideoPixelFormat::P010 &&
+        !SettingsVsrLimitsCaptureRate(*state) && SelectedCaptureFrameRate(state)==llcv::settings::kVsrAutoCaptureRate)
+        llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, IsEnglishUi()
+            ? L"HDR10: up to 60 fps without FPS detection" : L"HDR10: FPS 자동 인식 없이 최대 60fps로 캡처");
     if (incompatibleOutput) {
         llcv::settings_ui::SetSettingsText(state->unlistedFpsStatus, IsEnglishUi()
             ? L"No P010 HDR10 in Compatibility"
@@ -9120,7 +9138,8 @@ static void PopulateRifeCaptureFrameRates(SettingsDialogState* state) {
     // Temporary FHD capture does not save the hidden ordinary/VSR picker.
     // Inherit the same original rate that RequestedVideoFrameRate will use.
     const int rate = llcv::interpolation::RifeCaptureChoice(g_settings,state->rifeCaptureFrameRate);
-    llcv::settings_ui::PopulateRifeCaptureRatePicker(state->rifeCaptureFps, state->english, rate, rates,
+    llcv::settings_ui::PopulateRifeCaptureRatePicker(state->rifeCaptureFps, state->english,
+        format==VideoPixelFormat::P010 && rate==kDetectGameFpsChoice ? 0 : rate, rates,
         llcv::video::DetectableFormat(format));
 }
 #endif
@@ -9141,6 +9160,10 @@ static void PopulateFrameRateCombo(SettingsDialogState* state) {
         }
     }
     const bool vsrLimited = SettingsVsrLimitsCaptureRate(*state);
+    // In the ordinary picker capped Auto is only the temporary HDR
+    // representation of the SDR detection choice, never an INI value.
+    if (!state->frameRateBeforeVsrLimit && desiredFrameRate==llcv::settings::kVsrAutoCaptureRate)
+        desiredFrameRate=kDetectGameFpsChoice;
     if (vsrLimited) {
         if (!state->frameRateBeforeVsrLimit) state->frameRateBeforeVsrLimit=desiredFrameRate;
         desiredFrameRate=state->vsrFrameRateDraft.value_or(g_settings.vsrCaptureFrameRate);
@@ -9154,6 +9177,9 @@ static void PopulateFrameRateCombo(SettingsDialogState* state) {
         desiredFrameRate=*state->frameRateBeforeVsrLimit;
         state->frameRateBeforeVsrLimit.reset();
     }
+    if (!vsrLimited && SelectedPixelFormat(state)==VideoPixelFormat::P010 &&
+        desiredFrameRate==kDetectGameFpsChoice)
+        desiredFrameRate=llcv::settings::kVsrAutoCaptureRate;
     SendMessageW(state->frameRateCombo, CB_RESETCONTENT, 0, 0);
     if (state->pixelFormats.empty()) {
         const LRESULT noModeIndex = SendMessageW(

@@ -120,7 +120,7 @@ static_assert(llcv::interpolation::ChooseProvider(Method::RifeVulkan,false,true)
 static_assert(llcv::interpolation::ChooseProvider(Method::RifeVulkan,true,false)==Provider::Unavailable);
 using Pixel = llcv::settings::VideoPixelFormat;
 static_assert(llcv::interpolation::UseRifeCaptureOverride(Provider::RifeVulkan,true,false,Pixel::Rgb24));
-static_assert(!llcv::interpolation::UseRifeCaptureOverride(Provider::RifeVulkan,true,false,Pixel::P010));
+static_assert(llcv::interpolation::UseRifeCaptureOverride(Provider::RifeVulkan,true,false,Pixel::P010));
 static_assert(!llcv::interpolation::UseRifeCaptureOverride(Provider::RifeVulkan,false,false,Pixel::Nv12));
 static_assert(!llcv::interpolation::UseRifeCaptureOverride(Provider::RifeVulkan,true,true,Pixel::Nv12));
 static_assert(!llcv::interpolation::UseRifeCaptureOverride(Provider::NvidiaVfg,true,false,Pixel::Nv12));
@@ -137,9 +137,9 @@ static_assert(llcv::interpolation::RifeCaptureRatePreferenceValid(llcv::interpol
               llcv::interpolation::RifeCaptureRate(llcv::interpolation::kRifeAutoContentRate, 120, false)==60 &&
               llcv::interpolation::RifeCaptureRate(30, 120, false)==30);
 #ifdef LLCV_RIFE_VULKAN
-static_assert(SupportsVulkanSdrTexture(DXGI_FORMAT_NV12) && SupportsVulkanSdrTexture(DXGI_FORMAT_YUY2) &&
-    SupportsVulkanSdrTexture(DXGI_FORMAT_B8G8R8X8_UNORM) && SupportsVulkanSdrTexture(DXGI_FORMAT_R8G8B8A8_UNORM) &&
-    !SupportsVulkanSdrTexture(DXGI_FORMAT_P010));
+static_assert(SupportsVulkanTexture(DXGI_FORMAT_NV12) && SupportsVulkanTexture(DXGI_FORMAT_YUY2) &&
+    SupportsVulkanTexture(DXGI_FORMAT_B8G8R8X8_UNORM) && SupportsVulkanTexture(DXGI_FORMAT_R8G8B8A8_UNORM) &&
+    SupportsVulkanTexture(DXGI_FORMAT_P010));
 #endif
 static_assert(llcv::settings_ui::control_id::IDC_SETTINGS_VFG_DOWNLOAD != CheckCommand &&
               llcv::settings_ui::control_id::IDC_SETTINGS_VFG_DOWNLOAD != ScaleCommand &&
@@ -303,7 +303,15 @@ static int CheckPlaybackGpuHardware() {
     return 0;
 }
 
+#ifdef LLCV_RIFE_VULKAN
+#include "HdrInterpolationGpu.inl"
+#endif
 int main(int argc, char** argv){
+#ifdef LLCV_RIFE_VULKAN
+    if(argc>=4 && !strcmp(argv[1],"--hdr-gpu"))
+        return CheckHdrInterpolation(argv[2],argc>6?argv[6]:nullptr,!strcmp(argv[3],"left"),
+            argc>4?atoi(argv[4]):1920,argc>5?atoi(argv[5]):30);
+#endif
     // A skipped submission still needs an exact reference. Simulate recycling
     // the driver's memory immediately when its last sample reference drops.
     struct Sample final : IUnknown {

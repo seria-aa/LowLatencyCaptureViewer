@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(LowLatencyCaptureViewer VERSION 2.5.7 LANGUAGES CXX)
+project(LowLatencyCaptureViewer VERSION 2.6.0 LANGUAGES CXX)
 
 include(cmake/MsvcDependencies.cmake)
 
@@ -1606,7 +1606,11 @@ if(LLCV_INTERPOLATION_RELEASE)
     target_compile_definitions(llcv_vfg_runtime PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
     target_compile_options(llcv_vfg_runtime PRIVATE /W4 /utf-8 /EHsc)
     target_link_libraries(llcv_vfg_runtime PRIVATE winhttp bcrypt ole32)
-    add_library(llcv_release_interpolation STATIC src/video/RifeHalfTest.cpp src/video/VfgGpuProbe.cpp)
+    llcv_shader(hdrPackTop src/video/shaders/HdrMidpoint.hlsl main cs_5_0)
+    llcv_shader(hdrPackLeft src/video/shaders/HdrMidpoint.hlsl main cs_5_0 /D LEFT_CENTER=1)
+    add_library(llcv_release_interpolation STATIC src/video/RifeHalfTest.cpp src/video/VfgGpuProbe.cpp
+        "${llcv_shader_dir}/hdrPackTop.h" "${llcv_shader_dir}/hdrPackLeft.h")
+    target_include_directories(llcv_release_interpolation PRIVATE "${llcv_shader_dir}")
     target_include_directories(llcv_release_interpolation PRIVATE src)
     target_include_directories(llcv_release_interpolation SYSTEM PRIVATE "${LLCV_RIFE_ROOT}/tensorrt-include")
     target_compile_definitions(llcv_release_interpolation PUBLIC
